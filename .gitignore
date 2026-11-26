@@ -1,8 +1,13 @@
 node_modules/
 build/
 dist/
+dist-server/
+dist-electron/
+build-resources/
+data/
 coverage/
 .DS_Store
 *.log
 .env*
 !.env.example
+

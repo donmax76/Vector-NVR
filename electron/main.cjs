@@ -1,44 +1,112 @@
 const { app, BrowserWindow, ipcMain, screen } = require('electron');
 const path = require('node:path');
+const fs = require('node:fs');
+const http = require('node:http');
+const net = require('node:net');
 const { spawn } = require('node:child_process');
 
 let mainWindow = null;
 let serverProcess = null;
+let activePort = 3000;
 const monitorWindows = new Map();
 
-const PORT = 3000;
+function findAvailablePort(preferredPort) {
+  return new Promise((resolve) => {
+    const tester = net.createServer();
+    tester.once('error', () => {
+      const fallback = net.createServer();
+      fallback.listen(0, '127.0.0.1', () => {
+        const addr = fallback.address();
+        const port = typeof addr === 'object' && addr ? addr.port : 3000;
+        fallback.close(() => resolve(port));
+      });
+    });
+    tester.once('listening', () => {
+      tester.close(() => resolve(preferredPort));
+    });
+    tester.listen(preferredPort, '127.0.0.1');
+  });
+}
 
-function startEmbeddedNvrServer() {
-  const isDev = !app.isPackaged;
-  const serverEntry = path.join(__dirname, '..', 'server.ts');
+function waitForServer(port, timeoutMs = 15000) {
+  const started = Date.now();
+  return new Promise((resolve, reject) => {
+    const attempt = () => {
+      const req = http.get(`http://127.0.0.1:${port}/api/health`, (res) => {
+        res.resume();
+        if (res.statusCode === 200) {
+          resolve();
+        } else if (Date.now() - started > timeoutMs) {
+          reject(new Error(`Server returned HTTP ${res.statusCode}`));
+        } else {
+          setTimeout(attempt, 250);
+        }
+      });
+      req.on('error', () => {
+        if (Date.now() - started > timeoutMs) {
+          reject(new Error('Embedded NVR server startup timeout'));
+        } else {
+          setTimeout(attempt, 250);
+        }
+      });
+      req.setTimeout(1000, () => {
+        req.destroy();
+      });
+    };
+    attempt();
+  });
+}
 
-  if (isDev) {
-    // In dev mode, expect npm run dev or launch tsx server
-    serverProcess = spawn(process.platform === 'win32' ? 'npx.cmd' : 'npx', ['tsx', serverEntry], {
-      cwd: path.join(__dirname, '..'),
-      env: { ...process.env, PORT: String(PORT), NODE_ENV: 'production' },
+function startEmbeddedNvrServer(port) {
+  const dataDir = path.join(app.getPath('userData'), 'nvr-data');
+  const distDir = path.join(__dirname, '..', 'dist');
+  const bundledFfmpeg = path.join(process.resourcesPath || '', 'bin', 'ffmpeg.exe');
+  const bundledServer = path.join(__dirname, '..', 'dist-server', 'server.cjs');
+
+  const env = {
+    ...process.env,
+    NODE_ENV: 'production',
+    PORT: String(port),
+    VEKTOR_BIND_HOST: '127.0.0.1',
+    VEKTOR_DATA_DIR: dataDir,
+    VEKTOR_DIST_DIR: distDir,
+    VEKTOR_APP_VERSION: app.getVersion(),
+    VEKTOR_ELECTRON: '1',
+    ELECTRON_RUN_AS_NODE: '1',
+  };
+
+  if (fs.existsSync(bundledFfmpeg)) {
+    env.VEKTOR_FFMPEG_PATH = bundledFfmpeg;
+  }
+
+  if (fs.existsSync(bundledServer)) {
+    serverProcess = spawn(process.execPath, [bundledServer], {
+      env,
       stdio: 'ignore',
       shell: false,
     });
   } else {
-    serverProcess = spawn(process.execPath, [serverEntry], {
+    // Development fallback
+    const devEntry = path.join(__dirname, '..', 'server.ts');
+    serverProcess = spawn(process.platform === 'win32' ? 'npx.cmd' : 'npx', ['tsx', devEntry], {
       cwd: path.join(__dirname, '..'),
-      env: { ...process.env, PORT: String(PORT), NODE_ENV: 'production', ELECTRON_RUN_AS_NODE: '1' },
+      env,
       stdio: 'ignore',
       shell: false,
     });
   }
 }
 
-function createMainWindow() {
+function createMainWindow(port) {
   const primary = screen.getPrimaryDisplay();
+  const version = app.getVersion();
   mainWindow = new BrowserWindow({
     width: Math.min(1600, primary.workAreaSize.width),
     height: Math.min(980, primary.workAreaSize.height),
     minWidth: 1100,
     minHeight: 700,
     backgroundColor: '#0A0D12',
-    title: 'Vektor NVR — Центр видеонаблюдения',
+    title: `Vektor NVR v${version} — Центр видеонаблюдения`,
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -47,13 +115,14 @@ function createMainWindow() {
     },
   });
 
-  mainWindow.loadURL(`http://127.0.0.1:${PORT}`);
+  mainWindow.loadURL(`http://127.0.0.1:${port}`);
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
 }
 
-// Native multi-monitor support for Windows .exe
+ipcMain.handle('nvr:get-version', () => app.getVersion());
+
 ipcMain.handle('nvr:get-displays', () => {
   return screen.getAllDisplays().map((d, idx) => ({
     index: idx,
@@ -93,7 +162,7 @@ ipcMain.handle('nvr:open-monitor-window', (_event, payload) => {
     },
   });
 
-  win.loadURL(`http://127.0.0.1:${PORT}/?monitor=${encodeURIComponent(screenId)}`);
+  win.loadURL(`http://127.0.0.1:${activePort}/?monitor=${encodeURIComponent(screenId)}`);
   win.on('closed', () => {
     monitorWindows.delete(screenId);
   });
@@ -101,9 +170,15 @@ ipcMain.handle('nvr:open-monitor-window', (_event, payload) => {
   return { opened: true, reused: false };
 });
 
-app.whenReady().then(() => {
-  startEmbeddedNvrServer();
-  setTimeout(createMainWindow, 1200);
+app.whenReady().then(async () => {
+  activePort = await findAvailablePort(3000);
+  startEmbeddedNvrServer(activePort);
+  try {
+    await waitForServer(activePort, 15000);
+  } catch {
+    // proceed to open window even if slow; UI shows retry button
+  }
+  createMainWindow(activePort);
 });
 
 app.on('window-all-closed', () => {

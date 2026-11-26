@@ -1,0 +1,118 @@
+name: Build Windows EXE (Vektor NVR)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Версия приложения (например, 1.0.1). Оставьте пустым для авто-версии."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Сборка Windows .exe (Setup + Portable)
+    runs-on: windows-latest
+
+    steps:
+      - name: Получить исходный код
+        uses: actions/checkout@v4
+
+      - name: Настроить Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Определить версию приложения
+        id: version
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          $pkg = Get-Content -Raw -Path package.json | ConvertFrom-Json
+          $baseParts = $pkg.version.Split(".")
+          $major = if ($baseParts.Length -ge 1) { $baseParts[0] } else { "1" }
+          $minor = if ($baseParts.Length -ge 2) { $baseParts[1] } else { "0" }
+
+          if ($env:REF_TYPE -eq "tag" -and $env:REF_NAME -match '^v(\d+\.\d+\.\d+)$') {
+            $ver = $Matches[1]
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_VERSION) -and $env:INPUT_VERSION.Trim() -match '^v?(\d+\.\d+\.\d+)$') {
+            $ver = $Matches[1]
+          } else {
+            $ver = "$major.$minor.$($env:RUN_NUMBER)"
+          }
+
+          Write-Host "Target Vektor NVR version: $ver"
+          npm version $ver --no-git-tag-version --allow-same-version
+          "app_version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "release_tag=v$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Установить зависимости и Electron + FFmpeg
+        shell: pwsh
+        run: |
+          npm install
+          npm install -D electron electron-builder
+          npm install --no-save ffmpeg-static
+
+      - name: Подготовить встроенный FFmpeg для Windows
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path build-resources | Out-Null
+          Copy-Item -Force "node_modules/ffmpeg-static/ffmpeg.exe" "build-resources/ffmpeg.exe"
+          if (-not (Test-Path "build-resources/ffmpeg.exe")) {
+            Write-Error "ffmpeg.exe was not found in ffmpeg-static"
+            exit 1
+          }
+
+      - name: Собрать клиент и сервер Vektor NVR
+        shell: pwsh
+        run: |
+          npm run build
+
+      - name: Упаковать Windows .exe (Setup + Portable)
+        shell: pwsh
+        run: |
+          npx electron-builder --win nsis portable --x64 --config electron-builder.yml --publish never
+          Get-ChildItem dist-electron/*.exe
+
+      - name: Загрузить готовые .exe в Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vektor-NVR-Windows-v${{ steps.version.outputs.app_version }}
+          path: |
+            dist-electron/Vektor-NVR-Setup-*.exe
+            dist-electron/Vektor-NVR-Portable-*.exe
+          if-no-files-found: error
+
+      - name: Опубликовать GitHub Release с файлами .exe
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.release_tag }}
+          name: Vektor NVR v${{ steps.version.outputs.app_version }}
+          body: |
+            ### Vektor NVR v${{ steps.version.outputs.app_version }} для Windows (x64)
+
+            В релизе доступны два готовых файла на выбор (встроенный **FFmpeg** уже внутри — ничего дополнительно устанавливать не нужно):
+            - **`Vektor-NVR-Setup-${{ steps.version.outputs.app_version }}.exe`** — классический установщик Windows с ярлыком на рабочем столе и в меню «Пуск».
+            - **`Vektor-NVR-Portable-${{ steps.version.outputs.app_version }}.exe`** — один автономный файл: скачайте и сразу запускайте без установки.
+
+            **Возможности:**
+            - Реальное сканирование локальных сетей Wi-Fi и LAN (`/24`, 1–254) + ONVIF WS-Discovery
+            - Подключение реальных IP-камер любых производителей и многоканальных DVR/NVR (4 / 8 / 16 каналов с автораскладкой в сетку)
+            - Гибкие сетки (`1`, `4`, `6`, `8`, `9`, `12`, `16`) и мультиэкранный режим на несколько мониторов
+            - Архив с таймлайном 24ч, расписание 7×24, зоны детекции движения, снимки и PTZ
+          files: |
+            dist-electron/Vektor-NVR-Setup-*.exe
+            dist-electron/Vektor-NVR-Portable-*.exe
+          make_latest: true

@@ -27,7 +27,9 @@ interface PersistedState {
   settings: NvrSystemSettings;
 }
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_DIR = process.env.VEKTOR_DATA_DIR
+  ? path.resolve(process.env.VEKTOR_DATA_DIR)
+  : path.resolve(process.cwd(), 'data');
 const STATE_FILE = path.join(DATA_DIR, 'nvr-state.json');
 export const SNAPSHOTS_DIR = path.join(DATA_DIR, 'snapshots');
 

@@ -40,8 +40,10 @@ export default function App() {
   const [settings, setSettings] = useState<NvrSystemSettings | null>(null);
   const [interfaces, setInterfaces] = useState<NetworkInterfaceInfo[]>([]);
   const [runtime, setRuntime] = useState<NvrBootstrapResponse['runtime']>({
+    version: '1.0.0',
     platform: 'win32',
     ffmpegAvailable: false,
+    ffmpegBundled: false,
     nodeVersion: '',
     isElectron: false,
   });

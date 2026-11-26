@@ -1,23 +1,30 @@
 appId: com.vektornvr.desktop
 productName: Vektor NVR
 copyright: Copyright © 2026 Vektor NVR
+asar: true
+npmRebuild: false
+nodeGypRebuild: false
 directories:
   output: dist-electron
 files:
   - dist/**/*
+  - dist-server/server.cjs
   - electron/**/*
-  - server.ts
-  - server/**/*
-  - src/types/**/*
-  - src/data/**/*
   - package.json
+  - "!node_modules/**/*"
+extraResources:
+  - from: build-resources/ffmpeg.exe
+    to: bin/ffmpeg.exe
 win:
   target:
     - target: nsis
       arch:
         - x64
-  artifactName: "Vektor-NVR-Setup-${version}.${ext}"
+    - target: portable
+      arch:
+        - x64
 nsis:
+  artifactName: "Vektor-NVR-Setup-${version}.${ext}"
   oneClick: false
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
@@ -27,3 +34,5 @@ nsis:
   installerLanguages:
     - ru_RU
     - en_US
+portable:
+  artifactName: "Vektor-NVR-Portable-${version}.${ext}"

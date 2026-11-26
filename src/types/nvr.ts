@@ -178,8 +178,10 @@ export interface NvrBootstrapResponse {
   settings: NvrSystemSettings;
   interfaces: NetworkInterfaceInfo[];
   runtime: {
+    version: string;
     platform: string;
     ffmpegAvailable: boolean;
+    ffmpegBundled?: boolean;
     nodeVersion: string;
     isElectron: boolean;
   };
