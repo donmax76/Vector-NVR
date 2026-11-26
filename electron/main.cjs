@@ -1,14 +1,22 @@
 const { app, BrowserWindow, ipcMain, screen } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
-const http = require('node:http');
 const net = require('node:net');
-const { spawn } = require('node:child_process');
 
 let mainWindow = null;
-let serverProcess = null;
+let embeddedServer = null;
 let activePort = 3000;
 const monitorWindows = new Map();
+
+function writeDesktopLog(dataDir, message) {
+  try {
+    fs.mkdirSync(dataDir, { recursive: true });
+    const line = `[${new Date().toISOString()}] ${message}\n`;
+    fs.appendFileSync(path.join(dataDir, 'desktop.log'), line, 'utf8');
+  } catch {
+    // ignore log failures
+  }
+}
 
 function findAvailablePort(preferredPort) {
   return new Promise((resolve) => {
@@ -28,83 +36,142 @@ function findAvailablePort(preferredPort) {
   });
 }
 
-function waitForServer(port, timeoutMs = 15000) {
-  const started = Date.now();
-  return new Promise((resolve, reject) => {
-    const attempt = () => {
-      const req = http.get(`http://127.0.0.1:${port}/api/health`, (res) => {
-        res.resume();
-        if (res.statusCode === 200) {
-          resolve();
-        } else if (Date.now() - started > timeoutMs) {
-          reject(new Error(`Server returned HTTP ${res.statusCode}`));
-        } else {
-          setTimeout(attempt, 250);
-        }
-      });
-      req.on('error', () => {
-        if (Date.now() - started > timeoutMs) {
-          reject(new Error('Embedded NVR server startup timeout'));
-        } else {
-          setTimeout(attempt, 250);
-        }
-      });
-      req.setTimeout(1000, () => {
-        req.destroy();
-      });
-    };
-    attempt();
+function resolveFirstExisting(candidates) {
+  for (const candidate of candidates) {
+    if (candidate && fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return candidates[0];
+}
+
+function escapeHtml(value) {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function buildErrorDataUrl(title, details) {
+  const html = `<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <title>Vektor NVR — Ошибка запуска</title>
+  <style>
+    body { margin: 0; background: #0A0D12; color: #E6ECF5; font-family: "Segoe UI", system-ui, sans-serif; display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 24px; box-sizing: border-box; }
+    .card { max-width: 680px; width: 100%; background: #11161F; border: 1px solid #222C3D; border-radius: 10px; padding: 24px; }
+    h1 { margin: 0 0 10px; font-size: 18px; color: #FFFFFF; }
+    p { margin: 0 0 14px; font-size: 13px; color: #94A3B8; line-height: 1.5; }
+    pre { margin: 0 0 16px; background: #0A0D12; border: 1px solid #222C3D; border-radius: 6px; padding: 12px; font-size: 12px; color: #FCA5A5; overflow-x: auto; white-space: pre-wrap; word-break: break-word; }
+    button { background: #2563EB; color: #FFFFFF; border: 0; border-radius: 6px; padding: 9px 16px; font-size: 13px; font-weight: 600; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>${escapeHtml(title)}</h1>
+    <p>Локальный сервер интерфейса Vektor NVR не смог загрузиться. Проверьте детали ниже и попробуйте перезапустить окно:</p>
+    <pre>${escapeHtml(details)}</pre>
+    <button onclick="location.reload()">Повторить</button>
+  </div>
+</body>
+</html>`;
+  return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
+}
+
+async function startInProcessNvrServer(port, dataDir) {
+  const resourcesPath = process.resourcesPath || '';
+
+  // Prefer real filesystem paths unpacked via extraResources (outside app.asar)
+  const distDir = resolveFirstExisting([
+    path.join(resourcesPath, 'app-dist'),
+    path.join(__dirname, '..', 'dist'),
+  ]);
+
+  const serverBundlePath = resolveFirstExisting([
+    path.join(resourcesPath, 'app-server', 'server.cjs'),
+    path.join(__dirname, '..', 'dist-server', 'server.cjs'),
+  ]);
+
+  const bundledFfmpeg = path.join(resourcesPath, 'bin', 'ffmpeg.exe');
+
+  process.env.NODE_ENV = 'production';
+  process.env.PORT = String(port);
+  process.env.VEKTOR_BIND_HOST = '127.0.0.1';
+  process.env.VEKTOR_DATA_DIR = dataDir;
+  process.env.VEKTOR_DIST_DIR = distDir;
+  process.env.VEKTOR_APP_VERSION = app.getVersion();
+  process.env.VEKTOR_ELECTRON = '1';
+  if (fs.existsSync(bundledFfmpeg)) {
+    process.env.VEKTOR_FFMPEG_PATH = bundledFfmpeg;
+  }
+
+  writeDesktopLog(
+    dataDir,
+    `Starting Vektor NVR v${app.getVersion()} | port=${port} | distDir=${distDir} (exists=${fs.existsSync(
+      path.join(distDir, 'index.html')
+    )}) | serverBundle=${serverBundlePath} (exists=${fs.existsSync(serverBundlePath)})`
+  );
+
+  if (!fs.existsSync(serverBundlePath)) {
+    throw new Error(`Не найден серверный модуль: ${serverBundlePath}`);
+  }
+  if (!fs.existsSync(path.join(distDir, 'index.html'))) {
+    throw new Error(`Не найдены файлы интерфейса: ${path.join(distDir, 'index.html')}`);
+  }
+
+  const serverModule = require(serverBundlePath);
+  if (typeof serverModule.startNvrServer !== 'function') {
+    throw new Error('Серверный модуль не экспортирует startNvrServer()');
+  }
+
+  const running = await serverModule.startNvrServer({
+    port,
+    host: '127.0.0.1',
+    distDir,
+  });
+
+  embeddedServer = running.server;
+  activePort = running.port;
+  writeDesktopLog(dataDir, `Server listening on http://127.0.0.1:${activePort}`);
+  return running;
+}
+
+function attachWindowDiagnostics(win, dataDir) {
+  win.webContents.on('before-input-event', (_event, input) => {
+    if (
+      input.type === 'keyDown' &&
+      (input.key === 'F12' || (input.control && input.shift && input.key.toLowerCase() === 'i'))
+    ) {
+      win.webContents.toggleDevTools();
+    }
+  });
+
+  win.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
+    if (errorCode === -3) return; // aborted navigation
+    writeDesktopLog(dataDir, `did-fail-load: code=${errorCode} desc=${errorDescription} url=${validatedURL}`);
+    win.loadURL(
+      buildErrorDataUrl(
+        'Ошибка загрузки интерфейса Vektor NVR',
+        `Код: ${errorCode}\nОписание: ${errorDescription}\nURL: ${validatedURL}`
+      )
+    );
+  });
+
+  win.webContents.on('render-process-gone', (_event, details) => {
+    writeDesktopLog(dataDir, `render-process-gone: reason=${details.reason} exitCode=${details.exitCode}`);
   });
 }
 
-function startEmbeddedNvrServer(port) {
-  const dataDir = path.join(app.getPath('userData'), 'nvr-data');
-  const distDir = path.join(__dirname, '..', 'dist');
-  const bundledFfmpeg = path.join(process.resourcesPath || '', 'bin', 'ffmpeg.exe');
-  const bundledServer = path.join(__dirname, '..', 'dist-server', 'server.cjs');
-
-  const env = {
-    ...process.env,
-    NODE_ENV: 'production',
-    PORT: String(port),
-    VEKTOR_BIND_HOST: '127.0.0.1',
-    VEKTOR_DATA_DIR: dataDir,
-    VEKTOR_DIST_DIR: distDir,
-    VEKTOR_APP_VERSION: app.getVersion(),
-    VEKTOR_ELECTRON: '1',
-    ELECTRON_RUN_AS_NODE: '1',
-  };
-
-  if (fs.existsSync(bundledFfmpeg)) {
-    env.VEKTOR_FFMPEG_PATH = bundledFfmpeg;
-  }
-
-  if (fs.existsSync(bundledServer)) {
-    serverProcess = spawn(process.execPath, [bundledServer], {
-      env,
-      stdio: 'ignore',
-      shell: false,
-    });
-  } else {
-    // Development fallback
-    const devEntry = path.join(__dirname, '..', 'server.ts');
-    serverProcess = spawn(process.platform === 'win32' ? 'npx.cmd' : 'npx', ['tsx', devEntry], {
-      cwd: path.join(__dirname, '..'),
-      env,
-      stdio: 'ignore',
-      shell: false,
-    });
-  }
-}
-
-function createMainWindow(port) {
+function createMainWindow(port, dataDir, startupError = null) {
   const primary = screen.getPrimaryDisplay();
   const version = app.getVersion();
   mainWindow = new BrowserWindow({
     width: Math.min(1600, primary.workAreaSize.width),
     height: Math.min(980, primary.workAreaSize.height),
-    minWidth: 1100,
-    minHeight: 700,
+    minWidth: 1024,
+    minHeight: 640,
     backgroundColor: '#0A0D12',
     title: `Vektor NVR v${version} — Центр видеонаблюдения`,
     autoHideMenuBar: true,
@@ -115,7 +182,16 @@ function createMainWindow(port) {
     },
   });
 
-  mainWindow.loadURL(`http://127.0.0.1:${port}`);
+  attachWindowDiagnostics(mainWindow, dataDir);
+
+  if (startupError) {
+    mainWindow.loadURL(
+      buildErrorDataUrl('Ошибка запуска локального сервера Vektor NVR', startupError)
+    );
+  } else {
+    mainWindow.loadURL(`http://127.0.0.1:${port}`);
+  }
+
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
@@ -171,23 +247,37 @@ ipcMain.handle('nvr:open-monitor-window', (_event, payload) => {
 });
 
 app.whenReady().then(async () => {
+  const dataDir = path.join(app.getPath('userData'), 'nvr-data');
   activePort = await findAvailablePort(3000);
-  startEmbeddedNvrServer(activePort);
   try {
-    await waitForServer(activePort, 15000);
-  } catch {
-    // proceed to open window even if slow; UI shows retry button
+    await startInProcessNvrServer(activePort, dataDir);
+    createMainWindow(activePort, dataDir);
+  } catch (err) {
+    const msg = err && err.stack ? err.stack : String(err);
+    writeDesktopLog(dataDir, `FATAL startup error: ${msg}`);
+    createMainWindow(activePort, dataDir, msg);
   }
-  createMainWindow(activePort);
 });
 
-app.on('window-all-closed', () => {
-  if (serverProcess) {
+app.on('before-quit', () => {
+  if (embeddedServer) {
     try {
-      serverProcess.kill();
+      embeddedServer.close();
     } catch {
       // ignore
     }
+    embeddedServer = null;
+  }
+});
+
+app.on('window-all-closed', () => {
+  if (embeddedServer) {
+    try {
+      embeddedServer.close();
+    } catch {
+      // ignore
+    }
+    embeddedServer = null;
   }
   if (process.platform !== 'darwin') {
     app.quit();

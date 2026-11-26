@@ -7,12 +7,14 @@ nodeGypRebuild: false
 directories:
   output: dist-electron
 files:
-  - dist/**/*
-  - dist-server/server.cjs
   - electron/**/*
   - package.json
   - "!node_modules/**/*"
 extraResources:
+  - from: dist
+    to: app-dist
+  - from: dist-server
+    to: app-server
   - from: build-resources/ffmpeg.exe
     to: bin/ffmpeg.exe
 win:
