@@ -1,0 +1,8 @@
+{
+  "name": "Vektor NVR",
+  "description": "Универсальная система видеонаблюдения (NVR) для Windows с автопоиском камер ONVIF/RTSP по Wi-Fi и LAN, гибкой сеткой, мультиэкранностью, архивом, детекцией движения и PTZ.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

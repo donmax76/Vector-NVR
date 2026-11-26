@@ -1,0 +1,29 @@
+appId: com.vektornvr.desktop
+productName: Vektor NVR
+copyright: Copyright © 2026 Vektor NVR
+directories:
+  output: dist-electron
+files:
+  - dist/**/*
+  - electron/**/*
+  - server.ts
+  - server/**/*
+  - src/types/**/*
+  - src/data/**/*
+  - package.json
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  artifactName: "Vektor-NVR-Setup-${version}.${ext}"
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Vektor NVR
+  language: "1049"
+  installerLanguages:
+    - ru_RU
+    - en_US

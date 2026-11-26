@@ -1,0 +1,1000 @@
+import React, { useMemo, useRef, useState } from 'react';
+import {
+  Camera as CameraIcon,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  Circle,
+  Columns2,
+  Crosshair,
+  Eye,
+  Grid2x2,
+  Home,
+  Maximize2,
+  Mic,
+  MicOff,
+  Minimize2,
+  Minus,
+  Monitor,
+  Moon,
+  Plus,
+  Radar,
+  Radio,
+  Search,
+  Trash2,
+  Volume2,
+  VolumeX,
+  Wifi,
+  Network,
+  ZoomIn,
+  ZoomOut,
+  X,
+  Scan,
+} from 'lucide-react';
+import type { Camera, GridLayoutId, ScreenWorkspace } from '../types/nvr';
+import { CameraCanvasFeed, type CameraFeedHandle } from './CameraCanvasFeed';
+import { nvrAudio } from '../utils/audioSynth';
+
+interface LiveMonitorViewProps {
+  cameras: Camera[];
+  screens: ScreenWorkspace[];
+  activeScreenId: string;
+  onSelectScreen: (id: string) => void;
+  onUpdateScreens: (screens: ScreenWorkspace[]) => void;
+  onUpdateCamera: (id: string, patch: Partial<Camera>) => void;
+  onPtzCommand: (id: string, ptzPatch: Partial<Camera['ptz']>) => void;
+  onCaptureSnapshot: (camera: Camera, dataUrl: string) => void;
+  onMotionDetected: (camera: Camera) => void;
+  onOpenScanner: () => void;
+  onOpenManualAdd: () => void;
+  onNotify: (msg: string) => void;
+}
+
+const LAYOUT_STEPS: GridLayoutId[] = ['1', '4', '6', '8', '9', '12', '16'];
+
+function getSlotCount(layout: GridLayoutId): number {
+  return Number(layout);
+}
+
+function getGridClasses(layout: GridLayoutId): string {
+  switch (layout) {
+    case '1':
+      return 'grid-cols-1 grid-rows-1';
+    case '4':
+      return 'grid-cols-2 grid-rows-2';
+    case '6':
+      return 'grid-cols-3 grid-rows-3';
+    case '8':
+      return 'grid-cols-4 grid-rows-4';
+    case '9':
+      return 'grid-cols-3 grid-rows-3';
+    case '12':
+      return 'grid-cols-4 grid-rows-3';
+    case '16':
+      return 'grid-cols-4 grid-rows-4';
+  }
+}
+
+function getSlotSpanClass(layout: GridLayoutId, slotIdx: number): string {
+  // Asymmetric VMS focus layouts for 6 (1+5) and 8 (1+7)
+  if (layout === '6' && slotIdx === 0) return 'col-span-2 row-span-2';
+  if (layout === '8' && slotIdx === 0) return 'col-span-3 row-span-3';
+  return '';
+}
+
+export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
+  cameras,
+  screens,
+  activeScreenId,
+  onSelectScreen,
+  onUpdateScreens,
+  onUpdateCamera,
+  onPtzCommand,
+  onCaptureSnapshot,
+  onMotionDetected,
+  onOpenScanner,
+  onOpenManualAdd,
+  onNotify,
+}) => {
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedSlotIdx, setSelectedSlotIdx] = useState<number>(0);
+  const [soloCameraId, setSoloCameraId] = useState<string | null>(null);
+  const [showOsd, setShowOsd] = useState(true);
+  const [showMotionZones, setShowMotionZones] = useState(false);
+  const [dualScreenMode, setDualScreenMode] = useState(false);
+  const [talkbackCameraId, setTalkbackCameraId] = useState<string | null>(null);
+  const [dragCameraId, setDragCameraId] = useState<string | null>(null);
+  const [newPresetName, setNewPresetName] = useState('');
+
+  const feedRefs = useRef<Record<string, CameraFeedHandle | null>>({});
+
+  const activeScreen = useMemo(
+    () => screens.find((s) => s.id === activeScreenId) || screens[0],
+    [screens, activeScreenId]
+  );
+
+  const secondaryScreen = useMemo(
+    () => screens.find((s) => s.id !== activeScreen?.id) || null,
+    [screens, activeScreen]
+  );
+
+  const cameraMap = useMemo(() => {
+    const map = new Map<string, Camera>();
+    for (const c of cameras) map.set(c.id, c);
+    return map;
+  }, [cameras]);
+
+  const filteredCameras = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return cameras;
+    return cameras.filter(
+      (c) =>
+        c.name.toLowerCase().includes(q) ||
+        c.ip.includes(q) ||
+        c.brandLabel.toLowerCase().includes(q) ||
+        c.location.toLowerCase().includes(q)
+    );
+  }, [cameras, searchQuery]);
+
+  const activeCameraId = soloCameraId || activeScreen?.slots[selectedSlotIdx] || cameras[0]?.id || null;
+  const activeCamera = activeCameraId ? cameraMap.get(activeCameraId) || null : null;
+
+  const updateActiveScreen = (updater: (scr: ScreenWorkspace) => ScreenWorkspace) => {
+    const next = screens.map((s) => (s.id === activeScreen.id ? updater(s) : s));
+    onUpdateScreens(next);
+  };
+
+  const handleSetLayout = (layout: GridLayoutId) => {
+    setSoloCameraId(null);
+    const count = getSlotCount(layout);
+    updateActiveScreen((scr) => {
+      const nextSlots = Array.from({ length: count }, (_, idx) => {
+        if (idx < scr.slots.length) return scr.slots[idx];
+        // Auto-fill newly added cells with unassigned cameras
+        const used = new Set(scr.slots.filter(Boolean));
+        const unused = cameras.find((c) => !used.has(c.id));
+        if (unused) {
+          used.add(unused.id);
+          return unused.id;
+        }
+        return null;
+      });
+      return { ...scr, layout, slots: nextSlots };
+    });
+  };
+
+  const handleStepLayout = (delta: -1 | 1) => {
+    const curIdx = LAYOUT_STEPS.indexOf(activeScreen.layout);
+    const nextIdx = Math.max(0, Math.min(LAYOUT_STEPS.length - 1, curIdx + delta));
+    if (nextIdx !== curIdx) {
+      handleSetLayout(LAYOUT_STEPS[nextIdx]);
+    }
+  };
+
+  const handleAssignCameraToSlot = (screenId: string, slotIdx: number, camId: string | null) => {
+    const next = screens.map((scr) => {
+      if (scr.id !== screenId) return scr;
+      const count = getSlotCount(scr.layout);
+      const slots = Array.from({ length: count }, (_, i) => scr.slots[i] ?? null);
+      slots[slotIdx] = camId;
+      return { ...scr, slots };
+    });
+    onUpdateScreens(next);
+  };
+
+  const handleAddScreen = () => {
+    const idx = screens.length + 1;
+    const newScreen: ScreenWorkspace = {
+      id: `screen-${Date.now().toString(36)}`,
+      name: `Экран ${idx}`,
+      layout: '4',
+      monitorIndex: idx - 1,
+      slots: cameras.slice(0, 4).map((c) => c.id),
+    };
+    onUpdateScreens([...screens, newScreen]);
+    onSelectScreen(newScreen.id);
+    onNotify(`Создан ${newScreen.name} (сетка 4 камеры)`);
+  };
+
+  const handleDeleteScreen = (screenId: string) => {
+    if (screens.length <= 1) return;
+    const remaining = screens.filter((s) => s.id !== screenId);
+    onUpdateScreens(remaining);
+    if (activeScreenId === screenId) {
+      onSelectScreen(remaining[0].id);
+    }
+    if (remaining.length < 2) setDualScreenMode(false);
+  };
+
+  const handleDetachToMonitor = async (screen: ScreenWorkspace) => {
+    const desktop = (
+      window as unknown as {
+        vektorDesktop?: {
+          isElectron: boolean;
+          openMonitorWindow: (id: string, monitorIdx: number, title: string) => Promise<{ opened: boolean }>;
+        };
+      }
+    ).vektorDesktop;
+
+    if (desktop?.isElectron) {
+      await desktop.openMonitorWindow(screen.id, screen.monitorIndex, `Vektor NVR — ${screen.name}`);
+      onNotify(`Открыто окно на мониторе ${screen.monitorIndex + 1}: ${screen.name}`);
+      return;
+    }
+
+    // In browser preview (iframe-safe, no window.open), toggle Dual-Screen split mode
+    if (screens.length < 2) {
+      handleAddScreen();
+    }
+    setDualScreenMode((prev) => !prev);
+    onNotify(
+      !dualScreenMode
+        ? 'Включён двухэкранный режим в превью (в Windows .exe открывается на физическом мониторе 2)'
+        : 'Возврат к одному экрану'
+    );
+  };
+
+  const handleToggleAudio = (cam: Camera) => {
+    const nextMuted = !cam.audioMuted;
+    onUpdateCamera(cam.id, { audioMuted: nextMuted });
+    nvrAudio.setCameraAudio(cam.id, !nextMuted, cam.audioVolume);
+  };
+
+  const handleVolumeChange = (cam: Camera, vol: number) => {
+    onUpdateCamera(cam.id, { audioVolume: vol, audioMuted: vol === 0 });
+    nvrAudio.setCameraAudio(cam.id, vol > 0, vol);
+  };
+
+  const handleToggleTalkback = (cam: Camera) => {
+    const next = talkbackCameraId === cam.id ? null : cam.id;
+    setTalkbackCameraId(next);
+    nvrAudio.playTalkbackCue(Boolean(next));
+    onNotify(next ? `Двусторонняя связь активна: ${cam.name}` : `Микрофон отключён: ${cam.name}`);
+  };
+
+  const handleTakeSnapshot = (cam: Camera, refKey: string) => {
+    const handle = feedRefs.current[refKey];
+    const dataUrl = handle?.captureSnapshot();
+    if (!dataUrl) {
+      onNotify('Не удалось захватить кадр с камеры');
+      return;
+    }
+    onCaptureSnapshot(cam, dataUrl);
+  };
+
+  const handlePtzNudge = (dPan: number, dTilt: number, dZoom = 0) => {
+    if (!activeCamera || !activeCamera.ptz.supported) return;
+    const nextZoom = Math.max(1, Math.min(4, Number((activeCamera.ptz.zoom + dZoom).toFixed(2))));
+    onPtzCommand(activeCamera.id, {
+      pan: Math.max(-100, Math.min(100, activeCamera.ptz.pan + dPan)),
+      tilt: Math.max(-100, Math.min(100, activeCamera.ptz.tilt + dTilt)),
+      zoom: nextZoom,
+      patrolling: false,
+    });
+  };
+
+  const handleSavePreset = () => {
+    if (!activeCamera || !newPresetName.trim()) return;
+    const preset = {
+      id: `p-${Date.now().toString(36)}`,
+      name: newPresetName.trim().slice(0, 28),
+      pan: activeCamera.ptz.pan,
+      tilt: activeCamera.ptz.tilt,
+      zoom: activeCamera.ptz.zoom,
+    };
+    onPtzCommand(activeCamera.id, {
+      presets: [...activeCamera.ptz.presets, preset],
+    });
+    setNewPresetName('');
+    onNotify(`Пресет PTZ «${preset.name}» сохранён`);
+  };
+
+  const renderGridForScreen = (screen: ScreenWorkspace, isPrimary: boolean) => {
+    const slotCount = getSlotCount(screen.layout);
+    const isSolo = isPrimary && soloCameraId !== null;
+    const slotsToRender = isSolo
+      ? [soloCameraId]
+      : Array.from({ length: slotCount }, (_, i) => screen.slots[i] ?? null);
+
+    return (
+      <div
+        className={`grid gap-1.5 flex-1 min-h-0 ${
+          isSolo ? 'grid-cols-1 grid-rows-1' : getGridClasses(screen.layout)
+        }`}
+      >
+        {slotsToRender.map((camId, slotIdx) => {
+          const cam = camId ? cameraMap.get(camId) || null : null;
+          const isSelected = isPrimary && !isSolo && selectedSlotIdx === slotIdx;
+          const spanClass = isSolo ? '' : getSlotSpanClass(screen.layout, slotIdx);
+          const refKey = `${screen.id}-${slotIdx}-${camId || 'empty'}`;
+
+          return (
+            <div
+              key={`${screen.id}-slot-${slotIdx}`}
+              onClick={() => {
+                if (isPrimary) setSelectedSlotIdx(slotIdx);
+              }}
+              onDoubleClick={() => {
+                if (!cam || !isPrimary) return;
+                setSoloCameraId((prev) => (prev === cam.id ? null : cam.id));
+              }}
+              onDragOver={(e) => {
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'copy';
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                const droppedId = e.dataTransfer.getData('text/plain') || dragCameraId;
+                if (droppedId && cameraMap.has(droppedId)) {
+                  handleAssignCameraToSlot(screen.id, slotIdx, droppedId);
+                  setDragCameraId(null);
+                  if (isPrimary) setSelectedSlotIdx(slotIdx);
+                }
+              }}
+              className={`group relative min-h-0 bg-[#0D1118] border rounded overflow-hidden select-none transition-colors ${spanClass} ${
+                isSelected ? 'border-[#2563EB] ring-1 ring-[#2563EB]/60' : 'border-[#1E2736] hover:border-[#314059]'
+              }`}
+            >
+              {cam ? (
+                <>
+                  <CameraCanvasFeed
+                    ref={(el) => {
+                      feedRefs.current[refKey] = el;
+                    }}
+                    camera={cam}
+                    showOsd={showOsd}
+                    showMotionZones={showMotionZones}
+                    compact={slotCount >= 9 && !isSolo}
+                    onMotionDetected={onMotionDetected}
+                  />
+
+                  {/* Per-cell interactive toolbar revealed cleanly on hover/focus */}
+                  <div className="absolute top-8 right-2 flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity duration-150 bg-[#0A0D12]/88 border border-[#222C3D] rounded px-1.5 py-1">
+                    <button
+                      type="button"
+                      title="Сделать снимок PNG"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleTakeSnapshot(cam, refKey);
+                      }}
+                      className="p-1 text-[#CBD5E1] hover:text-white hover:bg-[#1E293B] rounded transition-colors"
+                    >
+                      <CameraIcon className="w-3.5 h-3.5" />
+                    </button>
+
+                    {cam.audioEnabled && (
+                      <button
+                        type="button"
+                        title={cam.audioMuted ? 'Включить звук' : 'Отключить звук'}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleToggleAudio(cam);
+                        }}
+                        className={`p-1 rounded transition-colors ${
+                          !cam.audioMuted
+                            ? 'text-[#60A5FA] bg-[#1E3A8A]/40'
+                            : 'text-[#CBD5E1] hover:text-white hover:bg-[#1E293B]'
+                        }`}
+                      >
+                        {cam.audioMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                      </button>
+                    )}
+
+                    {cam.talkbackSupported && (
+                      <button
+                        type="button"
+                        title="Двусторонняя голосовая связь"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleToggleTalkback(cam);
+                        }}
+                        className={`p-1 rounded transition-colors ${
+                          talkbackCameraId === cam.id
+                            ? 'text-[#F59E0B] bg-[#78350F]/40'
+                            : 'text-[#CBD5E1] hover:text-white hover:bg-[#1E293B]'
+                        }`}
+                      >
+                        {talkbackCameraId === cam.id ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      title={cam.isRecording ? 'Остановить запись' : 'Начать запись'}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onUpdateCamera(cam.id, { isRecording: !cam.isRecording });
+                      }}
+                      className={`p-1 rounded transition-colors ${
+                        cam.isRecording ? 'text-[#EF4444]' : 'text-[#94A3B8] hover:text-white'
+                      }`}
+                    >
+                      <Circle className="w-3.5 h-3.5 fill-current" />
+                    </button>
+
+                    <button
+                      type="button"
+                      title="Ночной ИК-режим"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onUpdateCamera(cam.id, { irNightMode: !cam.irNightMode });
+                      }}
+                      className={`p-1 rounded transition-colors ${
+                        cam.irNightMode ? 'text-[#60A5FA]' : 'text-[#CBD5E1] hover:text-white'
+                      }`}
+                    >
+                      <Moon className="w-3.5 h-3.5" />
+                    </button>
+
+                    <button
+                      type="button"
+                      title="Переключить Основной / Доп. поток"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onUpdateCamera(cam.id, {
+                          streamQuality: cam.streamQuality === 'main' ? 'sub' : 'main',
+                        });
+                      }}
+                      className="px-1.5 py-0.5 text-[10px] font-mono font-semibold text-[#CBD5E1] hover:text-white hover:bg-[#1E293B] rounded"
+                    >
+                      {cam.streamQuality === 'main' ? 'HD' : 'SD'}
+                    </button>
+
+                    {isPrimary && (
+                      <button
+                        type="button"
+                        title={isSolo ? 'Вернуться в сетку' : 'На весь экран'}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSoloCameraId((prev) => (prev === cam.id ? null : cam.id));
+                        }}
+                        className="p-1 text-[#CBD5E1] hover:text-white hover:bg-[#1E293B] rounded transition-colors"
+                      >
+                        {isSolo ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+                      </button>
+                    )}
+
+                    {!isSolo && (
+                      <button
+                        type="button"
+                        title="Очистить ячейку"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleAssignCameraToSlot(screen.id, slotIdx, null);
+                        }}
+                        className="p-1 text-[#94A3B8] hover:text-[#EF4444] hover:bg-[#1E293B] rounded transition-colors"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <div className="w-full h-full flex flex-col items-center justify-center p-3 text-center">
+                  <span className="text-xs font-mono text-[#475569] tabular-nums">Канал {slotIdx + 1}</span>
+                  <p className="text-[11px] text-[#64748B] mt-1">Перетащите камеру из списка слева</p>
+                  {cameras.length > 0 && (
+                    <select
+                      aria-label={`Выбрать камеру для ячейки ${slotIdx + 1}`}
+                      value=""
+                      onChange={(e) => {
+                        if (e.target.value) handleAssignCameraToSlot(screen.id, slotIdx, e.target.value);
+                      }}
+                      className="mt-2 bg-[#11161F] border border-[#222C3D] text-[#CBD5E1] text-xs rounded px-2 py-1 focus:outline-none focus:border-[#2563EB]"
+                    >
+                      <option value="">Назначить камеру…</option>
+                      {cameras.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name} ({c.ip})
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
+  return (
+    <div className="flex flex-1 min-h-0 overflow-hidden bg-[#0A0D12]">
+      {/* Left Sidebar (268px) — Camera Tree, Multi-Screen Selector, Active PTZ Controls */}
+      <aside className="w-[268px] shrink-0 bg-[#11161F] border-r border-[#222C3D] flex flex-col min-h-0">
+        {/* Multi-screen workspace selector */}
+        <div className="p-3 border-b border-[#222C3D]">
+          <div className="flex items-center justify-between mb-2">
+            <span className="text-xs font-semibold text-[#94A3B8]">Экраны и мониторы</span>
+            <button
+              type="button"
+              onClick={handleAddScreen}
+              title="Добавить новый экран"
+              className="inline-flex items-center gap-1 text-xs font-medium text-[#60A5FA] hover:text-white transition-colors whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Новый экран
+            </button>
+          </div>
+          <div className="space-y-1">
+            {screens.map((scr) => {
+              const isCurrent = scr.id === activeScreen.id;
+              return (
+                <div
+                  key={scr.id}
+                  className={`flex items-center justify-between gap-1 px-2.5 py-1.5 rounded text-xs transition-colors ${
+                    isCurrent
+                      ? 'bg-[#171E2B] text-white border border-[#2563EB]/60'
+                      : 'text-[#94A3B8] hover:bg-[#151C27] hover:text-[#E2E8F0] border border-transparent'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelectScreen(scr.id);
+                      setSoloCameraId(null);
+                    }}
+                    className="flex items-center gap-2 min-w-0 flex-1 text-left"
+                  >
+                    <Monitor className="w-3.5 h-3.5 shrink-0 text-[#60A5FA]" />
+                    <span className="truncate font-medium">{scr.name}</span>
+                  </button>
+                  <span className="font-mono text-[11px] tabular-nums text-[#64748B] shrink-0">
+                    {scr.layout}
+                  </span>
+                  {screens.length > 1 && (
+                    <button
+                      type="button"
+                      title="Удалить экран"
+                      onClick={() => handleDeleteScreen(scr.id)}
+                      className="p-0.5 text-[#64748B] hover:text-[#EF4444] shrink-0"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Camera Tree */}
+        <div className="p-3 border-b border-[#222C3D]">
+          <div className="flex items-center justify-between mb-2">
+            <span className="text-xs font-semibold text-[#94A3B8]">
+              Камеры · <span className="font-mono tabular-nums text-[#E2E8F0]">{cameras.length}</span>
+            </span>
+            <button
+              type="button"
+              onClick={onOpenScanner}
+              className="text-xs text-[#60A5FA] hover:text-white transition-colors whitespace-nowrap shrink-0"
+            >
+              Добавить
+            </button>
+          </div>
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-[#64748B] absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Фильтр по имени, IP, бренду…"
+              className="w-full bg-[#0A0D12] border border-[#222C3D] rounded pl-8 pr-2.5 py-1.5 text-xs text-[#E2E8F0] placeholder:text-[#64748B] focus:outline-none focus:border-[#2563EB]"
+            />
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-2 space-y-1">
+          {filteredCameras.length === 0 ? (
+            <div className="p-4 text-center">
+              <p className="text-xs text-[#94A3B8]">Камеры не найдены</p>
+              <button
+                type="button"
+                onClick={onOpenScanner}
+                className="mt-2 px-3 py-1.5 text-xs font-medium bg-[#2563EB] text-white rounded hover:bg-[#1D4ED8]"
+              >
+                Сканировать сеть
+              </button>
+            </div>
+          ) : (
+            filteredCameras.map((cam) => {
+              const isSelectedCam = activeCamera?.id === cam.id;
+              return (
+                <div
+                  key={cam.id}
+                  draggable
+                  onDragStart={(e) => {
+                    setDragCameraId(cam.id);
+                    e.dataTransfer.setData('text/plain', cam.id);
+                  }}
+                  onClick={() => {
+                    const existingIdx = activeScreen.slots.indexOf(cam.id);
+                    if (existingIdx >= 0) {
+                      setSelectedSlotIdx(existingIdx);
+                      setSoloCameraId(null);
+                    } else {
+                      handleAssignCameraToSlot(activeScreen.id, selectedSlotIdx, cam.id);
+                    }
+                  }}
+                  onDoubleClick={() => setSoloCameraId(cam.id)}
+                  className={`px-2.5 py-2 rounded cursor-pointer transition-colors border ${
+                    isSelectedCam
+                      ? 'bg-[#171E2B] border-[#2563EB]/60'
+                      : 'bg-transparent border-transparent hover:bg-[#151C27]'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#F1F5F9] truncate">{cam.name}</span>
+                    {cam.connectionType === 'Wi-Fi' ? (
+                      <Wifi className="w-3 h-3 text-[#64748B] shrink-0" />
+                    ) : (
+                      <Network className="w-3 h-3 text-[#64748B] shrink-0" />
+                    )}
+                  </div>
+                  <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[#94A3B8] truncate">
+                    <span className="font-mono tabular-nums">{cam.ip}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="truncate">
+                      {cam.deviceKind === 'dvr' && cam.channelNumber ? `DVR Кан. ${cam.channelNumber}` : cam.brandLabel}
+                    </span>
+                    {cam.isRecording && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono text-[#EF4444]">REC</span>
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* Active Camera PTZ & Audio Control Dock */}
+        {activeCamera && (
+          <div className="p-3 border-t border-[#222C3D] bg-[#0D121A] shrink-0">
+            <div className="flex items-center justify-between mb-2">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-white truncate">{activeCamera.name}</p>
+                <p className="text-[11px] font-mono tabular-nums text-[#64748B]">
+                  {activeCamera.ptz.supported
+                    ? `PTZ · Z ${activeCamera.ptz.zoom.toFixed(1)}x`
+                    : 'Фиксированный объектив'}
+                </p>
+              </div>
+              {activeCamera.ptz.supported && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onPtzCommand(activeCamera.id, { patrolling: !activeCamera.ptz.patrolling })
+                  }
+                  className={`px-2 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
+                    activeCamera.ptz.patrolling
+                      ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                      : 'bg-[#171E2B] text-[#CBD5E1] border-[#263246] hover:text-white'
+                  }`}
+                >
+                  {activeCamera.ptz.patrolling ? 'Патруль вкл' : 'Патруль'}
+                </button>
+              )}
+            </div>
+
+            {activeCamera.ptz.supported ? (
+              <>
+                <div className="flex items-center justify-between gap-2">
+                  {/* 4-way PTZ D-Pad + Home */}
+                  <div className="grid grid-cols-3 gap-1 w-[108px]">
+                    <div />
+                    <button
+                      type="button"
+                      title="Наклон вверх"
+                      onClick={() => handlePtzNudge(0, 18)}
+                      className="h-8 flex items-center justify-center bg-[#171E2B] hover:bg-[#222E42] border border-[#263246] rounded text-[#E2E8F0]"
+                    >
+                      <ChevronUp className="w-4 h-4" />
+                    </button>
+                    <div />
+                    <button
+                      type="button"
+                      title="Поворот влево"
+                      onClick={() => handlePtzNudge(-22, 0)}
+                      className="h-8 flex items-center justify-center bg-[#171E2B] hover:bg-[#222E42] border border-[#263246] rounded text-[#E2E8F0]"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      title="Исходная позиция"
+                      onClick={() =>
+                        onPtzCommand(activeCamera.id, { pan: 0, tilt: 0, zoom: 1, patrolling: false })
+                      }
+                      className="h-8 flex items-center justify-center bg-[#171E2B] hover:bg-[#222E42] border border-[#263246] rounded text-[#60A5FA]"
+                    >
+                      <Home className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      title="Поворот вправо"
+                      onClick={() => handlePtzNudge(22, 0)}
+                      className="h-8 flex items-center justify-center bg-[#171E2B] hover:bg-[#222E42] border border-[#263246] rounded text-[#E2E8F0]"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                    <div />
+                    <button
+                      type="button"
+                      title="Наклон вниз"
+                      onClick={() => handlePtzNudge(0, -18)}
+                      className="h-8 flex items-center justify-center bg-[#171E2B] hover:bg-[#222E42] border border-[#263246] rounded text-[#E2E8F0]"
+                    >
+                      <ChevronDown className="w-4 h-4" />
+                    </button>
+                    <div />
+                  </div>
+
+                  {/* Optical/Digital Zoom + Presets */}
+                  <div className="flex-1 flex flex-col gap-1.5">
+                    <div className="grid grid-cols-2 gap-1">
+                      <button
+                        type="button"
+                        onClick={() => handlePtzNudge(0, 0, 0.35)}
+                        className="h-8 flex items-center justify-center gap-1 bg-[#171E2B] hover:bg-[#222E42] border border-[#263246] rounded text-xs text-[#E2E8F0]"
+                      >
+                        <ZoomIn className="w-3.5 h-3.5" />
+                        Зум +
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handlePtzNudge(0, 0, -0.35)}
+                        className="h-8 flex items-center justify-center gap-1 bg-[#171E2B] hover:bg-[#222E42] border border-[#263246] rounded text-xs text-[#E2E8F0]"
+                      >
+                        <ZoomOut className="w-3.5 h-3.5" />
+                        Зум −
+                      </button>
+                    </div>
+
+                    {/* Presets list */}
+                    <div className="flex flex-wrap gap-1 max-h-14 overflow-y-auto">
+                      {activeCamera.ptz.presets.map((preset) => (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() =>
+                            onPtzCommand(activeCamera.id, {
+                              pan: preset.pan,
+                              tilt: preset.tilt,
+                              zoom: preset.zoom,
+                              patrolling: false,
+                            })
+                          }
+                          className="px-2 py-1 text-[11px] bg-[#141B26] hover:bg-[#1E2A3D] border border-[#232F42] rounded text-[#CBD5E1] truncate max-w-full"
+                        >
+                          {preset.name}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="text"
+                        value={newPresetName}
+                        onChange={(e) => setNewPresetName(e.target.value)}
+                        placeholder="Новый пресет…"
+                        className="flex-1 min-w-0 bg-[#0A0D12] border border-[#222C3D] rounded px-2 py-1 text-[11px] text-white placeholder:text-[#64748B] focus:outline-none focus:border-[#2563EB]"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleSavePreset}
+                        title="Сохранить пресет"
+                        className="px-2 py-1 bg-[#171E2B] hover:bg-[#2563EB] border border-[#263246] rounded text-[11px] text-white shrink-0"
+                      >
+                        <Crosshair className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <p className="text-[11px] text-[#64748B]">
+                Выберите поворотную камеру (Главный вход, Парковка, Склад, Ворота) для управления PTZ.
+              </p>
+            )}
+
+            {/* Audio volume slider for selected camera */}
+            {activeCamera.audioEnabled && (
+              <div className="mt-2.5 pt-2 border-t border-[#1E2736] flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleToggleAudio(activeCamera)}
+                  className="text-[#94A3B8] hover:text-white shrink-0"
+                >
+                  {activeCamera.audioMuted ? (
+                    <VolumeX className="w-3.5 h-3.5" />
+                  ) : (
+                    <Volume2 className="w-3.5 h-3.5 text-[#60A5FA]" />
+                  )}
+                </button>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={activeCamera.audioMuted ? 0 : activeCamera.audioVolume}
+                  onChange={(e) => handleVolumeChange(activeCamera, Number(e.target.value))}
+                  aria-label="Громкость камеры"
+                  className="flex-1 h-1.5 cursor-pointer"
+                />
+                <span className="font-mono text-[11px] tabular-nums text-[#94A3B8] w-7 text-right">
+                  {activeCamera.audioMuted ? '0%' : `${activeCamera.audioVolume}%`}
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+      </aside>
+
+      {/* Main Live Grid Viewport */}
+      <main className="flex-1 flex flex-col min-w-0 min-h-0">
+        {/* Grid & Screen Control Toolbar */}
+        <div className="h-12 shrink-0 bg-[#11161F] border-b border-[#222C3D] px-4 flex items-center justify-between gap-4 overflow-x-auto">
+          {/* Left: Flexible grid selector + step +/- */}
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="text-xs text-[#94A3B8] flex items-center gap-1.5 whitespace-nowrap shrink-0">
+              <Grid2x2 className="w-3.5 h-3.5" />
+              Сетка:
+            </span>
+            <div className="flex items-center gap-0.5 p-0.5 bg-[#0A0D12] border border-[#222C3D] rounded-md">
+              {LAYOUT_STEPS.map((layout) => {
+                const isActive = !soloCameraId && activeScreen.layout === layout;
+                return (
+                  <button
+                    key={layout}
+                    type="button"
+                    onClick={() => handleSetLayout(layout)}
+                    className={`px-2.5 py-1 text-xs font-mono tabular-nums rounded transition-colors whitespace-nowrap shrink-0 ${
+                      isActive
+                        ? 'bg-[#2563EB] text-white font-semibold'
+                        : 'text-[#94A3B8] hover:text-white hover:bg-[#171E2B]'
+                    }`}
+                  >
+                    {layout}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center gap-1 ml-1">
+              <button
+                type="button"
+                title="Уменьшить число камер в сетке"
+                onClick={() => handleStepLayout(-1)}
+                className="p-1.5 bg-[#171E2B] hover:bg-[#222E42] border border-[#263246] rounded text-[#CBD5E1] hover:text-white"
+              >
+                <Minus className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                title="Нарастить число камер в сетке"
+                onClick={() => handleStepLayout(1)}
+                className="p-1.5 bg-[#171E2B] hover:bg-[#222E42] border border-[#263246] rounded text-[#CBD5E1] hover:text-white"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {soloCameraId && (
+              <button
+                type="button"
+                onClick={() => setSoloCameraId(null)}
+                className="ml-2 px-2.5 py-1 text-xs font-medium bg-[#1E3A8A]/40 border border-[#2563EB]/60 text-[#93C5FD] hover:text-white rounded whitespace-nowrap shrink-0"
+              >
+                Вернуться к сетке ({activeScreen.layout})
+              </button>
+            )}
+          </div>
+
+          {/* Right: OSD, Motion zones, Multi-monitor detach */}
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowOsd((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
+                showOsd
+                  ? 'bg-[#171E2B] border-[#334155] text-white'
+                  : 'bg-transparent border-[#222C3D] text-[#94A3B8] hover:text-white'
+              }`}
+            >
+              <Eye className="w-3.5 h-3.5" />
+              OSD
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowMotionZones((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
+                showMotionZones
+                  ? 'bg-[#1E3A8A]/40 border-[#2563EB] text-[#93C5FD]'
+                  : 'bg-transparent border-[#222C3D] text-[#94A3B8] hover:text-white'
+              }`}
+            >
+              <Scan className="w-3.5 h-3.5" />
+              Зоны движения
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleDetachToMonitor(secondaryScreen || activeScreen)}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
+                dualScreenMode
+                  ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                  : 'bg-[#171E2B] border-[#263246] text-[#E2E8F0] hover:bg-[#1F2A3C]'
+              }`}
+            >
+              <Columns2 className="w-3.5 h-3.5" />
+              {dualScreenMode ? '2 экрана активны' : 'На 2-й монитор'}
+            </button>
+          </div>
+        </div>
+
+        {/* Video Grid Area (Single Screen, Dual-Monitor Split, or Clean Empty State) */}
+        {cameras.length === 0 ? (
+          <div className="flex-1 min-h-0 p-6 flex items-center justify-center">
+            <div className="max-w-lg w-full bg-[#11161F] border border-[#222C3D] rounded-lg p-8 text-center">
+              <Radar className="w-8 h-8 text-[#2563EB] mx-auto mb-3" />
+              <h2 className="text-base font-semibold text-white">
+                Реальные камеры и DVR пока не подключены
+              </h2>
+              <p className="text-xs text-[#94A3B8] mt-2 leading-relaxed">
+                Запустите автопоиск по всем адаптерам Wi-Fi и LAN (<span className="font-mono text-[#CBD5E1]">1–254 + ONVIF WS-Discovery</span>), чтобы найти реальные IP-камеры и многоканальные DVR/NVR, или добавьте устройство вручную по IP-адресу.
+              </p>
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={onOpenScanner}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-md transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Radar className="w-3.5 h-3.5" />
+                  Сканировать сеть (Wi-Fi / LAN)
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenManualAdd}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium bg-[#171E2B] hover:bg-[#222E42] border border-[#263246] text-[#E2E8F0] rounded-md transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Добавить камеру / DVR вручную
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="flex-1 min-h-0 p-2 flex gap-2 overflow-hidden">
+            <div className="flex-1 min-w-0 flex flex-col min-h-0">
+              {dualScreenMode && (
+                <div className="mb-1 flex items-center justify-between px-1 text-xs text-[#94A3B8]">
+                  <span className="font-medium text-[#E2E8F0]">{activeScreen.name}</span>
+                  <span className="font-mono tabular-nums">Монитор 1 · Сетка {activeScreen.layout}</span>
+                </div>
+              )}
+              {renderGridForScreen(activeScreen, true)}
+            </div>
+
+            {dualScreenMode && secondaryScreen && (
+              <div className="flex-1 min-w-0 flex flex-col min-h-0 border-l border-[#222C3D] pl-2">
+                <div className="mb-1 flex items-center justify-between px-1 text-xs text-[#94A3B8]">
+                  <span className="font-medium text-[#E2E8F0] flex items-center gap-1.5">
+                    <Radio className="w-3 h-3 text-[#16A34A]" />
+                    {secondaryScreen.name}
+                  </span>
+                  <span className="font-mono tabular-nums">Монитор 2 · Сетка {secondaryScreen.layout}</span>
+                </div>
+                {renderGridForScreen(secondaryScreen, false)}
+              </div>
+            )}
+          </div>
+        )}
+      </main>
+    </div>
+  );
+};

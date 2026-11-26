@@ -1,0 +1,186 @@
+export type CameraProtocol = 'ONVIF' | 'RTSP' | 'HTTP-MJPEG';
+
+export type CameraStatus = 'online' | 'connecting' | 'auth_required' | 'offline';
+
+export type RecordingMode = 'continuous' | 'motion' | 'scheduled' | 'off';
+
+export type GridLayoutId = '1' | '4' | '6' | '8' | '9' | '12' | '16';
+
+export type StreamQuality = 'main' | 'sub';
+
+export type DeviceKind = 'camera' | 'dvr';
+
+export interface PtzPreset {
+  id: string;
+  name: string;
+  pan: number;
+  tilt: number;
+  zoom: number;
+}
+
+export interface PtzState {
+  supported: boolean;
+  pan: number;   // -100 to 100
+  tilt: number;  // -100 to 100
+  zoom: number;  // 1.0 to 4.0
+  patrolling: boolean;
+  presets: PtzPreset[];
+}
+
+export interface MotionConfig {
+  enabled: boolean;
+  sensitivity: number; // 1 to 100
+  alarmSound: boolean;
+  // 8 columns x 6 rows = 48 booleans
+  zones: boolean[];
+}
+
+export interface Camera {
+  id: string;
+  name: string;
+  location: string;
+  ip: string;
+  port: number;
+  httpPort: number;
+  protocol: CameraProtocol;
+  deviceKind: DeviceKind;
+  channelNumber?: number;
+  dvrTotalChannels?: number;
+  parentDeviceIp?: string;
+  brandId: string;
+  brandLabel: string;
+  model: string;
+  connectionType: 'LAN' | 'Wi-Fi';
+  username: string;
+  hasPassword: boolean;
+  rtspMainUrl: string;
+  rtspSubUrl: string;
+  streamQuality: StreamQuality;
+  status: CameraStatus;
+  resolution: string;
+  fps: number;
+  bitrateKbps: number;
+  codec: 'H.265' | 'H.264' | 'MJPEG';
+  recordingMode: RecordingMode;
+  isRecording: boolean;
+  audioEnabled: boolean;
+  audioMuted: boolean;
+  audioVolume: number; // 0 to 100
+  talkbackSupported: boolean;
+  irNightMode: boolean;
+  ptz: PtzState;
+  motion: MotionConfig;
+  lastSeen: string;
+}
+
+export interface DiscoveredDevice {
+  id: string;
+  ip: string;
+  mac: string;
+  manufacturer: string;
+  model: string;
+  brandId: string;
+  deviceKind: DeviceKind;
+  defaultChannels: number;
+  connectionType: 'LAN' | 'Wi-Fi';
+  interfaceName: string;
+  subnetCidr: string;
+  discoveryMethod: 'ONVIF WS-Discovery' | 'TCP-сканер портов' | 'ONVIF + TCP';
+  openPorts: number[];
+  onvifUrl?: string;
+  httpBanner?: string;
+  suggestedRtsp: string;
+  requiresAuth: boolean;
+  alreadyAdded: boolean;
+  ptzSupported?: boolean;
+  audioSupported?: boolean;
+}
+
+export interface NetworkInterfaceInfo {
+  name: string;
+  address: string;
+  netmask: string;
+  cidr: string;
+  type: 'Wi-Fi' | 'Ethernet' | 'Local';
+}
+
+export interface ScreenWorkspace {
+  id: string;
+  name: string;
+  layout: GridLayoutId;
+  monitorIndex: number;
+  // Slot index -> cameraId | null
+  slots: (string | null)[];
+}
+
+export interface RecordingSegment {
+  id: string;
+  cameraId: string;
+  date: string; // YYYY-MM-DD
+  startMinute: number; // 0..1439
+  endMinute: number;   // 1..1440
+  type: 'continuous' | 'motion' | 'alarm';
+  sizeMb: number;
+}
+
+export type SecurityEventType = 'motion' | 'alarm' | 'connection' | 'snapshot' | 'offline';
+
+export interface SecurityEvent {
+  id: string;
+  cameraId: string;
+  cameraName: string;
+  timestamp: string; // ISO
+  type: SecurityEventType;
+  severity: 'info' | 'warning' | 'critical';
+  message: string;
+  minuteOfDay: number;
+  thumbnailUrl?: string;
+  acknowledged: boolean;
+}
+
+export interface SnapshotItem {
+  id: string;
+  cameraId: string;
+  cameraName: string;
+  timestamp: string;
+  filename: string;
+  dataUrl: string;
+  resolution: string;
+}
+
+// 7 days (0=Mon..6=Sun) x 24 hours: 0=off, 1=continuous, 2=motion
+export type ScheduleCellState = 0 | 1 | 2;
+export type ScheduleMatrix = ScheduleCellState[][];
+
+export interface NvrSystemSettings {
+  serverName: string;
+  storagePathWindows: string;
+  maxStorageGb: number;
+  usedStorageGb: number;
+  cyclicOverwrite: boolean;
+  retentionDays: number;
+  autoStartWindows: boolean;
+  hardwareAcceleration: 'd3d11va' | 'dxva2' | 'cuda' | 'cpu';
+  multiMonitorAutoLaunch: boolean;
+  ffmpegPath: string;
+  defaultUsername: string;
+  scanSubnetDefault: string;
+  scanAllInterfaces: boolean;
+}
+
+export interface NvrBootstrapResponse {
+  cameras: Camera[];
+  screens: ScreenWorkspace[];
+  schedules: Record<string, ScheduleMatrix>;
+  recordings: RecordingSegment[];
+  events: SecurityEvent[];
+  snapshots: SnapshotItem[];
+  settings: NvrSystemSettings;
+  interfaces: NetworkInterfaceInfo[];
+  runtime: {
+    platform: string;
+    ffmpegAvailable: boolean;
+    nodeVersion: string;
+    isElectron: boolean;
+  };
+}

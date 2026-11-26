@@ -1,0 +1,51 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Manrope", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --color-obsidian: #0A0D12;
+  --color-surface: #11161F;
+  --color-surface-elevated: #171E2B;
+  --color-border-subtle: #222C3D;
+  --color-signal: #2563EB;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: #0A0D12;
+    color: #E6ECF5;
+    font-family: "Manrope", system-ui, -apple-system, sans-serif;
+    letter-spacing: 0.01em;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Precision dark scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #0A0D12;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #232F42;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #33445E;
+}
+
+/* Custom range inputs */
+input[type="range"] {
+  accent-color: #2563EB;
+}
