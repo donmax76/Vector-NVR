@@ -61,9 +61,9 @@ jobs:
       - name: Установить зависимости и Electron + FFmpeg
         shell: pwsh
         run: |
-          npm install
-          npm install -D electron electron-builder
-          npm install --no-save ffmpeg-static
+          npm install --legacy-peer-deps
+          npm install -D --legacy-peer-deps electron electron-builder
+          npm install --no-save --legacy-peer-deps ffmpeg-static
 
       - name: Подготовить встроенный FFmpeg для Windows
         shell: pwsh
