@@ -1,4 +1,5 @@
 import express from 'express';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
@@ -9,7 +10,7 @@ const __dirname = path.dirname(__filename);
 
 async function startServer() {
   const app = express();
-  registerNvrApi(app);
+  const streamHub = registerNvrApi(app);
 
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
@@ -27,7 +28,10 @@ async function startServer() {
   }
 
   const PORT = Number(process.env.PORT) || 3000;
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = http.createServer(app);
+  streamHub.attach(server);
+  server.on('close', () => streamHub.closeAll());
+  server.listen(PORT, '0.0.0.0', () => {
     console.log(`Vektor NVR server running on http://localhost:${PORT}`);
   });
 }

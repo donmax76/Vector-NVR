@@ -63,7 +63,12 @@ export const DetachedMonitorView: React.FC<DetachedMonitorViewProps> = ({ screen
               className={`min-h-0 bg-[#0D1118] border border-[#1E2736] rounded overflow-hidden ${spanClass}`}
             >
               {cam ? (
-                <CameraCanvasFeed camera={cam} showOsd compact={count >= 9} />
+                <CameraCanvasFeed
+                  camera={cam}
+                  showOsd
+                  compact={count >= 9}
+                  forceMainStream={screen.layout === '1'}
+                />
               ) : (
                 <div className="w-full h-full flex items-center justify-center text-xs font-mono text-[#475569]">
                   Канал {idx + 1}

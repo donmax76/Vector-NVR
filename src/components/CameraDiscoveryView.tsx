@@ -10,6 +10,7 @@ import {
   Plus,
   Radar,
   RefreshCw,
+  Stethoscope,
   Trash2,
   Video,
   Wifi,
@@ -17,10 +18,12 @@ import {
 } from 'lucide-react';
 import type {
   Camera,
+  DeviceDiagnosticReport,
   DeviceKind,
   DiscoveredDevice,
   NetworkInterfaceInfo,
   ScreenWorkspace,
+  StreamTransportMode,
 } from '../types/nvr';
 import {
   CAMERA_BRAND_PROFILES,
@@ -77,6 +80,8 @@ export const CameraDiscoveryView: React.FC<CameraDiscoveryViewProps> = ({
     scannedSubnets: string[];
     scannedHosts: number;
     onvifResponses: number;
+    sadpResponses: number;
+    arpHostsCount: number;
     durationMs: number;
   } | null>(null);
   const [discovered, setDiscovered] = useState<DiscoveredDevice[]>([]);
@@ -89,17 +94,21 @@ export const CameraDiscoveryView: React.FC<CameraDiscoveryViewProps> = ({
 
   // Manual Add Camera or Multi-Channel DVR form
   const [showManualForm, setShowManualForm] = useState(initialOpenManual);
-  const [manualKind, setManualKind] = useState<DeviceKind>('camera');
+  const [manualKind, setManualKind] = useState<DeviceKind>('dvr');
   const [manualChannelCount, setManualChannelCount] = useState<number>(8);
   const [manualName, setManualName] = useState('');
-  const [manualIp, setManualIp] = useState('192.168.1.100');
+  const [manualIp, setManualIp] = useState('192.168.1.5');
   const [manualPort, setManualPort] = useState(554);
+  const [manualHttpPort, setManualHttpPort] = useState(80);
   const [manualBrandId, setManualBrandId] = useState('hikvision');
   const [manualConnType, setManualConnType] = useState<'LAN' | 'Wi-Fi'>('LAN');
+  const [manualTransport, setManualTransport] = useState<StreamTransportMode>('auto');
   const [manualUser, setManualUser] = useState('admin');
   const [manualPass, setManualPass] = useState('');
   const [manualCustomUrl, setManualCustomUrl] = useState('');
   const [manualTesting, setManualTesting] = useState(false);
+  const [manualDiagnosing, setManualDiagnosing] = useState(false);
+  const [diagReport, setDiagReport] = useState<DeviceDiagnosticReport | null>(null);
   const [manualSaving, setManualSaving] = useState(false);
   const [manualProbeMsg, setManualProbeMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -134,6 +143,8 @@ export const CameraDiscoveryView: React.FC<CameraDiscoveryViewProps> = ({
         scannedSubnets: data.scannedSubnets || [cidr],
         scannedHosts: data.scannedHosts || 0,
         onvifResponses: data.onvifResponses || 0,
+        sadpResponses: data.sadpResponses || 0,
+        arpHostsCount: data.arpHostsCount || 0,
         durationMs: data.durationMs || 0,
       });
 
@@ -328,6 +339,7 @@ export const CameraDiscoveryView: React.FC<CameraDiscoveryViewProps> = ({
         body: JSON.stringify({
           ip: manualIp,
           port: manualPort,
+          httpPort: manualHttpPort,
           username: manualUser,
           password: manualPass,
           brandId: manualBrandId,
@@ -341,6 +353,48 @@ export const CameraDiscoveryView: React.FC<CameraDiscoveryViewProps> = ({
     } finally {
       setManualTesting(false);
     }
+  };
+
+  const handleRunDiagnostics = async () => {
+    if (!manualIp.trim()) return;
+    setManualDiagnosing(true);
+    setDiagReport(null);
+    setManualProbeMsg(null);
+    try {
+      const res = await fetch('/api/network/diagnose', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ip: manualIp.trim(),
+          port: Number(manualPort) || 554,
+          httpPort: Number(manualHttpPort) || 80,
+          username: manualUser,
+          password: manualPass,
+          brandId: manualBrandId,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Ошибка диагностики');
+      setDiagReport(data as DeviceDiagnosticReport);
+    } catch (err) {
+      setManualProbeMsg({ ok: false, text: `Ошибка диагностики: ${String(err)}` });
+    } finally {
+      setManualDiagnosing(false);
+    }
+  };
+
+  const applyDiagnosticsToForm = () => {
+    if (!diagReport) return;
+    setManualBrandId(diagReport.detectedBrandId || manualBrandId);
+    setManualKind(diagReport.detectedKind);
+    if (diagReport.detectedKind === 'dvr') {
+      setManualChannelCount(diagReport.detectedChannels || 8);
+    }
+    if (diagReport.detectedModel && !manualName.trim()) {
+      setManualName(diagReport.detectedModel);
+    }
+    setManualTransport(diagReport.recommendedTransport || 'auto');
+    onNotify('Параметры диагностики применены к форме подключения');
   };
 
   const handleManualSave = async (e: React.FormEvent) => {
@@ -358,10 +412,12 @@ export const CameraDiscoveryView: React.FC<CameraDiscoveryViewProps> = ({
             name: manualName.trim() || `DVR ${manualIp.split('.').pop()}`,
             ip: manualIp.trim(),
             port: Number(manualPort) || 554,
+            httpPort: Number(manualHttpPort) || 80,
             brandId: manualBrandId,
             brandLabel: profile.name.split(' /')[0],
-            model: `DVR/NVR (${manualChannelCount} кан.)`,
+            model: diagReport?.detectedModel || `DVR/NVR (${manualChannelCount} кан.)`,
             connectionType: manualConnType,
+            streamTransport: manualTransport,
             username: manualUser,
             password: manualPass,
             channelCount: manualChannelCount,
@@ -387,10 +443,12 @@ export const CameraDiscoveryView: React.FC<CameraDiscoveryViewProps> = ({
           location: manualConnType === 'Wi-Fi' ? 'Wi-Fi вручную' : 'LAN вручную',
           ip: manualIp.trim(),
           port: Number(manualPort) || 554,
+          httpPort: Number(manualHttpPort) || 80,
           brandId: manualBrandId,
           brandLabel: profile.name.split(' /')[0],
-          model: manualCustomUrl ? 'Пользовательский RTSP' : profile.name,
+          model: manualCustomUrl ? 'Пользовательский RTSP' : diagReport?.detectedModel || profile.name,
           connectionType: manualConnType,
+          streamTransport: manualTransport,
           username: manualUser,
           password: manualPass,
           customRtspUrl: manualCustomUrl.trim() || undefined,
@@ -452,7 +510,7 @@ export const CameraDiscoveryView: React.FC<CameraDiscoveryViewProps> = ({
                 Поиск реальных камер и DVR/NVR в локальной сети (Wi-Fi и LAN)
               </h1>
               <p className="text-xs text-[#94A3B8] mt-1 max-w-2xl">
-                Полное сканирование подсетей <span className="font-mono text-[#CBD5E1]">/24 (1–254)</span> по всем активным адаптерам Wi-Fi/Ethernet, мультикаст <span className="font-mono text-[#CBD5E1]">ONVIF WS-Discovery</span> (UDP 3702) и проверка портов камер и DVR (<span className="font-mono text-[#CBD5E1]">554, 8000, 37777, 34567, 8899, 8554, 9000</span>). Виртуальные устройства полностью исключены.
+                Поиск по протоколам <span className="font-mono text-[#CBD5E1]">Hikvision SADP (UDP 37020)</span>, <span className="font-mono text-[#CBD5E1]">ONVIF WS-Discovery (UDP 3702)</span>, таблице <span className="font-mono text-[#CBD5E1]">ARP</span> и бережное сканирование <span className="font-mono text-[#CBD5E1]">/24 (1–254)</span> для Wi-Fi и Ethernet.
               </p>
             </div>
             <button
@@ -550,7 +608,15 @@ export const CameraDiscoveryView: React.FC<CameraDiscoveryViewProps> = ({
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>
-                  Откликов ONVIF: <strong className="font-mono tabular-nums text-white">{scanSummary.onvifResponses}</strong>
+                  Откликов SADP: <strong className="font-mono tabular-nums text-white">{scanSummary.sadpResponses}</strong>
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  ONVIF: <strong className="font-mono tabular-nums text-white">{scanSummary.onvifResponses}</strong>
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  ARP: <strong className="font-mono tabular-nums text-white">{scanSummary.arpHostsCount}</strong>
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>
@@ -895,14 +961,23 @@ export const CameraDiscoveryView: React.FC<CameraDiscoveryViewProps> = ({
                     className="w-full bg-[#0A0D12] border border-[#222C3D] rounded px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-[#2563EB]"
                   />
                 </div>
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-3 gap-2">
                   <div>
-                    <label className="block text-xs text-[#94A3B8] mb-1">Порт RTSP</label>
+                    <label className="block text-xs text-[#94A3B8] mb-1">RTSP</label>
                     <input
                       type="number"
                       value={manualPort}
                       onChange={(e) => setManualPort(Number(e.target.value))}
-                      className="w-full bg-[#0A0D12] border border-[#222C3D] rounded px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-[#2563EB]"
+                      className="w-full bg-[#0A0D12] border border-[#222C3D] rounded px-2.5 py-2 text-xs font-mono text-white focus:outline-none focus:border-[#2563EB]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-[#94A3B8] mb-1">HTTP</label>
+                    <input
+                      type="number"
+                      value={manualHttpPort}
+                      onChange={(e) => setManualHttpPort(Number(e.target.value))}
+                      className="w-full bg-[#0A0D12] border border-[#222C3D] rounded px-2.5 py-2 text-xs font-mono text-white focus:outline-none focus:border-[#2563EB]"
                     />
                   </div>
                   <div>
@@ -910,16 +985,16 @@ export const CameraDiscoveryView: React.FC<CameraDiscoveryViewProps> = ({
                     <select
                       value={manualConnType}
                       onChange={(e) => setManualConnType(e.target.value as 'LAN' | 'Wi-Fi')}
-                      className="w-full bg-[#0A0D12] border border-[#222C3D] rounded px-2.5 py-2 text-xs text-white"
+                      className="w-full bg-[#0A0D12] border border-[#222C3D] rounded px-2 py-2 text-xs text-white"
                     >
-                      <option value="LAN">LAN (Кабель)</option>
+                      <option value="LAN">LAN</option>
                       <option value="Wi-Fi">Wi-Fi</option>
                     </select>
                   </div>
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
                 <div>
                   <label className="block text-xs text-[#94A3B8] mb-1">Производитель / Профиль RTSP</label>
                   <select
@@ -932,6 +1007,19 @@ export const CameraDiscoveryView: React.FC<CameraDiscoveryViewProps> = ({
                         {p.name}
                       </option>
                     ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-[#94A3B8] mb-1">Транспорт видео</label>
+                  <select
+                    value={manualTransport}
+                    onChange={(e) => setManualTransport(e.target.value as StreamTransportMode)}
+                    className="w-full bg-[#0A0D12] border border-[#222C3D] rounded px-3 py-2 text-xs text-white"
+                  >
+                    <option value="auto">Авто (RTSP → ISAPI :80)</option>
+                    <option value="rtsp_tcp">RTSP TCP (порт {manualPort})</option>
+                    <option value="rtsp_udp">RTSP UDP (порт {manualPort})</option>
+                    <option value="isapi_http">HTTP ISAPI (порт {manualHttpPort})</option>
                   </select>
                 </div>
                 <div>
@@ -978,11 +1066,20 @@ export const CameraDiscoveryView: React.FC<CameraDiscoveryViewProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-[#1E2736]">
                 <span className="text-xs text-[#94A3B8]">
                   {manualKind === 'dvr'
-                    ? `Будет создано ${manualChannelCount} каналов с автоматической раскладкой в сетку.`
+                    ? `Будет создано ${manualChannelCount} каналов (Sub-поток в сетке, Main на весь экран).`
                     : 'Камера сразу добавится в первую свободную ячейку экрана.'}
                 </span>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={manualDiagnosing}
+                    onClick={handleRunDiagnostics}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium bg-[#1E3A8A]/40 hover:bg-[#1E3A8A]/60 border border-[#2563EB]/60 text-[#93C5FD] rounded"
+                  >
+                    {manualDiagnosing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Stethoscope className="w-3.5 h-3.5" />}
+                    {manualDiagnosing ? 'Диагностика…' : 'Диагностика IP'}
+                  </button>
                   <button
                     type="button"
                     disabled={manualTesting}
@@ -990,7 +1087,7 @@ export const CameraDiscoveryView: React.FC<CameraDiscoveryViewProps> = ({
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium bg-[#171E2B] hover:bg-[#222E42] border border-[#263246] text-[#E2E8F0] rounded"
                   >
                     {manualTesting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
-                    Проверить связь RTSP
+                    Проверить связь
                   </button>
                   <button
                     type="submit"
@@ -1012,6 +1109,50 @@ export const CameraDiscoveryView: React.FC<CameraDiscoveryViewProps> = ({
                 >
                   {manualProbeMsg.text}
                 </p>
+              )}
+
+              {diagReport && (
+                <div className="mt-3 bg-[#0A0D12] border border-[#222C3D] rounded-md p-4 space-y-3">
+                  <div className="flex flex-wrap items-start justify-between gap-3 pb-2.5 border-b border-[#1E2736]">
+                    <div>
+                      <div className="text-xs font-semibold text-white">
+                        Результат диагностики {diagReport.ip} · {diagReport.detectedModel}
+                      </div>
+                      <p className="text-xs text-[#CBD5E1] mt-1">{diagReport.summary}</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={applyDiagnosticsToForm}
+                      className="px-3 py-1.5 text-xs font-semibold bg-[#16A34A] hover:bg-[#15803D] text-white rounded whitespace-nowrap shrink-0"
+                    >
+                      Применить найденные параметры
+                    </button>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    {diagReport.steps.map((step) => (
+                      <div key={step.id} className="flex items-start gap-2 text-xs">
+                        <span
+                          className={`font-mono text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded shrink-0 mt-0.5 ${
+                            step.status === 'ok'
+                              ? 'bg-[#16A34A]/20 text-[#4ADE80]'
+                              : step.status === 'error'
+                              ? 'bg-[#EF4444]/20 text-[#FCA5A5]'
+                              : step.status === 'warn'
+                              ? 'bg-[#F59E0B]/20 text-[#FCD34D]'
+                              : 'bg-[#334155]/40 text-[#CBD5E1]'
+                          }`}
+                        >
+                          {step.status === 'ok' ? 'OK' : step.status === 'error' ? 'ERR' : step.status === 'warn' ? 'WARN' : 'INFO'}
+                        </span>
+                        <div className="min-w-0">
+                          <span className="font-medium text-white">{step.label}: </span>
+                          <span className="text-[#94A3B8] break-words">{step.detail}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
               )}
             </form>
           </section>

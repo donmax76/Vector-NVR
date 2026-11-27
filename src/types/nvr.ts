@@ -8,6 +8,8 @@ export type GridLayoutId = '1' | '4' | '6' | '8' | '9' | '12' | '16';
 
 export type StreamQuality = 'main' | 'sub';
 
+export type StreamTransportMode = 'auto' | 'rtsp_tcp' | 'rtsp_udp' | 'isapi_http';
+
 export type DeviceKind = 'camera' | 'dvr';
 
 export interface PtzPreset {
@@ -56,6 +58,7 @@ export interface Camera {
   rtspMainUrl: string;
   rtspSubUrl: string;
   streamQuality: StreamQuality;
+  streamTransport?: StreamTransportMode;
   status: CameraStatus;
   resolution: string;
   fps: number;
@@ -85,7 +88,13 @@ export interface DiscoveredDevice {
   connectionType: 'LAN' | 'Wi-Fi';
   interfaceName: string;
   subnetCidr: string;
-  discoveryMethod: 'ONVIF WS-Discovery' | 'TCP-сканер портов' | 'ONVIF + TCP';
+  discoveryMethod:
+    | 'ONVIF WS-Discovery'
+    | 'Hikvision SADP'
+    | 'SADP + TCP'
+    | 'ARP + TCP'
+    | 'TCP-сканер портов'
+    | 'ONVIF + TCP';
   openPorts: number[];
   onvifUrl?: string;
   httpBanner?: string;
@@ -94,6 +103,32 @@ export interface DiscoveredDevice {
   alreadyAdded: boolean;
   ptzSupported?: boolean;
   audioSupported?: boolean;
+}
+
+export interface DiagnosticStep {
+  id: string;
+  label: string;
+  status: 'ok' | 'warn' | 'error' | 'info';
+  detail: string;
+}
+
+export interface DeviceDiagnosticReport {
+  ip: string;
+  sameSubnet: boolean;
+  pcSubnets: string[];
+  openPorts: number[];
+  detectedBrandId: string;
+  detectedModel: string;
+  detectedKind: DeviceKind;
+  detectedChannels: number;
+  recommendedTransport: StreamTransportMode;
+  recommendedRtspPath?: string;
+  isapiPictureOk: boolean;
+  rtspDescribeOk: boolean;
+  ffmpegFrameOk: boolean;
+  streamEncryptionSuspected: boolean;
+  summary: string;
+  steps: DiagnosticStep[];
 }
 
 export interface NetworkInterfaceInfo {

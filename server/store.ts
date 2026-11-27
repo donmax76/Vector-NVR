@@ -214,6 +214,10 @@ class NvrStore {
     return quality === 'sub' ? entry.sub : entry.main;
   }
 
+  getCameraPassword(cameraId: string): string {
+    return this.state.cameraPasswords[cameraId] || '';
+  }
+
   private autoPlaceOnPrimaryScreen(camIds: string[], expandGrid = false) {
     const firstScreen = this.state.screens[0];
     if (!firstScreen) return;

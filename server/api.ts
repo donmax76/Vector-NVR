@@ -4,14 +4,16 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import {
+  diagnoseTargetDevice,
   discoverRealNetworkDevices,
   getLocalInterfaces,
   isPrivateLanIp,
   probeCameraConnection,
 } from './scanner.ts';
 import { nvrStore, SNAPSHOTS_DIR } from './store.ts';
+import { NvrStreamHub } from './streamHub.ts';
 import { buildChannelRtspUrl, buildRtspUrl, getBrandProfile } from '../src/data/rtspProfiles.ts';
-import type { Camera, ScheduleMatrix, ScreenWorkspace } from '../src/types/nvr.ts';
+import type { Camera, ScheduleMatrix, ScreenWorkspace, StreamTransportMode } from '../src/types/nvr.ts';
 
 function readAppVersion(): string {
   if (process.env.VEKTOR_APP_VERSION) {
@@ -36,7 +38,7 @@ function readAppVersion(): string {
 
 export const APP_VERSION = readAppVersion();
 
-function resolveFfmpegBinary(): { bin: string; available: boolean; bundled: boolean } {
+export function resolveFfmpegBinary(): { bin: string; available: boolean; bundled: boolean } {
   const envBin = process.env.VEKTOR_FFMPEG_PATH;
   if (envBin && fs.existsSync(envBin)) {
     return { bin: envBin, available: true, bundled: true };
@@ -71,6 +73,11 @@ function isSafeStreamUrl(raw: string): boolean {
   }
 }
 
+function normalizeTransport(val: unknown): StreamTransportMode {
+  if (val === 'rtsp_tcp' || val === 'rtsp_udp' || val === 'isapi_http') return val;
+  return 'auto';
+}
+
 function buildDvrChannelEntities(input: {
   name: string;
   ip: string;
@@ -84,6 +91,7 @@ function buildDvrChannelEntities(input: {
   password: string;
   channelCount: number;
   customUrlTemplate?: string;
+  streamTransport?: StreamTransportMode;
 }): { channels: Camera[]; secretUrlsById: Record<string, { main: string; sub: string }> } {
   const profile = getBrandProfile(input.brandId);
   const count = Math.max(1, Math.min(32, Math.floor(input.channelCount || 4)));
@@ -159,7 +167,9 @@ function buildDvrChannelEntities(input: {
       hasPassword: input.password.length > 0,
       rtspMainUrl: maskedMain,
       rtspSubUrl: maskedSub,
-      streamQuality: 'main',
+      // Use sub-stream by default for multi-channel DVRs (prevents 100Mbps NIC saturation; solo fullscreen auto-switches to main)
+      streamQuality: count > 1 ? 'sub' : 'main',
+      streamTransport: input.streamTransport || 'auto',
       status: 'online',
       resolution: '1920×1080',
       fps: 25,
@@ -193,7 +203,8 @@ function buildDvrChannelEntities(input: {
   return { channels, secretUrlsById };
 }
 
-export function registerNvrApi(app: express.Express) {
+export function registerNvrApi(app: express.Express): NvrStreamHub {
+  const streamHub = new NvrStreamHub(resolveFfmpegBinary);
   app.use(express.json({ limit: '8mb' }));
 
   app.get('/api/health', (_req, res) => {
@@ -243,9 +254,34 @@ export function registerNvrApi(app: express.Express) {
     }
   });
 
+  app.post('/api/network/diagnose', async (req, res) => {
+    try {
+      const ip = String(req.body?.ip || '').trim();
+      if (!ip) {
+        res.status(400).json({ error: 'Укажите IP-адрес для диагностики.' });
+        return;
+      }
+      const ff = resolveFfmpegBinary();
+      const report = await diagnoseTargetDevice({
+        ip,
+        port: Number(req.body?.port || 554),
+        httpPort: Number(req.body?.httpPort || 80),
+        username: String(req.body?.username || 'admin'),
+        password: String(req.body?.password || ''),
+        brandId: typeof req.body?.brandId === 'string' ? req.body.brandId : undefined,
+        ffmpegBin: ff.bin,
+        ffmpegAvailable: ff.available,
+      });
+      res.json(report);
+    } catch (err) {
+      res.status(500).json({ error: 'Ошибка диагностики устройства', details: String(err) });
+    }
+  });
+
   app.post('/api/cameras/probe', async (req, res) => {
     const ip = String(req.body?.ip || '').trim();
     const port = Number(req.body?.port || 554);
+    const httpPort = Number(req.body?.httpPort || 80);
     const username = String(req.body?.username || 'admin');
     const password = String(req.body?.password || '');
     const brandId = String(req.body?.brandId || 'universal_auto');
@@ -259,6 +295,7 @@ export function registerNvrApi(app: express.Express) {
     const result = await probeCameraConnection({
       ip,
       port,
+      httpPort,
       username,
       password,
       brandId,
@@ -313,6 +350,7 @@ export function registerNvrApi(app: express.Express) {
       rtspMainUrl: maskedMain,
       rtspSubUrl: maskedSub,
       streamQuality: 'main',
+      streamTransport: normalizeTransport(body.streamTransport),
       status: 'online',
       resolution: String(body.resolution || '1920×1080'),
       fps: Number(body.fps) || 25,
@@ -377,6 +415,7 @@ export function registerNvrApi(app: express.Express) {
       password: String(body.password || ''),
       channelCount,
       customUrlTemplate: typeof body.customRtspUrl === 'string' ? body.customRtspUrl.trim() : undefined,
+      streamTransport: normalizeTransport(body.streamTransport),
     });
 
     const added = nvrStore.addDvrChannels(channels, String(body.password || ''), secretUrlsById, dvrName);
@@ -508,6 +547,14 @@ export function registerNvrApi(app: express.Express) {
     if (typeof body.audioVolume === 'number') patch.audioVolume = Math.max(0, Math.min(100, body.audioVolume));
     if (typeof body.irNightMode === 'boolean') patch.irNightMode = body.irNightMode;
     if (body.streamQuality === 'main' || body.streamQuality === 'sub') patch.streamQuality = body.streamQuality;
+    if (
+      body.streamTransport === 'auto' ||
+      body.streamTransport === 'rtsp_tcp' ||
+      body.streamTransport === 'rtsp_udp' ||
+      body.streamTransport === 'isapi_http'
+    ) {
+      patch.streamTransport = body.streamTransport;
+    }
     if (body.motion && typeof body.motion === 'object') patch.motion = body.motion;
     if (body.ptz && typeof body.ptz === 'object') patch.ptz = body.ptz;
 
@@ -568,6 +615,9 @@ export function registerNvrApi(app: express.Express) {
     }
 
     const updated = nvrStore.updateCamera(id, patch, password, secretUrls);
+    if (password || patch.streamTransport || patch.username) {
+      streamHub.restartCamera(id);
+    }
     res.json({ camera: updated });
   });
 
@@ -577,6 +627,7 @@ export function registerNvrApi(app: express.Express) {
       res.status(404).json({ error: 'Камера не найдена' });
       return;
     }
+    streamHub.stopCamera(req.params.id);
     res.json({ deleted: true, screens: nvrStore.getPublicState().screens });
   });
 
@@ -735,4 +786,6 @@ export function registerNvrApi(app: express.Express) {
     const updated = nvrStore.updateSettings(req.body || {});
     res.json({ settings: updated });
   });
+
+  return streamHub;
 }

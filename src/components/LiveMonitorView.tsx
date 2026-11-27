@@ -32,7 +32,7 @@ import {
   X,
   Scan,
 } from 'lucide-react';
-import type { Camera, GridLayoutId, ScreenWorkspace } from '../types/nvr';
+import type { Camera, GridLayoutId, ScreenWorkspace, StreamTransportMode } from '../types/nvr';
 import { CameraCanvasFeed, type CameraFeedHandle } from './CameraCanvasFeed';
 import { nvrAudio } from '../utils/audioSynth';
 
@@ -346,7 +346,12 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                     showOsd={showOsd}
                     showMotionZones={showMotionZones}
                     compact={slotCount >= 9 && !isSolo}
+                    forceMainStream={isSolo || screen.layout === '1'}
                     onMotionDetected={onMotionDetected}
+                    onSwitchTransport={(id, transport) => {
+                      onUpdateCamera(id, { streamTransport: transport });
+                      onNotify(`Транспорт потока переключён: ${transport === 'isapi_http' ? 'HTTP ISAPI (порт 80)' : transport}`);
+                    }}
                   />
 
                   {/* Per-cell interactive toolbar revealed cleanly on hover/focus */}
@@ -830,6 +835,41 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                 </span>
               </div>
             )}
+
+            {/* Stream transport mode selector (Auto / RTSP TCP / RTSP UDP / HTTP ISAPI :80) */}
+            <div className="mt-2.5 pt-2 border-t border-[#1E2736] space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-[#94A3B8]">Транспорт видео</span>
+                {activeCamera.deviceKind === 'dvr' && activeCamera.parentDeviceIp && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const mode: StreamTransportMode = activeCamera.streamTransport || 'auto';
+                      cameras
+                        .filter((c) => c.parentDeviceIp === activeCamera.parentDeviceIp)
+                        .forEach((c) => onUpdateCamera(c.id, { streamTransport: mode }));
+                      onNotify(`Режим «${mode}» применён ко всем каналам DVR (${activeCamera.parentDeviceIp})`);
+                    }}
+                    className="text-[10px] text-[#60A5FA] hover:text-white transition-colors"
+                  >
+                    Ко всем кан. DVR
+                  </button>
+                )}
+              </div>
+              <select
+                value={activeCamera.streamTransport || 'auto'}
+                onChange={(e) => {
+                  const nextMode = e.target.value as StreamTransportMode;
+                  onUpdateCamera(activeCamera.id, { streamTransport: nextMode });
+                }}
+                className="w-full bg-[#0A0D12] border border-[#222C3D] rounded px-2 py-1 text-[11px] text-[#E2E8F0] focus:outline-none focus:border-[#2563EB]"
+              >
+                <option value="auto">Авто (RTSP → ISAPI :80)</option>
+                <option value="rtsp_tcp">RTSP TCP (порт {activeCamera.port})</option>
+                <option value="rtsp_udp">RTSP UDP (порт {activeCamera.port})</option>
+                <option value="isapi_http">HTTP ISAPI (порт {activeCamera.httpPort || 80})</option>
+              </select>
+            </div>
           </div>
         )}
       </aside>

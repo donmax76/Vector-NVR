@@ -22,7 +22,7 @@ export interface RunningNvrServer {
 
 export function startNvrServer(options: StartNvrServerOptions = {}): Promise<RunningNvrServer> {
   const app = express();
-  registerNvrApi(app);
+  const streamHub = registerNvrApi(app);
 
   const distDir = path.resolve(
     options.distDir ||
@@ -74,6 +74,8 @@ export function startNvrServer(options: StartNvrServerOptions = {}): Promise<Run
 
   return new Promise((resolve, reject) => {
     const server = http.createServer(app);
+    streamHub.attach(server);
+    server.on('close', () => streamHub.closeAll());
     server.once('error', (err) => reject(err));
     server.listen(port, host, () => {
       const addr = server.address();

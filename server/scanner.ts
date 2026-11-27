@@ -3,25 +3,44 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import type { DeviceKind, DiscoveredDevice, NetworkInterfaceInfo } from '../src/types/nvr.ts';
+import { execFile, spawn } from 'node:child_process';
+import type {
+  DeviceDiagnosticReport,
+  DeviceKind,
+  DiagnosticStep,
+  DiscoveredDevice,
+  NetworkInterfaceInfo,
+  StreamTransportMode,
+} from '../src/types/nvr.ts';
 import { PROBE_RTSP_CANDIDATES, buildRtspUrl } from '../src/data/rtspProfiles.ts';
+import {
+  buildDigestAuthHeader,
+  fetchHikvisionIsapiPicture,
+  isPrivateLanIpv4,
+  isValidJpegBuffer,
+  parseDigestChallenge,
+  probeHikvisionIsapi,
+} from './digestAuth.ts';
 
 // Primary fast sweep ports for IP cameras and DVR/NVR recorders
 const PRIMARY_CAMERA_DVR_PORTS = [554, 8000, 37777, 34567, 8899, 8554, 9000];
-// Follow-up ports checked only on responding hosts
-const SECONDARY_PORTS = [80, 8080, 8999, 2020, 5000];
+// Follow-up ports checked on responding or ARP-known hosts
+const SECONDARY_PORTS = [80, 443, 8080, 8999, 2020, 5000];
+
+const HIKVISION_OUI_PREFIXES = [
+  '24:0f:9b', 'c0:56:e3', '44:19:b6', '54:c4:15', 'bc:ad:28',
+  'a4:14:37', 'ec:a9:71', '28:57:be', '18:68:cb', '4c:bd:8f',
+  'c4:2f:90', '64:db:8b', '80:7c:62', '98:df:82', 'e8:a0:ed',
+  '58:03:fb', 'b4:a3:82', '08:a1:89', 'dc:07:f8', '68:6d:bc',
+];
+
+const DAHUA_OUI_PREFIXES = [
+  '3c:ef:8c', '90:02:a9', 'a0:bd:1d', 'e0:50:8b', 'bc:32:5f',
+  '4c:11:bf', '14:a7:8b', 'f8:ce:07', '6c:1c:71',
+];
 
 export function isPrivateLanIp(ip: string): boolean {
-  const parts = ip.split('.').map((p) => Number(p));
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
-    return false;
-  }
-  const [a, b] = parts;
-  if (a === 127 || a === 0 || (a === 169 && b === 254)) return false;
-  if (a === 10) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  return false;
+  return isPrivateLanIpv4(ip);
 }
 
 export function getLocalInterfaces(): NetworkInterfaceInfo[] {
@@ -40,7 +59,8 @@ export function getLocalInterfaces(): NetworkInterfaceInfo[] {
           lower.includes('wifi') ||
           lower.includes('wlan') ||
           lower.includes('wl') ||
-          lower.includes('wireless')
+          lower.includes('wireless') ||
+          lower.includes('беспровод')
             ? 'Wi-Fi'
             : lower.includes('eth') || lower.includes('en') || lower.includes('lan') || lower.includes('local')
             ? 'Ethernet'
@@ -59,10 +79,197 @@ export function getLocalInterfaces(): NetworkInterfaceInfo[] {
   return result;
 }
 
+interface SadpDeviceInfo {
+  ip: string;
+  mac?: string;
+  model?: string;
+  deviceType?: string;
+  httpPort?: number;
+  commandPort?: number;
+  softwareVersion?: string;
+  channels?: number;
+}
+
+function extractXmlTag(xml: string, tag: string): string | undefined {
+  const m = xml.match(new RegExp(`<${tag}[^>]*>([^<]+)</${tag}>`, 'i'));
+  return m?.[1]?.trim();
+}
+
+function normalizeMac(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw.trim().replace(/-/g, ':').toLowerCase();
+  if (/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(cleaned)) {
+    return cleaned;
+  }
+  return undefined;
+}
+
+function sendSingleSadpSocket(
+  bindAddress: string | undefined,
+  timeoutMs: number
+): Promise<Map<string, SadpDeviceInfo>> {
+  const found = new Map<string, SadpDeviceInfo>();
+
+  return new Promise((resolve) => {
+    let socket: dgram.Socket | null = null;
+    try {
+      socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    } catch {
+      resolve(found);
+      return;
+    }
+
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      try {
+        socket?.close();
+      } catch {
+        // ignore
+      }
+      resolve(found);
+    };
+
+    const timer = setTimeout(finish, timeoutMs);
+
+    socket.on('error', () => {
+      clearTimeout(timer);
+      finish();
+    });
+
+    socket.on('message', (msg, rinfo) => {
+      const xml = msg.toString('utf8');
+      if (!xml.includes('ProbeMatch') && !xml.includes('IPv4Address')) return;
+      const parsedIp = extractXmlTag(xml, 'IPv4Address') || rinfo.address;
+      if (!isPrivateLanIp(parsedIp)) return;
+
+      const mac = normalizeMac(extractXmlTag(xml, 'MAC'));
+      const model = extractXmlTag(xml, 'DeviceDescription');
+      const deviceType = extractXmlTag(xml, 'DeviceType');
+      const httpPort = Number(extractXmlTag(xml, 'HttpPort')) || undefined;
+      const commandPort = Number(extractXmlTag(xml, 'CommandPort')) || undefined;
+      const softwareVersion = extractXmlTag(xml, 'SoftwareVersion');
+      const analogCh = Number(extractXmlTag(xml, 'AnalogChannelNum')) || 0;
+      const digitalCh = Number(extractXmlTag(xml, 'DigitalChannelNum')) || 0;
+      const channels = analogCh + digitalCh > 0 ? analogCh + digitalCh : undefined;
+
+      found.set(parsedIp, {
+        ip: parsedIp,
+        mac,
+        model,
+        deviceType,
+        httpPort,
+        commandPort,
+        softwareVersion,
+        channels,
+      });
+    });
+
+    const onBound = () => {
+      try {
+        socket?.setBroadcast(true);
+        if (bindAddress) {
+          try {
+            socket?.setMulticastInterface(bindAddress);
+          } catch {
+            // ignore
+          }
+        }
+        const uuid = crypto.randomUUID().toUpperCase();
+        const xml = `<?xml version="1.0" encoding="utf-8"?><Probe><Uuid>${uuid}</Uuid><Types>inquiry</Types></Probe>`;
+        const buf = Buffer.from(xml, 'utf8');
+        socket?.send(buf, 0, buf.length, 37020, '239.255.255.250');
+        // Send a second packet 180ms later in case Wi-Fi multicast drops the first
+        setTimeout(() => {
+          if (!finished) {
+            try {
+              socket?.send(buf, 0, buf.length, 37020, '239.255.255.250');
+            } catch {
+              // ignore
+            }
+          }
+        }, 180);
+      } catch {
+        clearTimeout(timer);
+        finish();
+      }
+    };
+
+    if (bindAddress) {
+      socket.bind(0, bindAddress, onBound);
+    } else {
+      socket.bind(0, onBound);
+    }
+  });
+}
+
+export async function runHikvisionSadpDiscovery(
+  interfaces: NetworkInterfaceInfo[],
+  timeoutMs = 1500
+): Promise<Map<string, SadpDeviceInfo>> {
+  const bindAddresses: (string | undefined)[] = [undefined, ...interfaces.map((i) => i.address)];
+  const uniqueBinds = Array.from(new Set(bindAddresses));
+  const maps = await Promise.all(uniqueBinds.map((addr) => sendSingleSadpSocket(addr, timeoutMs)));
+
+  const merged = new Map<string, SadpDeviceInfo>();
+  for (const m of maps) {
+    for (const [ip, info] of m.entries()) {
+      const prev = merged.get(ip);
+      merged.set(ip, {
+        ip,
+        mac: info.mac || prev?.mac,
+        model: info.model || prev?.model,
+        deviceType: info.deviceType || prev?.deviceType,
+        httpPort: info.httpPort || prev?.httpPort,
+        commandPort: info.commandPort || prev?.commandPort,
+        softwareVersion: info.softwareVersion || prev?.softwareVersion,
+        channels: info.channels || prev?.channels,
+      });
+    }
+  }
+  return merged;
+}
+
+export function readSystemArpTable(): Promise<Map<string, string>> {
+  return new Promise((resolve) => {
+    const result = new Map<string, string>();
+    try {
+      execFile('arp', ['-a'], { timeout: 1800, windowsHide: true }, (err, stdout) => {
+        if (err || !stdout) {
+          resolve(result);
+          return;
+        }
+        const lines = stdout.split(/\r?\n/);
+        for (const line of lines) {
+          // Matches both Windows ("192.168.1.5   24-0f-9b-38-45-fd   dynamic")
+          // and Linux/macOS ("? (192.168.1.5) at 24:0f:9b:38:45:fd ...")
+          const ipMatch = line.match(/\b(\d{1,3}(?:\.\d{1,3}){3})\b/);
+          const macMatch = line.match(/\b([0-9a-fA-F]{2}[:-](?:[0-9a-fA-F]{2}[:-]){4}[0-9a-fA-F]{2})\b/);
+          if (ipMatch) {
+            const ip = ipMatch[1];
+            if (isPrivateLanIp(ip) && !ip.endsWith('.255') && !ip.endsWith('.0')) {
+              const mac = normalizeMac(macMatch?.[1]);
+              if (mac && mac !== 'ff:ff:ff:ff:ff:ff' && mac !== '00:00:00:00:00:00') {
+                result.set(ip, mac);
+              }
+            }
+          }
+        }
+        resolve(result);
+      });
+    } catch {
+      resolve(result);
+    }
+  });
+}
+
 function classifyDevice(
   ports: number[],
   scopesText: string,
-  httpBanner: string
+  httpBanner: string,
+  sadp?: SadpDeviceInfo,
+  mac?: string
 ): {
   manufacturer: string;
   model: string;
@@ -71,31 +278,61 @@ function classifyDevice(
   defaultChannels: number;
   suggestedPath: string;
 } {
-  const combined = `${scopesText} ${httpBanner}`.toLowerCase();
+  const combined = `${scopesText} ${httpBanner} ${sadp?.model || ''} ${sadp?.deviceType || ''}`.toLowerCase();
+  const normalizedMac = normalizeMac(mac || sadp?.mac) || '';
+  const macPrefix = normalizedMac.slice(0, 8);
+  const isHikOui = HIKVISION_OUI_PREFIXES.includes(macPrefix);
+  const isDahuaOui = DAHUA_OUI_PREFIXES.includes(macPrefix);
+
   const looksLikeDvr =
     combined.includes('dvr') ||
+    combined.includes('hvr') ||
     combined.includes('nvr') ||
     combined.includes('xvr') ||
     combined.includes('recorder') ||
     combined.includes('netsurveillance') ||
+    (sadp?.channels !== undefined && sadp.channels > 1) ||
     ports.includes(37777) ||
     ports.includes(34567) ||
     ports.includes(9000) ||
-    (ports.includes(8000) && ports.includes(554));
+    (ports.includes(8000) && (ports.includes(554) || ports.includes(80)));
 
-  if (combined.includes('hikvision') || combined.includes('hiwatch') || combined.includes('ds-7') || ports.includes(8000)) {
-    const isDvr = looksLikeDvr || combined.includes('ds-7') || combined.includes('ds-8');
+  if (
+    sadp ||
+    isHikOui ||
+    combined.includes('hikvision') ||
+    combined.includes('hiwatch') ||
+    combined.includes('ds-7') ||
+    combined.includes('ds-h') ||
+    combined.includes('app-webs') ||
+    ports.includes(8000)
+  ) {
+    const isDvr =
+      looksLikeDvr ||
+      combined.includes('ds-7') ||
+      combined.includes('ds-8') ||
+      combined.includes('ds-h') ||
+      combined.includes('ids-7');
+    const inferredChannels = sadp?.channels
+      ? sadp.channels
+      : /04/.test(combined)
+      ? 4
+      : /16/.test(combined)
+      ? 16
+      : isDvr
+      ? 8
+      : 1;
     return {
       manufacturer: 'Hikvision / HiWatch',
-      model: isDvr ? 'DVR / NVR Регистратор' : 'IP-камера (ISAPI / ONVIF)',
+      model: sadp?.model || (isDvr ? 'HVR / DVR / NVR Регистратор' : 'IP-камера Hikvision (ISAPI / ONVIF)'),
       brandId: 'hikvision',
       deviceKind: isDvr ? 'dvr' : 'camera',
-      defaultChannels: isDvr ? 8 : 1,
-      suggestedPath: '/Streaming/Channels/101',
+      defaultChannels: inferredChannels,
+      suggestedPath: isDvr ? '/Streaming/Channels/102' : '/Streaming/Channels/101',
     };
   }
 
-  if (combined.includes('dahua') || combined.includes('imou') || combined.includes('xvr') || ports.includes(37777)) {
+  if (isDahuaOui || combined.includes('dahua') || combined.includes('imou') || combined.includes('xvr') || ports.includes(37777)) {
     const isDvr = looksLikeDvr || ports.includes(37777);
     return {
       manufacturer: 'Dahua / XVR',
@@ -115,7 +352,7 @@ function classifyDevice(
       brandId: 'xmeye_noname',
       deviceKind: isDvr ? 'dvr' : 'camera',
       defaultChannels: isDvr ? 8 : 1,
-      suggestedPath: '/user=admin_password=_channel=1_stream=0.sdp',
+      suggestedPath: '/live/ch00_1',
     };
   }
 
@@ -173,7 +410,7 @@ function classifyDevice(
       brandId: 'universal_auto',
       deviceKind: looksLikeDvr ? 'dvr' : 'camera',
       defaultChannels: looksLikeDvr ? 4 : 1,
-      suggestedPath: '/live/ch00_0',
+      suggestedPath: '/live/ch00_1',
     };
   }
 
@@ -183,7 +420,7 @@ function classifyDevice(
     brandId: 'universal_auto',
     deviceKind: looksLikeDvr ? 'dvr' : 'camera',
     defaultChannels: looksLikeDvr ? 4 : 1,
-    suggestedPath: '/live/ch00_0',
+    suggestedPath: '/stream1',
   };
 }
 
@@ -197,7 +434,7 @@ function buildWsDiscoveryProbeXml(typesTag: string): string {
     `xmlns:dn="http://www.onvif.org/ver10/network/wsdl" ` +
     `xmlns:tds="http://www.onvif.org/ver10/device/wsdl">` +
     `<e:Header><w:MessageID>${msgId}</w:MessageID>` +
-    `<w:To e:mustUnderstand="true">urn:schemas-xmlsoap-org:ws:2005:04:discovery</w:To>` +
+    `<w:To e:mustUnderstand="true">urn:schemas-xmlsoap-org:ws:2005:04/discovery</w:To>` +
     `<w:Action a:mustUnderstand="true" xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing">http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</w:Action>` +
     `</e:Header><e:Body><d:Probe>${typesTag}</d:Probe></e:Body></e:Envelope>`
   );
@@ -255,10 +492,9 @@ function sendSingleWsDiscoverySocket(
           try {
             socket?.setMulticastInterface(bindAddress);
           } catch {
-            // ignore if OS disallows multicast interface binding
+            // ignore
           }
         }
-        // Send both NVT (cameras) and general ONVIF Device (DVRs/NVRs/noname) probes
         const probes = [
           buildWsDiscoveryProbeXml('<d:Types>dn:NetworkVideoTransmitter</d:Types>'),
           buildWsDiscoveryProbeXml('<d:Types>tds:Device</d:Types>'),
@@ -303,7 +539,7 @@ export async function runOnvifWsDiscovery(
   return merged;
 }
 
-function checkTcpPort(ip: string, port: number, timeoutMs = 130): Promise<boolean> {
+export function checkTcpPort(ip: string, port: number, timeoutMs = 380): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = new net.Socket();
     let settled = false;
@@ -321,7 +557,7 @@ function checkTcpPort(ip: string, port: number, timeoutMs = 130): Promise<boolea
   });
 }
 
-function fetchHttpBanner(ip: string, port: number, timeoutMs = 300): Promise<string> {
+function fetchHttpBanner(ip: string, port: number, timeoutMs = 450): Promise<string> {
   return new Promise((resolve) => {
     if (!isPrivateLanIp(ip)) {
       resolve('');
@@ -335,7 +571,7 @@ function fetchHttpBanner(ip: string, port: number, timeoutMs = 300): Promise<str
         let body = '';
         res.setEncoding('utf8');
         res.on('data', (chunk) => {
-          if (body.length < 512) body += chunk;
+          if (body.length < 768) body += chunk;
         });
         res.on('end', () => {
           const titleMatch = body.match(/<title[^>]*>([^<]{1,80})<\/title>/i);
@@ -354,7 +590,8 @@ function fetchHttpBanner(ip: string, port: number, timeoutMs = 300): Promise<str
 
 export async function scanFullSubnet24(
   cidr: string,
-  excludeIps: Set<string> = new Set()
+  excludeIps: Set<string> = new Set(),
+  priorityIps: Set<string> = new Set()
 ): Promise<{ found: Map<string, number[]>; hostsScanned: number }> {
   const found = new Map<string, number[]>();
   const baseMatch = cidr.trim().match(/^(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}(?:\/\d{1,2})?$/);
@@ -363,27 +600,59 @@ export async function scanFullSubnet24(
   const prefix = baseMatch[1];
   if (!isPrivateLanIp(`${prefix}.1`)) return { found, hostsScanned: 0 };
 
-  const hosts: string[] = [];
+  const priorityList: string[] = [];
+  const remainingList: string[] = [];
   for (let i = 1; i <= 254; i++) {
     const ip = `${prefix}.${i}`;
-    if (!excludeIps.has(ip)) {
-      hosts.push(ip);
+    if (excludeIps.has(ip)) continue;
+    if (priorityIps.has(ip)) {
+      priorityList.push(ip);
+    } else {
+      remainingList.push(ip);
     }
   }
 
-  const concurrency = 64;
+  // Phase 1: Probe ARP / SADP / ONVIF known live hosts FIRST with generous Windows Wi-Fi timeout (550ms)
+  if (priorityList.length > 0) {
+    const priorityConcurrency = 12;
+    let pIdx = 0;
+    async function priorityWorker() {
+      while (pIdx < priorityList.length) {
+        const ip = priorityList[pIdx++];
+        const primaryChecks = await Promise.all(
+          PRIMARY_CAMERA_DVR_PORTS.map(async (p) => ((await checkTcpPort(ip, p, 550)) ? p : null))
+        );
+        const openPrimary = primaryChecks.filter((p): p is number => p !== null);
+        if (openPrimary.length > 0) {
+          const extraChecks = await Promise.all(
+            SECONDARY_PORTS.map(async (p) => ((await checkTcpPort(ip, p, 450)) ? p : null))
+          );
+          const allPorts = Array.from(
+            new Set([...openPrimary, ...extraChecks.filter((p): p is number => p !== null)])
+          ).sort((a, b) => a - b);
+          found.set(ip, allPorts);
+        }
+      }
+    }
+    await Promise.all(
+      Array.from({ length: Math.min(priorityConcurrency, priorityList.length) }, () => priorityWorker())
+    );
+  }
+
+  // Phase 2: Paced /24 sweep (24 hosts x 380ms) — safe for Windows Wi-Fi TCP/ARP queues
+  const concurrency = 24;
   let index = 0;
 
   async function worker() {
-    while (index < hosts.length) {
-      const ip = hosts[index++];
+    while (index < remainingList.length) {
+      const ip = remainingList[index++];
       const checks = await Promise.all(
-        PRIMARY_CAMERA_DVR_PORTS.map(async (p) => ((await checkTcpPort(ip, p, 120)) ? p : null))
+        PRIMARY_CAMERA_DVR_PORTS.map(async (p) => ((await checkTcpPort(ip, p, 380)) ? p : null))
       );
       const open = checks.filter((p): p is number => p !== null);
       if (open.length > 0) {
         const extra = await Promise.all(
-          SECONDARY_PORTS.map(async (p) => ((await checkTcpPort(ip, p, 140)) ? p : null))
+          SECONDARY_PORTS.map(async (p) => ((await checkTcpPort(ip, p, 380)) ? p : null))
         );
         const allPorts = Array.from(new Set([...open, ...extra.filter((p): p is number => p !== null)])).sort(
           (a, b) => a - b
@@ -394,7 +663,7 @@ export async function scanFullSubnet24(
   }
 
   await Promise.all(Array.from({ length: concurrency }, () => worker()));
-  return { found, hostsScanned: hosts.length };
+  return { found, hostsScanned: priorityList.length + remainingList.length };
 }
 
 export async function discoverRealNetworkDevices(options: {
@@ -406,6 +675,8 @@ export async function discoverRealNetworkDevices(options: {
   scannedSubnets: string[];
   scannedHosts: number;
   onvifResponses: number;
+  sadpResponses: number;
+  arpHostsCount: number;
   durationMs: number;
 }> {
   const started = Date.now();
@@ -432,12 +703,24 @@ export async function discoverRealNetworkDevices(options: {
     targetMap.set(cleanCidr, { iface: matchedIface });
   }
 
-  // Run ONVIF WS-Discovery + Full /24 TCP sweeps across all targeted subnets in parallel
-  const subnetEntries = Array.from(targetMap.entries());
-  const [onvifMap, ...subnetResults] = await Promise.all([
-    runOnvifWsDiscovery(localInterfaces, 1600),
-    ...subnetEntries.map(([subnet]) => scanFullSubnet24(subnet, selfIps)),
+  // Step 1: Fast multicast + ARP discovery first (1.6s total in parallel)
+  const [onvifMap, sadpMap, arpMap] = await Promise.all([
+    runOnvifWsDiscovery(localInterfaces, 1500),
+    runHikvisionSadpDiscovery(localInterfaces, 1500),
+    readSystemArpTable(),
   ]);
+
+  const priorityIps = new Set<string>([
+    ...onvifMap.keys(),
+    ...sadpMap.keys(),
+    ...arpMap.keys(),
+  ]);
+
+  // Step 2: Paced /24 TCP sweeps across all targeted subnets
+  const subnetEntries = Array.from(targetMap.entries());
+  const subnetResults = await Promise.all(
+    subnetEntries.map(([subnet]) => scanFullSubnet24(subnet, selfIps, priorityIps))
+  );
 
   let totalHostsScanned = 0;
   const tcpMerged = new Map<string, { ports: number[]; iface: NetworkInterfaceInfo; subnet: string }>();
@@ -450,36 +733,53 @@ export async function discoverRealNetworkDevices(options: {
     }
   });
 
-  const allIps = Array.from(new Set<string>([...onvifMap.keys(), ...tcpMerged.keys()])).filter(
-    (ip) => !selfIps.has(ip) && isPrivateLanIp(ip)
-  );
+  // Also include any ARP host whose MAC OUI belongs to Hikvision/Dahua even if TCP missed
+  const ouiMatchedIps: string[] = [];
+  for (const [ip, mac] of arpMap.entries()) {
+    const prefix = mac.slice(0, 8);
+    if (HIKVISION_OUI_PREFIXES.includes(prefix) || DAHUA_OUI_PREFIXES.includes(prefix)) {
+      ouiMatchedIps.push(ip);
+    }
+  }
+
+  const allIps = Array.from(
+    new Set<string>([...sadpMap.keys(), ...onvifMap.keys(), ...tcpMerged.keys(), ...ouiMatchedIps])
+  ).filter((ip) => !selfIps.has(ip) && isPrivateLanIp(ip));
 
   const devices: DiscoveredDevice[] = [];
 
   for (const ip of allIps) {
+    const sadp = sadpMap.get(ip);
     const onvif = onvifMap.get(ip);
     const tcp = tcpMerged.get(ip);
+    const arpMac = arpMap.get(ip);
     let ports = tcp?.ports || [];
 
-    // If found only via ONVIF WS-Discovery, quickly check its RTSP/HTTP/DVR ports
     if (ports.length === 0) {
-      const quickPorts = await Promise.all(
-        [554, 80, 8000, 37777, 34567, 8899, 8080, 2020].map(async (p) =>
-          (await checkTcpPort(ip, p, 160)) ? p : null
-        )
+      const candidatePorts = Array.from(
+        new Set([554, 80, 8000, 443, 37777, 34567, 8899, 8080, sadp?.httpPort || 80, sadp?.commandPort || 8000])
       );
-      ports = quickPorts.filter((p): p is number => p !== null);
-      if (ports.length === 0) ports = [554];
+      const quickPorts = await Promise.all(
+        candidatePorts.map(async (p) => ((await checkTcpPort(ip, p, 500)) ? p : null))
+      );
+      ports = quickPorts.filter((p): p is number => p !== null).sort((a, b) => a - b);
+      if (ports.length === 0 && (sadp || onvif)) {
+        ports = [sadp?.httpPort || 80, 554, sadp?.commandPort || 8000];
+      }
     }
+
+    // If found only via OUI and zero ports responded, skip stale ARP entry
+    if (ports.length === 0 && !sadp && !onvif) continue;
 
     let httpBanner = '';
     if (ports.includes(80)) {
-      httpBanner = await fetchHttpBanner(ip, 80, 280);
+      httpBanner = await fetchHttpBanner(ip, 80, 450);
     } else if (ports.includes(8080)) {
-      httpBanner = await fetchHttpBanner(ip, 8080, 280);
+      httpBanner = await fetchHttpBanner(ip, 8080, 450);
     }
 
-    const classified = classifyDevice(ports, onvif?.scopes || '', httpBanner);
+    const realMac = sadp?.mac || arpMac || 'Локальное устройство';
+    const classified = classifyDevice(ports, onvif?.scopes || '', httpBanner, sadp, realMac);
     const matchedIface =
       tcp?.iface ||
       localInterfaces.find((i) => ip.startsWith(i.cidr.split('.0/')[0])) || {
@@ -488,13 +788,25 @@ export async function discoverRealNetworkDevices(options: {
         type: 'Ethernet' as const,
       };
 
-    const discoveryMethod: DiscoveredDevice['discoveryMethod'] =
-      onvif && tcp ? 'ONVIF + TCP' : onvif ? 'ONVIF WS-Discovery' : 'TCP-сканер портов';
+    let discoveryMethod: DiscoveredDevice['discoveryMethod'];
+    if (sadp && tcp) {
+      discoveryMethod = 'SADP + TCP';
+    } else if (sadp) {
+      discoveryMethod = 'Hikvision SADP';
+    } else if (onvif && tcp) {
+      discoveryMethod = 'ONVIF + TCP';
+    } else if (onvif) {
+      discoveryMethod = 'ONVIF WS-Discovery';
+    } else if (arpMac) {
+      discoveryMethod = 'ARP + TCP';
+    } else {
+      discoveryMethod = 'TCP-сканер портов';
+    }
 
     devices.push({
       id: `real-${ip.replace(/\./g, '-')}`,
       ip,
-      mac: 'Локальное устройство',
+      mac: realMac,
       manufacturer: classified.manufacturer,
       model: classified.model,
       brandId: classified.brandId,
@@ -506,8 +818,8 @@ export async function discoverRealNetworkDevices(options: {
       discoveryMethod,
       openPorts: ports,
       onvifUrl: onvif?.xaddr,
-      httpBanner: httpBanner || undefined,
-      suggestedRtsp: `rtsp://${ip}:${ports.includes(554) ? 554 : ports[0] || 554}${classified.suggestedPath}`,
+      httpBanner: [httpBanner, sadp?.softwareVersion ? `FW ${sadp.softwareVersion}` : ''].filter(Boolean).join(' · ') || undefined,
+      suggestedRtsp: `rtsp://${ip}:${ports.includes(554) ? 554 : 554}${classified.suggestedPath}`,
       requiresAuth: true,
       alreadyAdded: options.existingIps.has(ip),
       ptzSupported: Boolean(onvif) || classified.deviceKind === 'dvr',
@@ -520,24 +832,26 @@ export async function discoverRealNetworkDevices(options: {
     scannedSubnets: subnetEntries.map(([s]) => s),
     scannedHosts: totalHostsScanned,
     onvifResponses: onvifMap.size,
+    sadpResponses: sadpMap.size,
+    arpHostsCount: arpMap.size,
     durationMs: Date.now() - started,
   };
 }
 
-function sendRtspDescribe(
+function sendSingleRtspDescribeRequest(
   ip: string,
   port: number,
   rtspUrl: string,
-  username: string,
-  password: string,
-  timeoutMs = 1000
-): Promise<{ statusCode: number; ok: boolean; authRequired: boolean }> {
+  authHeader: string,
+  cseq: number,
+  timeoutMs: number
+): Promise<{ statusCode: number; wwwAuthenticate: string; rawHeader: string }> {
   return new Promise((resolve) => {
     const socket = new net.Socket();
     let settled = false;
     let buffer = '';
 
-    const finish = (res: { statusCode: number; ok: boolean; authRequired: boolean }) => {
+    const finish = (res: { statusCode: number; wwwAuthenticate: string; rawHeader: string }) => {
       if (settled) return;
       settled = true;
       socket.destroy();
@@ -545,34 +859,37 @@ function sendRtspDescribe(
     };
 
     socket.setTimeout(timeoutMs);
-    socket.on('timeout', () => finish({ statusCode: 0, ok: false, authRequired: false }));
-    socket.on('error', () => finish({ statusCode: 0, ok: false, authRequired: false }));
+    socket.on('timeout', () => finish({ statusCode: 0, wwwAuthenticate: '', rawHeader: '' }));
+    socket.on('error', () => finish({ statusCode: 0, wwwAuthenticate: '', rawHeader: '' }));
 
     socket.on('connect', () => {
-      const authHeader =
-        username || password
-          ? `Authorization: Basic ${Buffer.from(`${username}:${password}`).toString('base64')}\r\n`
-          : '';
       const req =
         `DESCRIBE ${rtspUrl} RTSP/1.0\r\n` +
-        `CSeq: 1\r\n` +
+        `CSeq: ${cseq}\r\n` +
         `User-Agent: VektorNVR/1.0\r\n` +
         `Accept: application/sdp\r\n` +
-        authHeader +
+        (authHeader ? `Authorization: ${authHeader}\r\n` : '') +
         `\r\n`;
       socket.write(req);
     });
 
     socket.on('data', (chunk) => {
       buffer += chunk.toString('utf8');
-      const match = buffer.match(/RTSP\/1\.\d\s+(\d{3})/);
-      if (match) {
-        const code = Number(match[1]);
-        finish({
-          statusCode: code,
-          ok: code === 200,
-          authRequired: code === 401,
-        });
+      const headerEnd = buffer.indexOf('\r\n\r\n');
+      if (headerEnd !== -1 || buffer.length > 2048) {
+        const hdr = headerEnd !== -1 ? buffer.slice(0, headerEnd) : buffer;
+        const match = hdr.match(/RTSP\/1\.\d\s+(\d{3})/);
+        if (match) {
+          const authMatches = Array.from(hdr.matchAll(/WWW-Authenticate:\s*(.+)/gi)).map((m) => m[1].trim());
+          // Prefer Digest challenge over Basic when both are offered (Hikvision GUI 4.0)
+          const preferredAuth =
+            authMatches.find((h) => /^digest\b/i.test(h)) || authMatches[0] || '';
+          finish({
+            statusCode: Number(match[1]),
+            wwwAuthenticate: preferredAuth,
+            rawHeader: hdr,
+          });
+        }
       }
     });
 
@@ -580,9 +897,61 @@ function sendRtspDescribe(
   });
 }
 
+// Full RFC 2617 MD5 Digest + Basic RTSP DESCRIBE probe
+export async function sendRtspDescribe(
+  ip: string,
+  port: number,
+  rtspUrl: string,
+  username: string,
+  password: string,
+  timeoutMs = 1500
+): Promise<{ statusCode: number; ok: boolean; authRequired: boolean; authMode: 'none' | 'digest' | 'basic' }> {
+  // Step 1: Unauthenticated DESCRIBE to obtain WWW-Authenticate Digest realm & nonce
+  const first = await sendSingleRtspDescribeRequest(ip, port, rtspUrl, '', 1, timeoutMs);
+  if (first.statusCode === 200) {
+    return { statusCode: 200, ok: true, authRequired: false, authMode: 'none' };
+  }
+  if (first.statusCode !== 401) {
+    return { statusCode: first.statusCode, ok: false, authRequired: false, authMode: 'none' };
+  }
+  if (!username && !password) {
+    return { statusCode: 401, ok: false, authRequired: true, authMode: 'none' };
+  }
+
+  // Step 2: Compute real RFC 2617 MD5 Digest Authorization header
+  const digestChallenge = parseDigestChallenge(first.wwwAuthenticate);
+  if (digestChallenge) {
+    const authHeader = buildDigestAuthHeader({
+      method: 'DESCRIBE',
+      uri: rtspUrl,
+      username,
+      password,
+      challenge: digestChallenge,
+    });
+    const second = await sendSingleRtspDescribeRequest(ip, port, rtspUrl, authHeader, 2, timeoutMs);
+    return {
+      statusCode: second.statusCode,
+      ok: second.statusCode === 200,
+      authRequired: second.statusCode === 401,
+      authMode: 'digest',
+    };
+  }
+
+  // Fallback to Basic if device specifically requested Basic
+  const basic = `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`;
+  const second = await sendSingleRtspDescribeRequest(ip, port, rtspUrl, basic, 2, timeoutMs);
+  return {
+    statusCode: second.statusCode,
+    ok: second.statusCode === 200,
+    authRequired: second.statusCode === 401,
+    authMode: 'basic',
+  };
+}
+
 export async function probeCameraConnection(params: {
   ip: string;
   port: number;
+  httpPort?: number;
   username: string;
   password: string;
   brandId: string;
@@ -593,6 +962,8 @@ export async function probeCameraConnection(params: {
   resolvedMainUrl: string;
   resolvedSubUrl: string;
   detectedBrandId: string;
+  detectedModel?: string;
+  detectedChannels?: number;
   protocol: 'ONVIF' | 'RTSP' | 'HTTP-MJPEG';
   message: string;
 }> {
@@ -609,18 +980,27 @@ export async function probeCameraConnection(params: {
   }
 
   const port = Number.isInteger(params.port) && params.port > 0 && params.port <= 65535 ? params.port : 554;
+  const httpPort = Number.isInteger(params.httpPort) && (params.httpPort || 0) > 0 ? (params.httpPort as number) : 80;
+
+  // Quick check Hikvision HTTP ISAPI (port 80) in parallel to get exact model & channel count
+  const isapiPromise = probeHikvisionIsapi(params.ip, httpPort, params.username, params.password);
 
   if (params.customRtspUrl && params.customRtspUrl.startsWith('rtsp://')) {
-    const res = await sendRtspDescribe(params.ip, port, params.customRtspUrl, params.username, params.password);
+    const [res, isapi] = await Promise.all([
+      sendRtspDescribe(params.ip, port, params.customRtspUrl, params.username, params.password, 1800),
+      isapiPromise,
+    ]);
     if (res.ok) {
       return {
         success: true,
         authRequired: false,
         resolvedMainUrl: params.customRtspUrl,
         resolvedSubUrl: params.customRtspUrl,
-        detectedBrandId: params.brandId,
+        detectedBrandId: isapi.ok ? 'hikvision' : params.brandId,
+        detectedModel: isapi.model,
+        detectedChannels: isapi.channelCount,
         protocol: 'RTSP',
-        message: 'Успешное подключение по указанному RTSP URL (200 OK).',
+        message: `Подключение подтверждено (RTSP 200 OK · ${res.authMode.toUpperCase()}).`,
       };
     }
     if (res.authRequired) {
@@ -636,32 +1016,82 @@ export async function probeCameraConnection(params: {
     }
   }
 
-  const ordered = [
-    ...PROBE_RTSP_CANDIDATES.filter((c) => c.brandId === params.brandId),
-    ...PROBE_RTSP_CANDIDATES.filter((c) => c.brandId !== params.brandId),
+  const extraHikvisionCandidates = [
+    { brandId: 'hikvision', path: '/Streaming/Channels/102', subPath: '/Streaming/Channels/102' },
+    { brandId: 'hikvision', path: '/Streaming/Channels/101', subPath: '/Streaming/Channels/102' },
+    { brandId: 'hikvision', path: '/h264/ch1/sub/av_stream', subPath: '/h264/ch1/sub/av_stream' },
+    { brandId: 'hikvision', path: '/h264/ch1/main/av_stream', subPath: '/h264/ch1/sub/av_stream' },
   ];
 
+  const allCandidates = [...extraHikvisionCandidates, ...PROBE_RTSP_CANDIDATES];
+  const seenPaths = new Set<string>();
+  const deduped = allCandidates.filter((c) => {
+    if (seenPaths.has(c.path)) return false;
+    seenPaths.add(c.path);
+    return true;
+  });
+
+  const ordered = [
+    ...deduped.filter((c) => c.brandId === params.brandId),
+    ...deduped.filter((c) => c.brandId !== params.brandId),
+  ];
+
+  const isapi = await isapiPromise;
   let saw401 = false;
-  for (const candidate of ordered.slice(0, 7)) {
+
+  for (const candidate of ordered.slice(0, 9)) {
     const rawUrl = `rtsp://${params.ip}:${port}${candidate.path}`;
-    const res = await sendRtspDescribe(params.ip, port, rawUrl, params.username, params.password, 650);
+    const res = await sendRtspDescribe(params.ip, port, rawUrl, params.username, params.password, 1200);
     if (res.ok) {
       return {
         success: true,
         authRequired: false,
         resolvedMainUrl: buildRtspUrl(params.ip, port, candidate.path, params.username, params.password, true),
         resolvedSubUrl: buildRtspUrl(params.ip, port, candidate.subPath, params.username, params.password, true),
-        detectedBrandId: candidate.brandId,
+        detectedBrandId: isapi.ok ? 'hikvision' : candidate.brandId,
+        detectedModel: isapi.model,
+        detectedChannels: isapi.channelCount,
         protocol: 'RTSP',
-        message: `Поток RTSP подтверждён (${candidate.path}).`,
+        message: `Поток RTSP подтверждён (${candidate.path} · ${res.authMode.toUpperCase()})${
+          isapi.model ? ` · Модель: ${isapi.model}` : ''
+        }.`,
       };
     }
     if (res.authRequired) {
       saw401 = true;
+      break;
     }
   }
 
-  if (saw401) {
+  // Even if RTSP failed, if Hikvision HTTP ISAPI (port 80) succeeded, we can stream via ISAPI!
+  if (isapi.ok) {
+    const pic = await fetchHikvisionIsapiPicture({
+      ip: params.ip,
+      httpPort,
+      channelNumber: 1,
+      quality: 'sub',
+      username: params.username,
+      password: params.password,
+      timeoutMs: 2500,
+    });
+    if (pic.ok) {
+      return {
+        success: true,
+        authRequired: false,
+        resolvedMainUrl: buildRtspUrl(params.ip, port, '/Streaming/Channels/101', params.username, params.password, true),
+        resolvedSubUrl: buildRtspUrl(params.ip, port, '/Streaming/Channels/102', params.username, params.password, true),
+        detectedBrandId: 'hikvision',
+        detectedModel: isapi.model,
+        detectedChannels: isapi.channelCount,
+        protocol: 'HTTP-MJPEG',
+        message: `Устройство ${isapi.model || 'Hikvision'} подтверждено по HTTP ISAPI (порт ${httpPort})${
+          isapi.channelCount ? `, каналов: ${isapi.channelCount}` : ''
+        }. Живые кадры получены.`,
+      };
+    }
+  }
+
+  if (saw401 || isapi.authFailed) {
     return {
       success: false,
       authRequired: true,
@@ -669,7 +1099,7 @@ export async function probeCameraConnection(params: {
       resolvedSubUrl: '',
       detectedBrandId: params.brandId,
       protocol: 'RTSP',
-      message: 'Устройство найдено, но требуется верный логин и пароль (RTSP 401).',
+      message: 'Устройство найдено, но отклонило логин/пароль (401 Unauthorized · Digest/Basic).',
     };
   }
 
@@ -680,6 +1110,346 @@ export async function probeCameraConnection(params: {
     resolvedSubUrl: '',
     detectedBrandId: params.brandId,
     protocol: 'RTSP',
-    message: `Порт RTSP (${port}) на ${params.ip} не отвечает. Проверьте IP, сеть или сохраните вручную для локального запуска.`,
+    message: `Порт RTSP (${port}) на ${params.ip} не отвечает. Проверьте подсеть ПК и открытые порты через «Диагностику IP».`,
+  };
+}
+
+function testFfmpegSingleFrame(
+  ffmpegBin: string,
+  rtspUrl: string,
+  timeoutMs = 5500
+): Promise<{ ok: boolean; bytes: number; stderr: string }> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let stderr = '';
+    const chunks: Buffer[] = [];
+    let total = 0;
+
+    const proc = spawn(
+      ffmpegBin,
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-rtsp_transport',
+        'tcp',
+        '-analyzeduration',
+        '2000000',
+        '-probesize',
+        '2000000',
+        '-i',
+        rtspUrl,
+        '-an',
+        '-frames:v',
+        '1',
+        '-f',
+        'image2pipe',
+        '-vcodec',
+        'mjpeg',
+        'pipe:1',
+      ],
+      { shell: false, stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      resolve({ ok, bytes: total, stderr: stderr.trim() });
+    };
+
+    const timer = setTimeout(() => finish(false), timeoutMs);
+
+    proc.stderr.on('data', (c: Buffer) => {
+      if (stderr.length < 2048) stderr += c.toString('utf8');
+    });
+
+    proc.stdout.on('data', (c: Buffer) => {
+      total += c.length;
+      if (total <= 1024 * 1024) chunks.push(c);
+      const buf = Buffer.concat(chunks);
+      if (isValidJpegBuffer(buf) && buf.includes(Buffer.from([0xff, 0xd9]))) {
+        finish(true);
+      }
+    });
+
+    proc.on('error', (err) => {
+      stderr += err.message;
+      finish(false);
+    });
+
+    proc.on('close', () => {
+      const buf = Buffer.concat(chunks);
+      finish(isValidJpegBuffer(buf));
+    });
+  });
+}
+
+export async function diagnoseTargetDevice(params: {
+  ip: string;
+  port?: number;
+  httpPort?: number;
+  username: string;
+  password: string;
+  brandId?: string;
+  ffmpegBin?: string;
+  ffmpegAvailable?: boolean;
+}): Promise<DeviceDiagnosticReport> {
+  const ip = String(params.ip || '').trim();
+  const rtspPort = Number(params.port) || 554;
+  const httpPort = Number(params.httpPort) || 80;
+  const username = params.username || 'admin';
+  const password = params.password || '';
+  const steps: DiagnosticStep[] = [];
+
+  const interfaces = getLocalInterfaces();
+  const pcSubnets = interfaces.map((i) => `${i.address} (${i.name} · ${i.type})`);
+  const targetPrefix = ip.split('.').slice(0, 3).join('.');
+  const sameSubnet = interfaces.some((i) => i.address.startsWith(`${targetPrefix}.`));
+
+  if (!isPrivateLanIp(ip)) {
+    return {
+      ip,
+      sameSubnet: false,
+      pcSubnets,
+      openPorts: [],
+      detectedBrandId: params.brandId || 'universal_auto',
+      detectedModel: 'Неизвестно',
+      detectedKind: 'camera',
+      detectedChannels: 1,
+      recommendedTransport: 'auto',
+      isapiPictureOk: false,
+      rtspDescribeOk: false,
+      ffmpegFrameOk: false,
+      streamEncryptionSuspected: false,
+      summary: 'Укажите локальный IPv4-адрес устройства (например, 192.168.1.5).',
+      steps: [
+        {
+          id: 'ip-valid',
+          label: 'Проверка формата IP-адреса',
+          status: 'error',
+          detail: `Адрес «${ip}» не относится к приватным локальным сетям LAN/Wi-Fi.`,
+        },
+      ],
+    };
+  }
+
+  steps.push({
+    id: 'subnet',
+    label: 'Подсеть вашего ПК',
+    status: sameSubnet ? 'ok' : interfaces.length === 0 ? 'info' : 'warn',
+    detail: sameSubnet
+      ? `ПК в одной подсети с ${ip}: ${pcSubnets.join(', ')}`
+      : interfaces.length > 0
+      ? `Внимание: адаптеры ПК (${pcSubnets.join(', ')}) отличаются от подсети ${targetPrefix}.0/24`
+      : 'Запущено в облачном превью (локальные адаптеры Windows доступны в .exe)',
+  });
+
+  // Step 2: Check all key DVR / Camera ports
+  const portsToCheck = Array.from(new Set([httpPort, rtspPort, 80, 554, 8000, 443, 37777, 34567, 8899, 8080]));
+  const portResults = await Promise.all(
+    portsToCheck.map(async (p) => ((await checkTcpPort(ip, p, 900)) ? p : null))
+  );
+  const openPorts = portResults.filter((p): p is number => p !== null).sort((a, b) => a - b);
+
+  steps.push({
+    id: 'ports',
+    label: 'Доступность TCP-портов устройства',
+    status: openPorts.length > 0 ? 'ok' : 'error',
+    detail:
+      openPorts.length > 0
+        ? `Открыты порты: ${openPorts.join(', ')}`
+        : `Ни один из портов (${portsToCheck.join(', ')}) на ${ip} не ответил. Проверьте питание, Wi-Fi/LAN и брандмауэр Windows.`,
+  });
+
+  // Step 3: Hikvision SADP check
+  const sadpMap = await runHikvisionSadpDiscovery(interfaces, 1100);
+  const sadpHit = sadpMap.get(ip);
+  if (sadpHit) {
+    steps.push({
+      id: 'sadp',
+      label: 'Hikvision SADP (UDP 37020)',
+      status: 'ok',
+      detail: `Найдено: ${sadpHit.model || 'Hikvision'} · MAC ${sadpHit.mac || '—'}${
+        sadpHit.channels ? ` · Каналов: ${sadpHit.channels}` : ''
+      }`,
+    });
+  }
+
+  // Step 4: HTTP ISAPI device info + real JPEG picture grab on port 80
+  let detectedBrandId = params.brandId || (sadpHit || openPorts.includes(8000) ? 'hikvision' : 'universal_auto');
+  let detectedModel = sadpHit?.model || (openPorts.includes(8000) ? 'Hikvision HVR / DVR' : 'IP-устройство');
+  let detectedChannels = sadpHit?.channels || (openPorts.includes(8000) || openPorts.includes(37777) ? 8 : 1);
+  let detectedKind: DeviceKind = detectedChannels > 1 || openPorts.includes(8000) || openPorts.includes(37777) ? 'dvr' : 'camera';
+  let isapiPictureOk = false;
+
+  if (openPorts.includes(httpPort)) {
+    const isapi = await probeHikvisionIsapi(ip, httpPort, username, password);
+    if (isapi.ok) {
+      detectedBrandId = 'hikvision';
+      if (isapi.model) detectedModel = isapi.model;
+      if (isapi.channelCount && isapi.channelCount > 0) {
+        detectedChannels = isapi.channelCount;
+        detectedKind = isapi.channelCount > 1 ? 'dvr' : 'camera';
+      }
+      steps.push({
+        id: 'isapi-info',
+        label: `HTTP ISAPI (порт ${httpPort}, Digest)`,
+        status: 'ok',
+        detail: `Успешная авторизация: ${isapi.model || 'Hikvision'}${
+          isapi.firmwareVersion ? ` (${isapi.firmwareVersion})` : ''
+        }${isapi.channelCount ? ` · Каналов: ${isapi.channelCount}` : ''}`,
+      });
+
+      const pic = await fetchHikvisionIsapiPicture({
+        ip,
+        httpPort,
+        channelNumber: 1,
+        quality: 'sub',
+        username,
+        password,
+        timeoutMs: 2800,
+      });
+      isapiPictureOk = pic.ok;
+      steps.push({
+        id: 'isapi-pic',
+        label: `Тест живого кадра HTTP ISAPI (порт ${httpPort})`,
+        status: pic.ok ? 'ok' : 'warn',
+        detail: pic.ok
+          ? `Получен реальный JPEG-кадр (${Math.round((pic.buffer?.length || 0) / 1024)} КБ · ${pic.pathUsed})`
+          : `Кадр по HTTP ISAPI не получен: ${pic.error || `HTTP ${pic.statusCode}`}`,
+      });
+    } else if (isapi.authFailed) {
+      steps.push({
+        id: 'isapi-info',
+        label: `HTTP ISAPI (порт ${httpPort}, Digest)`,
+        status: 'error',
+        detail: 'Порт 80 отвечает, но логин или пароль неверны (401 Unauthorized).',
+      });
+    } else {
+      steps.push({
+        id: 'isapi-info',
+        label: `HTTP-проверка (порт ${httpPort})`,
+        status: 'info',
+        detail: `Устройство не ответило по Hikvision ISAPI (${isapi.error || 'не Hikvision'}).`,
+      });
+    }
+  }
+
+  // Step 5: RTSP Digest DESCRIBE check
+  let rtspDescribeOk = false;
+  let recommendedRtspPath: string | undefined;
+  let rtspAuthError = false;
+
+  if (openPorts.includes(rtspPort)) {
+    const rtspPathsToTry =
+      detectedBrandId === 'hikvision'
+        ? ['/Streaming/Channels/102', '/Streaming/Channels/101', '/h264/ch1/sub/av_stream', '/h264/ch1/main/av_stream']
+        : ['/Streaming/Channels/102', '/cam/realmonitor?channel=1&subtype=1', '/live/ch00_1', '/stream1'];
+
+    for (const p of rtspPathsToTry) {
+      const r = await sendRtspDescribe(ip, rtspPort, `rtsp://${ip}:${rtspPort}${p}`, username, password, 1500);
+      if (r.ok) {
+        rtspDescribeOk = true;
+        recommendedRtspPath = p;
+        steps.push({
+          id: 'rtsp-describe',
+          label: `RTSP Digest (порт ${rtspPort})`,
+          status: 'ok',
+          detail: `Поток ${p} подтверждён (200 OK · ${r.authMode.toUpperCase()})`,
+        });
+        break;
+      }
+      if (r.authRequired) {
+        rtspAuthError = true;
+        break;
+      }
+    }
+
+    if (!rtspDescribeOk) {
+      steps.push({
+        id: 'rtsp-describe',
+        label: `RTSP Digest (порт ${rtspPort})`,
+        status: 'error',
+        detail: rtspAuthError
+          ? 'RTSP 401 Unauthorized — регистратор отклонил логин/пароль.'
+          : 'Ни один стандартный RTSP-путь не вернул 200 OK.',
+      });
+    }
+  }
+
+  // Step 6: Real 1-frame FFmpeg decode test (catches Stream Encryption!)
+  let ffmpegFrameOk = false;
+  let streamEncryptionSuspected = false;
+
+  if (rtspDescribeOk && recommendedRtspPath && params.ffmpegAvailable && params.ffmpegBin) {
+    const testUrl = buildRtspUrl(ip, rtspPort, recommendedRtspPath, username, password, false);
+    const ffRes = await testFfmpegSingleFrame(params.ffmpegBin, testUrl, 5500);
+    ffmpegFrameOk = ffRes.ok;
+    const lowerErr = ffRes.stderr.toLowerCase();
+    if (
+      !ffRes.ok &&
+      (lowerErr.includes('invalid data') ||
+        lowerErr.includes('could not find codec') ||
+        lowerErr.includes('non-existing pps') ||
+        ffRes.bytes === 0)
+    ) {
+      streamEncryptionSuspected = true;
+    }
+
+    steps.push({
+      id: 'ffmpeg-test',
+      label: 'Декодирование видеокадра (FFmpeg)',
+      status: ffRes.ok ? 'ok' : 'warn',
+      detail: ffRes.ok
+        ? `Живой кадр успешно декодирован (${Math.round(ffRes.bytes / 1024)} КБ)!`
+        : streamEncryptionSuspected
+        ? `RTSP открылся, но кадр не декодирован — вероятно включён Stream Encryption на HVR (${ffRes.stderr.slice(0, 100) || 'таймаут кадра'}).`
+        : `FFmpeg ошибка: ${ffRes.stderr.slice(0, 140) || 'нет кадра за 5 сек'}`,
+    });
+  }
+
+  let recommendedTransport: StreamTransportMode = 'auto';
+  let summary = '';
+
+  if (ffmpegFrameOk) {
+    recommendedTransport = 'auto';
+    summary = `Готово к работе! RTSP и FFmpeg подтверждены (${detectedModel}, ${detectedChannels} кан.).`;
+  } else if (isapiPictureOk) {
+    recommendedTransport = 'isapi_http';
+    summary = streamEncryptionSuspected
+      ? `Порт 80 HTTP ISAPI отдаёт живые кадры! RTSP заблокирован/зашифрован (снимите Stream Encryption на HVR) — рекомендуем режим «HTTP ISAPI (порт 80)» или «Авто».`
+      : `Живые кадры успешно получены по HTTP ISAPI (порт ${httpPort})! Можно сразу подключать ${detectedChannels} кан.`;
+  } else if (rtspDescribeOk) {
+    recommendedTransport = 'auto';
+    summary = `RTSP (порт ${rtspPort}) отвечает 200 OK. Подключите устройство в режиме «Авто».`;
+  } else if (openPorts.length === 0) {
+    summary = `Устройство ${ip} недоступно по сети с этого ПК. Проверьте, что ноутбук подключён к той же Wi-Fi/LAN сети (${targetPrefix}.x).`;
+  } else {
+    summary = `Устройство ${ip} найдено в сети (порты ${openPorts.join(', ')}), но авторизация не пройдена — проверьте логин и пароль.`;
+  }
+
+  return {
+    ip,
+    sameSubnet,
+    pcSubnets,
+    openPorts,
+    detectedBrandId,
+    detectedModel,
+    detectedKind,
+    detectedChannels,
+    recommendedTransport,
+    recommendedRtspPath,
+    isapiPictureOk,
+    rtspDescribeOk,
+    ffmpegFrameOk,
+    streamEncryptionSuspected,
+    summary,
+    steps,
   };
 }
