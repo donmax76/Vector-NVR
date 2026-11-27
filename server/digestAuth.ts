@@ -35,7 +35,13 @@ interface CachedDigestEntry {
   updatedAt: number;
 }
 
+interface CachedWebSessionEntry {
+  cookie: string;
+  updatedAt: number;
+}
+
 const digestCache = new Map<string, CachedDigestEntry>();
+const webSessionCache = new Map<string, CachedWebSessionEntry>();
 const picturePathCache = new Map<string, string>();
 const channelProfileCache = new Map<
   string,
@@ -80,8 +86,43 @@ export function encodeRtspCredential(value: string): string {
   );
 }
 
+export function maskCredentialsInText(text: string): string {
+  if (!text) return '';
+  return text.replace(
+    /((?:rtsp|http|https):\/\/[^:\s/@]+):([^@\s]+)@/gi,
+    '$1:••••••@'
+  );
+}
+
+export function clearHostAuthCaches(ip: string) {
+  const prefix = `${ip}:`;
+  for (const key of digestCache.keys()) {
+    if (key.startsWith(prefix)) digestCache.delete(key);
+  }
+  for (const key of webSessionCache.keys()) {
+    if (key.startsWith(prefix)) webSessionCache.delete(key);
+  }
+  for (const key of picturePathCache.keys()) {
+    if (key.startsWith(prefix)) picturePathCache.delete(key);
+  }
+  for (const key of channelProfileCache.keys()) {
+    if (key.startsWith(prefix)) channelProfileCache.delete(key);
+  }
+  for (const key of onvifUriCache.keys()) {
+    if (key.startsWith(prefix)) onvifUriCache.delete(key);
+  }
+}
+
 function md5Hex(input: string): string {
   return crypto.createHash('md5').update(input).digest('hex');
+}
+
+function sha256Hex(input: string): string {
+  return crypto.createHash('sha256').update(input).digest('hex');
+}
+
+function shortPasswordFingerprint(password: string): string {
+  return sha256Hex(password || '').slice(0, 10);
 }
 
 export function parseDigestChallenge(wwwAuthHeader: string): DigestChallenge | null {
@@ -118,8 +159,11 @@ export function buildDigestAuthHeader(params: {
   cnonce?: string;
 }): string {
   const { method, uri, username, password, challenge } = params;
-  const ha1 = md5Hex(`${username}:${challenge.realm}:${password}`);
-  const ha2 = md5Hex(`${method.toUpperCase()}:${uri}`);
+  const algUpper = (challenge.algorithm || 'MD5').toUpperCase();
+  const hashFn = algUpper.startsWith('SHA-256') ? sha256Hex : md5Hex;
+
+  const ha1 = hashFn(`${username}:${challenge.realm}:${password}`);
+  const ha2 = hashFn(`${method.toUpperCase()}:${uri}`);
 
   const nc = params.nc || '00000001';
   const cnonce = params.cnonce || crypto.randomBytes(8).toString('hex');
@@ -132,9 +176,9 @@ export function buildDigestAuthHeader(params: {
 
   let response: string;
   if (useAuthQop) {
-    response = md5Hex(`${ha1}:${challenge.nonce}:${nc}:${cnonce}:auth:${ha2}`);
+    response = hashFn(`${ha1}:${challenge.nonce}:${nc}:${cnonce}:auth:${ha2}`);
   } else {
-    response = md5Hex(`${ha1}:${challenge.nonce}:${ha2}`);
+    response = hashFn(`${ha1}:${challenge.nonce}:${ha2}`);
   }
 
   const parts = [
@@ -158,11 +202,58 @@ export function buildDigestAuthHeader(params: {
   return `Digest ${parts.join(', ')}`;
 }
 
+export interface HikvisionAuthLockInfo {
+  lockStatus?: string;
+  unlockTimeSec?: number;
+  retryLoginTime?: number;
+}
+
+export function parseHikvisionAuthLockXml(xml: string): HikvisionAuthLockInfo {
+  if (!xml) return {};
+  const lockMatch = xml.match(/<lockStatus[^>]*>([^<]+)<\/lockStatus>/i);
+  const unlockMatch = xml.match(/<unlockTime[^>]*>(\d+)<\/unlockTime>/i);
+  const retryMatch = xml.match(/<retryLoginTime[^>]*>(\d+)<\/retryLoginTime>/i);
+  const info: HikvisionAuthLockInfo = {};
+  if (lockMatch?.[1]) info.lockStatus = lockMatch[1].trim().toLowerCase();
+  if (unlockMatch?.[1]) info.unlockTimeSec = Number(unlockMatch[1]);
+  if (retryMatch?.[1]) info.retryLoginTime = Number(retryMatch[1]);
+  return info;
+}
+
+export function computeHikvisionSessionPasswordHash(params: {
+  username: string;
+  password: string;
+  challenge: string;
+  iterations: number;
+  salt?: string;
+  isIrreversible?: boolean;
+}): string {
+  const iterations = Math.max(1, Math.min(5000, Math.floor(params.iterations || 100)));
+  if (params.isIrreversible && params.salt) {
+    let hash = sha256Hex(`${params.username}${params.salt}${params.password}`);
+    hash = sha256Hex(`${hash}${params.challenge}`);
+    for (let i = 2; i < iterations; i++) {
+      hash = sha256Hex(hash);
+    }
+    return hash;
+  }
+  let hash = sha256Hex(params.password) + params.challenge;
+  hash = sha256Hex(hash);
+  for (let i = 1; i < iterations; i++) {
+    hash = sha256Hex(hash);
+  }
+  return hash;
+}
+
 export interface HttpDigestResponse {
   statusCode: number;
   headers: http.IncomingHttpHeaders;
   body: Buffer;
-  authUsed: 'none' | 'digest' | 'basic';
+  authUsed: 'none' | 'digest' | 'basic' | 'websession';
+  wwwAuthenticate?: string;
+  lockStatus?: string;
+  unlockTimeSec?: number;
+  retryLoginTime?: number;
   error?: string;
 }
 
@@ -245,6 +336,119 @@ function sendRawHttp(options: {
   });
 }
 
+function extractSetCookiePair(headers: http.IncomingHttpHeaders): string | null {
+  const raw = headers['set-cookie'];
+  if (!raw) return null;
+  const list = Array.isArray(raw) ? raw : [raw];
+  const pairs: string[] = [];
+  for (const item of list) {
+    const firstPart = String(item).split(';')[0]?.trim();
+    if (firstPart && firstPart.includes('=')) {
+      pairs.push(firstPart);
+    }
+  }
+  return pairs.length > 0 ? pairs.join('; ') : null;
+}
+
+export async function loginHikvisionWebSession(params: {
+  ip: string;
+  port: number;
+  username: string;
+  password: string;
+  timeoutMs?: number;
+}): Promise<{
+  ok: boolean;
+  cookie?: string;
+  statusCode: number;
+  lockStatus?: string;
+  unlockTimeSec?: number;
+  retryLoginTime?: number;
+  error?: string;
+}> {
+  const timeoutMs = params.timeoutMs || 2800;
+  const capRes = await sendRawHttp({
+    ip: params.ip,
+    port: params.port,
+    reqPath: `/ISAPI/Security/sessionLogin/capabilities?username=${encodeURIComponent(params.username)}`,
+    method: 'GET',
+    timeoutMs,
+    keepAlive: false,
+  });
+
+  if (capRes.statusCode !== 200) {
+    return {
+      ok: false,
+      statusCode: capRes.statusCode,
+      error: capRes.error || `sessionLogin/capabilities HTTP ${capRes.statusCode}`,
+    };
+  }
+
+  const capXml = capRes.body.toString('utf8');
+  const sessionID = extractXmlTag(capXml, 'sessionID');
+  const challenge = extractXmlTag(capXml, 'challenge');
+  const iterations = Number(extractXmlTag(capXml, 'iterations')) || 100;
+  const salt = extractXmlTag(capXml, 'salt');
+  const isIrreversibleRaw = extractXmlTag(capXml, 'isIrreversible')?.toLowerCase();
+  const isIrreversible = isIrreversibleRaw === 'true' || isIrreversibleRaw === '1';
+  const sessionIDVersion = extractXmlTag(capXml, 'sessionIDVersion') || '2';
+
+  if (!sessionID || !challenge) {
+    return { ok: false, statusCode: capRes.statusCode, error: 'Неполный XML sessionLogin/capabilities' };
+  }
+
+  const passwordHash = computeHikvisionSessionPasswordHash({
+    username: params.username,
+    password: params.password,
+    challenge,
+    iterations,
+    salt,
+    isIrreversible,
+  });
+
+  const safeUser = params.username.replace(/[<>&"]/g, '');
+  const loginXml =
+    `<SessionLogin>` +
+    `<userName>${safeUser}</userName>` +
+    `<password>${passwordHash}</password>` +
+    `<sessionID>${sessionID}</sessionID>` +
+    `<isSessionIDValidLongTerm>false</isSessionIDValidLongTerm>` +
+    `<sessionIDVersion>${sessionIDVersion}</sessionIDVersion>` +
+    `</SessionLogin>`;
+
+  const loginRes = await sendRawHttp({
+    ip: params.ip,
+    port: params.port,
+    reqPath: `/ISAPI/Security/sessionLogin?timeStamp=${Date.now()}`,
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+      'X-Requested-With': 'XMLHttpRequest',
+    },
+    body: loginXml,
+    timeoutMs,
+    keepAlive: false,
+  });
+
+  const respXml = loginRes.body.toString('utf8');
+  const lockInfo = parseHikvisionAuthLockXml(respXml);
+  const cookie = extractSetCookiePair(loginRes.headers);
+
+  if (loginRes.statusCode === 200 && cookie && !/statusValue>\s*401/i.test(respXml)) {
+    const cacheKey = `${params.ip}:${params.port}:${params.username}:${shortPasswordFingerprint(params.password)}`;
+    webSessionCache.set(cacheKey, { cookie, updatedAt: Date.now() });
+    return { ok: true, cookie, statusCode: 200 };
+  }
+
+  return {
+    ok: false,
+    statusCode: loginRes.statusCode || 401,
+    ...lockInfo,
+    error: lockInfo.lockStatus === 'lock'
+      ? `Учётная запись заблокирована DVR${lockInfo.unlockTimeSec ? ` на ${Math.ceil(lockInfo.unlockTimeSec / 60)} мин` : ''}`
+      : 'WebSession отклонил логин/пароль (401)',
+  };
+}
+
 export async function httpRequestWithDigest(params: {
   ip: string;
   port: number;
@@ -260,13 +464,34 @@ export async function httpRequestWithDigest(params: {
   const method = params.method || 'GET';
   const timeoutMs = params.timeoutMs || 2500;
   const keepAlive = params.keepAlive ?? (method === 'GET');
-  const cacheKey = `${params.ip}:${params.port}:${params.username}`;
+  const passFp = shortPasswordFingerprint(params.password);
+  const cacheKey = `${params.ip}:${params.port}:${params.username}:${passFp}`;
   const extraHeaders: Record<string, string> = {};
   if (params.contentType) {
     extraHeaders['Content-Type'] = params.contentType;
   }
 
-  // Fast path: reuse cached Digest nonce so ISAPI frames take 1 RTT instead of 2!
+  // Fast path 0: reuse cached Hikvision WebSession cookie (identical to browser login!)
+  const cachedSession = webSessionCache.get(cacheKey);
+  if (cachedSession && Date.now() - cachedSession.updatedAt < 10 * 60 * 1000) {
+    const sessRes = await sendRawHttp({
+      ip: params.ip,
+      port: params.port,
+      reqPath: params.reqPath,
+      method,
+      headers: { ...extraHeaders, Cookie: cachedSession.cookie },
+      body: params.body,
+      timeoutMs,
+      keepAlive,
+    });
+    if (sessRes.statusCode !== 401) {
+      cachedSession.updatedAt = Date.now();
+      return { ...sessRes, authUsed: 'websession' };
+    }
+    webSessionCache.delete(cacheKey);
+  }
+
+  // Fast path 1: reuse cached Digest nonce so ISAPI frames take 1 RTT instead of 2!
   const cached = digestCache.get(cacheKey);
   if (cached && Date.now() - cached.updatedAt < 5 * 60 * 1000 && (params.username || params.password)) {
     cached.nc += 1;
@@ -319,11 +544,13 @@ export async function httpRequestWithDigest(params: {
         timeoutMs,
         keepAlive,
       });
-      return { ...retryRes, authUsed: 'digest' };
+      if (retryRes.statusCode !== 401) {
+        return { ...retryRes, authUsed: 'digest', wwwAuthenticate: freshAuth };
+      }
+      digestCache.delete(cacheKey);
+    } else {
+      digestCache.delete(cacheKey);
     }
-
-    digestCache.delete(cacheKey);
-    return { ...fastRes, authUsed: 'digest' };
   }
 
   const first = await sendRawHttp({
@@ -345,6 +572,7 @@ export async function httpRequestWithDigest(params: {
   const wwwAuth = Array.isArray(wwwAuthRaw) ? wwwAuthRaw.join(', ') : String(wwwAuthRaw || '');
   const challenge = parseDigestChallenge(wwwAuth);
 
+  let digestRes: { statusCode: number; headers: http.IncomingHttpHeaders; body: Buffer; error?: string } | null = null;
   if (challenge) {
     digestCache.set(cacheKey, { challenge, nc: 1, updatedAt: Date.now() });
     const authHeader = buildDigestAuthHeader({
@@ -355,7 +583,7 @@ export async function httpRequestWithDigest(params: {
       challenge,
       nc: '00000001',
     });
-    const second = await sendRawHttp({
+    digestRes = await sendRawHttp({
       ip: params.ip,
       port: params.port,
       reqPath: params.reqPath,
@@ -365,7 +593,62 @@ export async function httpRequestWithDigest(params: {
       timeoutMs,
       keepAlive,
     });
-    return { ...second, authUsed: 'digest' };
+    if (digestRes.statusCode !== 401) {
+      return { ...digestRes, authUsed: 'digest', wwwAuthenticate: wwwAuth };
+    }
+    digestCache.delete(cacheKey);
+  }
+
+  // Fallback for Hikvision Web GUI 4.0 (V4.30+): authenticate via /ISAPI/Security/sessionLogin (exact browser auth!)
+  if (params.reqPath.startsWith('/ISAPI/')) {
+    const sessLogin = await loginHikvisionWebSession({
+      ip: params.ip,
+      port: params.port,
+      username: params.username,
+      password: params.password,
+      timeoutMs: Math.max(timeoutMs, 2800),
+    });
+
+    if (sessLogin.ok && sessLogin.cookie) {
+      const sessRes = await sendRawHttp({
+        ip: params.ip,
+        port: params.port,
+        reqPath: params.reqPath,
+        method,
+        headers: { ...extraHeaders, Cookie: sessLogin.cookie },
+        body: params.body,
+        timeoutMs,
+        keepAlive,
+      });
+      return {
+        ...sessRes,
+        authUsed: 'websession',
+        wwwAuthenticate: wwwAuth,
+      };
+    }
+
+    if (sessLogin.lockStatus || sessLogin.retryLoginTime !== undefined) {
+      return {
+        ...(digestRes || first),
+        statusCode: 401,
+        authUsed: 'websession',
+        wwwAuthenticate: wwwAuth,
+        lockStatus: sessLogin.lockStatus,
+        unlockTimeSec: sessLogin.unlockTimeSec,
+        retryLoginTime: sessLogin.retryLoginTime,
+        error: sessLogin.error,
+      };
+    }
+  }
+
+  if (digestRes) {
+    const lockInfo = parseHikvisionAuthLockXml(digestRes.body.toString('utf8'));
+    return {
+      ...digestRes,
+      authUsed: 'digest',
+      wwwAuthenticate: wwwAuth,
+      ...lockInfo,
+    };
   }
 
   // Fallback to Basic if server requested Basic auth
@@ -380,13 +663,18 @@ export async function httpRequestWithDigest(params: {
     timeoutMs,
     keepAlive,
   });
-  return { ...second, authUsed: 'basic' };
+  return { ...second, authUsed: 'basic', wwwAuthenticate: wwwAuth };
 }
 
 export interface HikvisionIsapiInfo {
   ok: boolean;
   authFailed: boolean;
   statusCode: number;
+  authUsed?: 'none' | 'digest' | 'basic' | 'websession';
+  wwwAuthenticate?: string;
+  lockStatus?: string;
+  unlockTimeSec?: number;
+  retryLoginTime?: number;
   model?: string;
   deviceName?: string;
   deviceType?: string;
@@ -830,11 +1118,24 @@ export async function probeHikvisionIsapi(
   });
 
   if (infoRes.statusCode === 401) {
+    const lockMsg =
+      infoRes.lockStatus === 'lock'
+        ? `Учётная запись временно заблокирована DVR${
+            infoRes.unlockTimeSec ? ` (разблокировка через ~${Math.ceil(infoRes.unlockTimeSec / 60)} мин)` : ''
+          }`
+        : infoRes.retryLoginTime !== undefined
+        ? `HTTP ISAPI 401 — неверный логин или пароль (осталось попыток до блокировки: ${infoRes.retryLoginTime})`
+        : 'HTTP ISAPI 401 Unauthorized — неверный логин или пароль';
     return {
       ok: false,
       authFailed: true,
       statusCode: 401,
-      error: 'HTTP ISAPI 401 Unauthorized — неверный логин или пароль',
+      authUsed: infoRes.authUsed,
+      wwwAuthenticate: infoRes.wwwAuthenticate,
+      lockStatus: infoRes.lockStatus,
+      unlockTimeSec: infoRes.unlockTimeSec,
+      retryLoginTime: infoRes.retryLoginTime,
+      error: lockMsg,
     };
   }
 
@@ -843,6 +1144,7 @@ export async function probeHikvisionIsapi(
       ok: false,
       authFailed: false,
       statusCode: infoRes.statusCode,
+      authUsed: infoRes.authUsed,
       error: infoRes.error || `HTTP ${infoRes.statusCode}`,
     };
   }
@@ -893,6 +1195,7 @@ export async function probeHikvisionIsapi(
     ok: true,
     authFailed: false,
     statusCode: 200,
+    authUsed: infoRes.authUsed,
     model,
     deviceName,
     deviceType,
@@ -915,7 +1218,16 @@ export async function fetchHikvisionIsapiPicture(params: {
   username: string;
   password: string;
   timeoutMs?: number;
-}): Promise<{ ok: boolean; buffer?: Buffer; statusCode: number; pathUsed?: string; error?: string }> {
+}): Promise<{
+  ok: boolean;
+  buffer?: Buffer;
+  statusCode: number;
+  pathUsed?: string;
+  lockStatus?: string;
+  unlockTimeSec?: number;
+  retryLoginTime?: number;
+  error?: string;
+}> {
   const port = Number.isInteger(params.httpPort) && params.httpPort > 0 && params.httpPort <= 65535 ? params.httpPort : 80;
   const ch = Math.max(1, Math.min(32, Math.floor(params.channelNumber || 1)));
   const primaryId = `${ch}0${params.quality === 'sub' ? '2' : '1'}`;
@@ -956,7 +1268,17 @@ export async function fetchHikvisionIsapiPicture(params: {
       return {
         ok: false,
         statusCode: 401,
-        error: 'HTTP ISAPI 401 — неверный логин или пароль',
+        lockStatus: res.lockStatus,
+        unlockTimeSec: res.unlockTimeSec,
+        retryLoginTime: res.retryLoginTime,
+        error:
+          res.lockStatus === 'lock'
+            ? `Учётная запись заблокирована DVR${
+                res.unlockTimeSec ? ` (~${Math.ceil(res.unlockTimeSec / 60)} мин)` : ''
+              }`
+            : res.retryLoginTime !== undefined
+            ? `HTTP ISAPI 401 — неверный логин/пароль (осталось попыток: ${res.retryLoginTime})`
+            : 'HTTP ISAPI 401 — неверный логин или пароль',
       };
     }
     if (res.error) {

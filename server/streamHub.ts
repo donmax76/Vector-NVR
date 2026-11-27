@@ -3,14 +3,18 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { WebSocketServer, WebSocket } from 'ws';
 import { nvrStore } from './store.ts';
 import {
+  clearHostAuthCaches,
   encodeRtspCredential,
   fetchHikvisionIsapiPicture,
   inspectHikvisionStreamingChannels,
   isPrivateLanIpv4,
+  maskCredentialsInText,
   resolveOnvifUriForChannel,
   type HikvisionStreamChannelProfile,
   type OnvifProfileStream,
 } from './digestAuth.ts';
+import { findDeviceIpByMacViaSadp } from './scanner.ts';
+import { buildChannelRtspUrl, buildRtspUrl, getBrandProfile } from '../src/data/rtspProfiles.ts';
 import type { Camera, StreamQuality, StreamTransportMode } from '../src/types/nvr.ts';
 
 export interface FfmpegInfo {
@@ -73,7 +77,8 @@ function isSafePrivateStreamUrl(raw: string): boolean {
 }
 
 function extractFfmpegTail(stderrText: string): string {
-  const lines = stderrText
+  const masked = maskCredentialsInText(stderrText);
+  const lines = masked
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(
@@ -89,8 +94,9 @@ function extractFfmpegTail(stderrText: string): string {
 }
 
 function translateFfmpegError(stderrText: string): string {
-  const lower = stderrText.toLowerCase();
-  const tail = extractFfmpegTail(stderrText);
+  const masked = maskCredentialsInText(stderrText);
+  const lower = masked.toLowerCase();
+  const tail = extractFfmpegTail(masked);
   if (lower.includes('401 unauthorized') || lower.includes('unauthorized')) {
     return 'RTSP 401 — неверный логин или пароль устройства';
   }
@@ -216,6 +222,137 @@ interface HostRtspFailure {
 }
 const hostRtspFailureCache = new Map<string, HostRtspFailure>();
 const HOST_CACHE_TTL_MS = 60_000;
+
+// Anti-Lockout Circuit Breaker: immediately pauses background retries for a host after 401/lock
+// so 8 parallel channels NEVER trigger Hikvision's 30-minute Illegal Login Lock!
+interface HostAuthLockState {
+  reason: string;
+  at: number;
+  unlockAt?: number;
+}
+const hostAuthLockMap = new Map<string, HostAuthLockState>();
+
+// Rate-limit SADP MAC->IP auto-healing to max once per 45s per MAC
+const macHealCooldown = new Map<string, number>();
+
+export function clearHostAuthLock(ip?: string) {
+  if (ip) {
+    hostAuthLockMap.delete(ip);
+    hostRtspFailureCache.delete(ip);
+    clearHostAuthCaches(ip);
+  } else {
+    hostAuthLockMap.clear();
+    hostRtspFailureCache.clear();
+  }
+}
+
+export function getHostAuthLock(ip: string): HostAuthLockState | undefined {
+  const entry = hostAuthLockMap.get(ip);
+  if (!entry) return undefined;
+  if (entry.unlockAt && Date.now() >= entry.unlockAt) {
+    hostAuthLockMap.delete(ip);
+    return undefined;
+  }
+  return entry;
+}
+
+async function tryAutoHealHostIpByMac(cam: Camera): Promise<boolean> {
+  if (!cam.macAddress) return false;
+  const macKey = cam.macAddress.toLowerCase();
+  const lastCheck = macHealCooldown.get(macKey) || 0;
+  if (Date.now() - lastCheck < 45_000) return false;
+  macHealCooldown.set(macKey, Date.now());
+
+  try {
+    const res = await findDeviceIpByMacViaSadp(cam.macAddress, 1500);
+    if (!res.found || !res.ip || res.ip === cam.ip || !isPrivateLanIpv4(res.ip)) {
+      return false;
+    }
+
+    const oldIp = cam.ip;
+    const newIp = res.ip;
+    const allCams = nvrStore.getPublicState().cameras;
+    const targets = allCams.filter(
+      (c) => c.ip === oldIp || (c.macAddress && c.macAddress.toLowerCase() === macKey)
+    );
+
+    for (const target of targets) {
+      const pwd = nvrStore.getCameraPassword(target.id) || '';
+      const profile = getBrandProfile(target.brandId);
+      let maskedMain: string;
+      let maskedSub: string;
+      let secretMain: string;
+      let secretSub: string;
+
+      if (target.deviceKind === 'dvr' && target.channelNumber) {
+        maskedMain = buildChannelRtspUrl({
+          ip: newIp,
+          port: target.port,
+          brandId: profile.id,
+          channelNumber: target.channelNumber,
+          streamType: 'main',
+          username: target.username,
+          password: pwd,
+          maskPassword: true,
+        });
+        maskedSub = buildChannelRtspUrl({
+          ip: newIp,
+          port: target.port,
+          brandId: profile.id,
+          channelNumber: target.channelNumber,
+          streamType: 'sub',
+          username: target.username,
+          password: pwd,
+          maskPassword: true,
+        });
+        secretMain = buildChannelRtspUrl({
+          ip: newIp,
+          port: target.port,
+          brandId: profile.id,
+          channelNumber: target.channelNumber,
+          streamType: 'main',
+          username: target.username,
+          password: pwd,
+          maskPassword: false,
+        });
+        secretSub = buildChannelRtspUrl({
+          ip: newIp,
+          port: target.port,
+          brandId: profile.id,
+          channelNumber: target.channelNumber,
+          streamType: 'sub',
+          username: target.username,
+          password: pwd,
+          maskPassword: false,
+        });
+      } else {
+        maskedMain = buildRtspUrl(newIp, target.port, profile.mainStreamPath, target.username, pwd, true);
+        maskedSub = buildRtspUrl(newIp, target.port, profile.subStreamPath, target.username, pwd, true);
+        secretMain = buildRtspUrl(newIp, target.port, profile.mainStreamPath, target.username, pwd, false);
+        secretSub = buildRtspUrl(newIp, target.port, profile.subStreamPath, target.username, pwd, false);
+      }
+
+      nvrStore.updateCamera(
+        target.id,
+        {
+          ip: newIp,
+          parentDeviceIp: target.parentDeviceIp ? newIp : undefined,
+          location: target.location.replace(oldIp, newIp),
+          rtspMainUrl: maskedMain,
+          rtspSubUrl: maskedSub,
+        },
+        undefined,
+        { main: secretMain, sub: secretSub }
+      );
+    }
+
+    clearHostAuthLock(oldIp);
+    clearHostAuthLock(newIp);
+    return targets.length > 0;
+  } catch {
+    return false;
+  }
+}
 
 class StreamWorker {
   readonly key: string;
@@ -680,22 +817,37 @@ class StreamWorker {
     this.detectedProfile = null;
     this.onvifStream = null;
 
+    // Anti-Lockout check: if this host recently returned 401/lock, pause immediately instead of hammering 8 channels!
+    const existingLock = getHostAuthLock(cam.ip);
+    if (existingLock) {
+      this.broadcastStatus('error', 'none', existingLock.reason, existingLock.reason);
+      return;
+    }
+
     const password = nvrStore.getCameraPassword(cam.id) || '';
     const ch = cam.channelNumber || 1;
     const httpPort = cam.httpPort || 80;
     const username = cam.username || 'admin';
+    const isHikvisionLike =
+      cam.brandId === 'hikvision' ||
+      cam.brandLabel.toLowerCase().includes('hik') ||
+      cam.brandLabel.toLowerCase().includes('hiwatch') ||
+      cam.deviceKind === 'dvr';
 
-    // Parallel fast cached inspection: Hikvision ISAPI channel codecs + ONVIF GetStreamUri
+    // Parallel fast cached inspection: Hikvision ISAPI channel codecs (and ONVIF ONLY for non-Hikvision devices
+    // so we never spam Hikvision with unauthorized ONVIF requests that trigger Illegal Login Lock!)
     const [profilesRes, onvifRes] = await Promise.all([
       inspectHikvisionStreamingChannels({ ip: cam.ip, httpPort, username, password }).catch(() => []),
-      resolveOnvifUriForChannel({
-        ip: cam.ip,
-        httpPort,
-        username,
-        password,
-        channelNumber: ch,
-        quality: this.quality,
-      }).catch(() => null),
+      isHikvisionLike
+        ? Promise.resolve(null)
+        : resolveOnvifUriForChannel({
+            ip: cam.ip,
+            httpPort,
+            username,
+            password,
+            channelNumber: ch,
+            quality: this.quality,
+          }).catch(() => null),
     ]);
 
     if (this.stopped || this.subscribers.size === 0) return;
@@ -727,17 +879,35 @@ class StreamWorker {
     this.runCandidate(cam, 0);
   }
 
-  private advanceOrRetry(cam: Camera, reason: string) {
+  private advanceOrRetry(cam: Camera, reason: string, authLockMeta?: { locked?: boolean; unlockTimeSec?: number }) {
     if (this.stopped || this.subscribers.size === 0) return;
     this.stopCurrentRunner();
 
+    const safeReason = maskCredentialsInText(reason);
+    const isAuthFailure =
+      Boolean(authLockMeta?.locked) || /401|unauthorized|заблокирован|неверный логин/i.test(safeReason);
+
     if (this.currentCandidate && this.currentCandidate.kind !== 'isapi_http') {
-      const entry = `${this.currentCandidate.label}: ${reason}`;
+      const entry = `${this.currentCandidate.label}: ${safeReason}`;
       this.attemptLog.push(entry);
       // Keep the FIRST substantive RTSP error (from primary /Streaming/Channels or ONVIF), not overwritten by later fallbacks
       if (!this.primaryRtspError) {
         this.primaryRtspError = entry;
       }
+    }
+
+    // If we hit a hard HTTP ISAPI 401 or DVR lockout, engage Anti-Lockout pause immediately!
+    if (isAuthFailure && (!this.currentCandidate || this.currentCandidate.kind === 'isapi_http' || authLockMeta?.locked)) {
+      const pauseReason = authLockMeta?.locked
+        ? safeReason
+        : `${safeReason} — автоповторы приостановлены для защиты от 30-мин блокировки DVR. Обновите пароль в «Диагностика RTSP».`;
+      hostAuthLockMap.set(cam.ip, {
+        reason: pauseReason,
+        at: Date.now(),
+        unlockAt: authLockMeta?.unlockTimeSec ? Date.now() + authLockMeta.unlockTimeSec * 1000 : undefined,
+      });
+      this.broadcastStatus('error', 'none', pauseReason, pauseReason);
+      return;
     }
 
     const nextIdx = this.candidateIndex + 1;
@@ -754,7 +924,23 @@ class StreamWorker {
       return;
     }
 
-    const finalMsg = this.primaryRtspError || reason;
+    const finalMsg = maskCredentialsInText(this.primaryRtspError || safeReason);
+    if (/401|unauthorized|заблокирован|неверный логин/i.test(finalMsg)) {
+      const pauseReason = `${finalMsg} — автоповторы приостановлены (защита от 30-мин блокировки DVR). Обновите пароль в «Диагностика RTSP».`;
+      hostAuthLockMap.set(cam.ip, { reason: pauseReason, at: Date.now() });
+      this.broadcastStatus('error', 'none', pauseReason, pauseReason);
+      return;
+    }
+
+    // If host is unreachable (e.g. DHCP changed DVR IP) and we know its MAC, attempt SADP auto-healing!
+    if (cam.macAddress && /таймаут|отклонил подключение|нет маршрута|timeout|EHOSTUNREACH|ECONNREFUSED/i.test(finalMsg)) {
+      void tryAutoHealHostIpByMac(cam).then((healed) => {
+        if (healed && !this.stopped && this.subscribers.size > 0) {
+          this.restart(true);
+        }
+      });
+    }
+
     this.broadcastStatus('error', 'none', finalMsg, finalMsg);
     this.retryTimer = setTimeout(() => {
       if (!this.stopped && this.subscribers.size > 0) {
@@ -1181,6 +1367,7 @@ class StreamWorker {
 
       if (res.ok && res.buffer) {
         consecutiveFails = 0;
+        hostAuthLockMap.delete(cam.ip);
         if (!liveAnnounced) {
           liveAnnounced = true;
           const fallbackHint =
@@ -1197,7 +1384,11 @@ class StreamWorker {
         if (res.statusCode === 401 || consecutiveFails >= 4) {
           this.advanceOrRetry(
             cam,
-            res.error || `HTTP ISAPI (порт ${httpPort}) недоступен (код ${res.statusCode})`
+            res.error || `HTTP ISAPI (порт ${httpPort}) недоступен (код ${res.statusCode})`,
+            {
+              locked: res.lockStatus === 'lock',
+              unlockTimeSec: res.unlockTimeSec,
+            }
           );
           return;
         }
@@ -1313,9 +1504,13 @@ export class NvrStreamHub {
     worker?.removeSubscriber(ws);
   }
 
+  clearHostLock(ip?: string) {
+    clearHostAuthLock(ip);
+  }
+
   restartCamera(cameraId: string) {
     const cam = nvrStore.getCameraById(cameraId);
-    if (cam) hostRtspFailureCache.delete(cam.ip);
+    if (cam) clearHostAuthLock(cam.ip);
     for (const [key, worker] of this.workers.entries()) {
       if (key.startsWith(`${cameraId}::`)) {
         worker.restart(true);
@@ -1333,7 +1528,7 @@ export class NvrStreamHub {
   }
 
   retryAllRtsp() {
-    hostRtspFailureCache.clear();
+    clearHostAuthLock();
     for (const worker of this.workers.values()) {
       worker.restart(true);
     }

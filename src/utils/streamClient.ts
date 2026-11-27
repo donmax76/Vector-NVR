@@ -28,6 +28,7 @@ export interface LiveStreamStatus {
 export interface AggregateStreamStats {
   totalBitrateKbps: number;
   liveCount: number;
+  errorCount: number;
   totalSubscribed: number;
   avgFps: number;
   isapiFallbackCount: number;
@@ -89,10 +90,12 @@ class NvrStreamClient {
   private computeAggregateStats(): AggregateStreamStats {
     let totalBitrateKbps = 0;
     let liveCount = 0;
+    let errorCount = 0;
     let fpsSum = 0;
     let fpsCount = 0;
     let isapiFallbackCount = 0;
     let fallbackReason: string | null = null;
+    let errorReason: string | null = null;
     let hevcTip: string | null = null;
 
     const now = Date.now();
@@ -119,16 +122,22 @@ class NvrStreamClient {
         if (status.transport === 'rtsp_transcode' && status.fallbackReason && !hevcTip) {
           hevcTip = status.fallbackReason;
         }
+      } else if (status?.state === 'error') {
+        errorCount += 1;
+        if (!errorReason && (status.fallbackReason || status.detail)) {
+          errorReason = status.fallbackReason || status.detail;
+        }
       }
     }
 
     return {
       totalBitrateKbps: Math.round(totalBitrateKbps),
       liveCount,
+      errorCount,
       totalSubscribed: this.listenersByKey.size,
       avgFps: fpsCount > 0 ? Math.round((fpsSum / fpsCount) * 10) / 10 : 0,
       isapiFallbackCount,
-      fallbackReason,
+      fallbackReason: fallbackReason || errorReason,
       hevcTip,
     };
   }

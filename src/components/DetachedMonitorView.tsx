@@ -34,6 +34,7 @@ export const DetachedMonitorView: React.FC<DetachedMonitorViewProps> = ({ screen
   const [aggStats, setAggStats] = useState<AggregateStreamStats>({
     totalBitrateKbps: 0,
     liveCount: 0,
+    errorCount: 0,
     totalSubscribed: 0,
     avgFps: 0,
     isapiFallbackCount: 0,

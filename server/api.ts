@@ -6,12 +6,16 @@ import { spawn, spawnSync } from 'node:child_process';
 import {
   diagnoseTargetDevice,
   discoverRealNetworkDevices,
+  findDeviceIpByMacViaSadp,
   getLocalInterfaces,
   isPrivateLanIp,
   probeCameraConnection,
+  runHikvisionSadpDiscovery,
 } from './scanner.ts';
 import {
+  clearHostAuthCaches,
   disableHikvisionStreamEncryption,
+  probeHikvisionIsapi,
   switchHikvisionSubStreamsToH264,
 } from './digestAuth.ts';
 import { nvrStore, SNAPSHOTS_DIR } from './store.ts';
@@ -94,6 +98,7 @@ function buildDvrChannelEntities(input: {
   username: string;
   password: string;
   channelCount: number;
+  macAddress?: string;
   customUrlTemplate?: string;
   streamTransport?: StreamTransportMode;
 }): { channels: Camera[]; secretUrlsById: Record<string, { main: string; sub: string }> } {
@@ -163,6 +168,7 @@ function buildDvrChannelEntities(input: {
       channelNumber: ch,
       dvrTotalChannels: count,
       parentDeviceIp: input.ip,
+      macAddress: input.macAddress,
       brandId: profile.id,
       brandLabel: input.brandLabel || profile.name.split(' /')[0],
       model: input.model || `DVR/NVR (${count} кан.)`,
@@ -302,9 +308,339 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
         ffmpegBin: ff.bin,
         ffmpegAvailable: ff.available,
       });
+
+      // Automatically remember discovered MAC address on all channels of this DVR for MAC->IP auto-healing
+      if (report.detectedMac) {
+        const sameHost = nvrStore.getPublicState().cameras.filter((c) => c.ip === cam.ip);
+        for (const chCam of sameHost) {
+          if (chCam.macAddress !== report.detectedMac) {
+            nvrStore.updateCamera(chCam.id, { macAddress: report.detectedMac });
+          }
+        }
+      }
+
       res.json(report);
     } catch (err) {
       res.status(500).json({ error: 'Ошибка диагностики камеры', details: String(err) });
+    }
+  });
+
+  // 1-click verify & update IP / username / password across ALL channels of the same DVR/host
+  app.post('/api/cameras/:id/dvr/update-access', async (req, res) => {
+    try {
+      const cam = nvrStore.getCameraById(req.params.id);
+      if (!cam) {
+        res.status(404).json({ ok: false, error: 'Камера или регистратор не найдены.' });
+        return;
+      }
+
+      const newIp = String(req.body?.ip || cam.ip).trim();
+      if (!isPrivateLanIp(newIp)) {
+        res.status(400).json({
+          ok: false,
+          error: 'Укажите корректный локальный IPv4-адрес (192.168.x.x, 10.x.x.x или 172.16-31.x.x).',
+        });
+        return;
+      }
+
+      const newPort = Number(req.body?.port) || cam.port || 554;
+      const newHttpPort = Number(req.body?.httpPort) || cam.httpPort || 80;
+      const newUser = String(req.body?.username || cam.username || 'admin').trim();
+      const suppliedPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+      const effectivePassword =
+        suppliedPassword.length > 0 ? suppliedPassword : nvrStore.getCameraPassword(cam.id) || '';
+      const verifyFirst = req.body?.verifyFirst !== false;
+
+      clearHostAuthCaches(cam.ip);
+      clearHostAuthCaches(newIp);
+      streamHub.clearHostLock(cam.ip);
+      streamHub.clearHostLock(newIp);
+
+      let authMethod: string | undefined;
+      let detectedModel: string | undefined;
+      let detectedMac: string | undefined =
+        typeof req.body?.macAddress === 'string' && req.body.macAddress.trim()
+          ? req.body.macAddress.trim().toLowerCase()
+          : cam.macAddress;
+
+      if (verifyFirst) {
+        const isapi = await probeHikvisionIsapi(newIp, newHttpPort, newUser, effectivePassword);
+        if (isapi.ok) {
+          authMethod = isapi.authUsed;
+          detectedModel = isapi.model;
+          if (isapi.macAddress) detectedMac = isapi.macAddress.replace(/-/g, ':').toLowerCase();
+        } else if (isapi.authFailed || isapi.lockStatus === 'lock') {
+          res.json({
+            ok: false,
+            authFailed: true,
+            lockStatus: isapi.lockStatus,
+            unlockTimeSec: isapi.unlockTimeSec,
+            retryLoginTime: isapi.retryLoginTime,
+            error: isapi.error || 'Регистратор отклонил логин/пароль (401 Unauthorized).',
+          });
+          return;
+        }
+      }
+
+      const oldIp = cam.ip;
+      const allCams = nvrStore.getPublicState().cameras;
+      const targets = allCams.filter(
+        (c) =>
+          c.ip === oldIp ||
+          (cam.macAddress && c.macAddress && c.macAddress.toLowerCase() === cam.macAddress.toLowerCase())
+      );
+
+      for (const target of targets) {
+        const profile = getBrandProfile(target.brandId);
+        let maskedMain: string;
+        let maskedSub: string;
+        let secretMain: string;
+        let secretSub: string;
+
+        if (target.deviceKind === 'dvr' && target.channelNumber) {
+          maskedMain = buildChannelRtspUrl({
+            ip: newIp,
+            port: newPort,
+            brandId: profile.id,
+            channelNumber: target.channelNumber,
+            streamType: 'main',
+            username: newUser,
+            password: effectivePassword,
+            maskPassword: true,
+          });
+          maskedSub = buildChannelRtspUrl({
+            ip: newIp,
+            port: newPort,
+            brandId: profile.id,
+            channelNumber: target.channelNumber,
+            streamType: 'sub',
+            username: newUser,
+            password: effectivePassword,
+            maskPassword: true,
+          });
+          secretMain = buildChannelRtspUrl({
+            ip: newIp,
+            port: newPort,
+            brandId: profile.id,
+            channelNumber: target.channelNumber,
+            streamType: 'main',
+            username: newUser,
+            password: effectivePassword,
+            maskPassword: false,
+          });
+          secretSub = buildChannelRtspUrl({
+            ip: newIp,
+            port: newPort,
+            brandId: profile.id,
+            channelNumber: target.channelNumber,
+            streamType: 'sub',
+            username: newUser,
+            password: effectivePassword,
+            maskPassword: false,
+          });
+        } else {
+          maskedMain = buildRtspUrl(newIp, newPort, profile.mainStreamPath, newUser, effectivePassword, true);
+          maskedSub = buildRtspUrl(newIp, newPort, profile.subStreamPath, newUser, effectivePassword, true);
+          secretMain = buildRtspUrl(newIp, newPort, profile.mainStreamPath, newUser, effectivePassword, false);
+          secretSub = buildRtspUrl(newIp, newPort, profile.subStreamPath, newUser, effectivePassword, false);
+        }
+
+        nvrStore.updateCamera(
+          target.id,
+          {
+            ip: newIp,
+            port: newPort,
+            httpPort: newHttpPort,
+            parentDeviceIp: target.parentDeviceIp ? newIp : undefined,
+            location: target.location.replace(oldIp, newIp),
+            username: newUser,
+            hasPassword: effectivePassword.length > 0,
+            macAddress: detectedMac || target.macAddress,
+            model: detectedModel || target.model,
+            rtspMainUrl: maskedMain,
+            rtspSubUrl: maskedSub,
+          },
+          effectivePassword,
+          { main: secretMain, sub: secretSub }
+        );
+      }
+
+      streamHub.retryAllRtsp();
+      res.json({
+        ok: true,
+        updatedCount: targets.length,
+        ip: newIp,
+        authMethod,
+        model: detectedModel,
+        detectedMac,
+        message:
+          authMethod === 'websession'
+            ? `Вход подтверждён через WebSession Cookie (как в браузере)! Обновлено каналов: ${targets.length}.`
+            : authMethod
+            ? `Вход подтверждён (${authMethod.toUpperCase()})! Обновлено каналов: ${targets.length}.`
+            : `Реквизиты обновлены для ${targets.length} кан. (${newIp}), потоки перезапущены.`,
+        cameras: nvrStore.getPublicState().cameras,
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: `Ошибка обновления доступа DVR: ${String(err)}` });
+    }
+  });
+
+  // 1-click SADP MAC -> IP recovery (finds DVR on LAN even if router DHCP changed its IP)
+  app.post('/api/cameras/:id/dvr/heal-ip', async (req, res) => {
+    try {
+      const cam = nvrStore.getCameraById(req.params.id);
+      if (!cam) {
+        res.status(404).json({ ok: false, error: 'Камера или регистратор не найдены.' });
+        return;
+      }
+
+      const targetMac =
+        (typeof req.body?.macAddress === 'string' && req.body.macAddress.trim()) || cam.macAddress;
+      let foundIp: string | undefined;
+      let foundMac: string | undefined;
+      let foundModel: string | undefined;
+
+      if (targetMac) {
+        const hit = await findDeviceIpByMacViaSadp(targetMac, 1800);
+        if (hit.found && hit.ip) {
+          foundIp = hit.ip;
+          foundMac = hit.mac;
+          foundModel = hit.model;
+        }
+      }
+
+      // If no MAC was saved yet (or ARP/MAC lookup missed), inspect Hikvision SADP multicast directly
+      if (!foundIp) {
+        const sadpMap = await runHikvisionSadpDiscovery(getLocalInterfaces(), 1800);
+        const candidates = Array.from(sadpMap.values());
+        const exactCurrent = candidates.find((d) => d.ip === cam.ip);
+        const preferred = exactCurrent || candidates[0];
+        if (preferred && isPrivateLanIp(preferred.ip)) {
+          foundIp = preferred.ip;
+          foundMac = preferred.mac;
+          foundModel = preferred.model;
+        }
+      }
+
+      if (!foundIp) {
+        res.json({
+          ok: false,
+          changed: false,
+          message: 'Регистратор Hikvision не откликнулся по SADP (UDP 37020). Проверьте питание DVR и Wi-Fi/LAN подсеть.',
+        });
+        return;
+      }
+
+      const oldIp = cam.ip;
+      const changed = foundIp !== oldIp;
+      const allCams = nvrStore.getPublicState().cameras;
+      const targets = allCams.filter(
+        (c) =>
+          c.ip === oldIp ||
+          (foundMac && c.macAddress && c.macAddress.toLowerCase() === foundMac.toLowerCase())
+      );
+
+      for (const target of targets) {
+        const pwd = nvrStore.getCameraPassword(target.id) || '';
+        const profile = getBrandProfile(target.brandId);
+        let maskedMain = target.rtspMainUrl;
+        let maskedSub = target.rtspSubUrl;
+        let secretUrls: { main: string; sub: string } | undefined;
+
+        if (changed) {
+          if (target.deviceKind === 'dvr' && target.channelNumber) {
+            maskedMain = buildChannelRtspUrl({
+              ip: foundIp,
+              port: target.port,
+              brandId: profile.id,
+              channelNumber: target.channelNumber,
+              streamType: 'main',
+              username: target.username,
+              password: pwd,
+              maskPassword: true,
+            });
+            maskedSub = buildChannelRtspUrl({
+              ip: foundIp,
+              port: target.port,
+              brandId: profile.id,
+              channelNumber: target.channelNumber,
+              streamType: 'sub',
+              username: target.username,
+              password: pwd,
+              maskPassword: true,
+            });
+            secretUrls = {
+              main: buildChannelRtspUrl({
+                ip: foundIp,
+                port: target.port,
+                brandId: profile.id,
+                channelNumber: target.channelNumber,
+                streamType: 'main',
+                username: target.username,
+                password: pwd,
+                maskPassword: false,
+              }),
+              sub: buildChannelRtspUrl({
+                ip: foundIp,
+                port: target.port,
+                brandId: profile.id,
+                channelNumber: target.channelNumber,
+                streamType: 'sub',
+                username: target.username,
+                password: pwd,
+                maskPassword: false,
+              }),
+            };
+          } else {
+            maskedMain = buildRtspUrl(foundIp, target.port, profile.mainStreamPath, target.username, pwd, true);
+            maskedSub = buildRtspUrl(foundIp, target.port, profile.subStreamPath, target.username, pwd, true);
+            secretUrls = {
+              main: buildRtspUrl(foundIp, target.port, profile.mainStreamPath, target.username, pwd, false),
+              sub: buildRtspUrl(foundIp, target.port, profile.subStreamPath, target.username, pwd, false),
+            };
+          }
+        }
+
+        nvrStore.updateCamera(
+          target.id,
+          {
+            ip: foundIp,
+            parentDeviceIp: target.parentDeviceIp ? foundIp : undefined,
+            location: changed ? target.location.replace(oldIp, foundIp) : target.location,
+            macAddress: foundMac || target.macAddress,
+            model: foundModel || target.model,
+            rtspMainUrl: maskedMain,
+            rtspSubUrl: maskedSub,
+          },
+          undefined,
+          secretUrls
+        );
+      }
+
+      clearHostAuthCaches(oldIp);
+      clearHostAuthCaches(foundIp);
+      streamHub.clearHostLock(oldIp);
+      streamHub.clearHostLock(foundIp);
+      if (changed) {
+        streamHub.retryAllRtsp();
+      }
+
+      res.json({
+        ok: true,
+        changed,
+        oldIp,
+        ip: foundIp,
+        mac: foundMac,
+        model: foundModel,
+        updatedCount: targets.length,
+        message: changed
+          ? `DVR найден по SADP/MAC на новом IP ${foundIp} (был ${oldIp})! Обновлено каналов: ${targets.length}.`
+          : `DVR подтверждён по SADP на текущем IP ${foundIp}${foundMac ? ` (MAC ${foundMac} сохранён для автослежения)` : ''}.`,
+        cameras: nvrStore.getPublicState().cameras,
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: `Ошибка поиска по SADP/MAC: ${String(err)}` });
     }
   });
 
@@ -509,6 +845,7 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
       httpPort,
       protocol: body.protocol === 'HTTP-MJPEG' ? 'HTTP-MJPEG' : body.protocol === 'ONVIF' ? 'ONVIF' : 'RTSP',
       deviceKind: 'camera',
+      macAddress: typeof body.macAddress === 'string' ? body.macAddress.toLowerCase() : undefined,
       brandId: profile.id,
       brandLabel: String(body.brandLabel || profile.name.split(' /')[0]),
       model: String(body.model || 'IP-камера ONVIF/RTSP'),
@@ -582,6 +919,7 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
       username: String(body.username || profile.defaultUser || 'admin'),
       password: String(body.password || ''),
       channelCount,
+      macAddress: typeof body.macAddress === 'string' ? body.macAddress.toLowerCase() : undefined,
       customUrlTemplate: typeof body.customRtspUrl === 'string' ? body.customRtspUrl.trim() : undefined,
       streamTransport: normalizeTransport(body.streamTransport),
     });
@@ -625,6 +963,7 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
           username,
           password,
           channelCount,
+          macAddress: typeof item.mac === 'string' && item.mac && !item.mac.startsWith('—') ? item.mac.toLowerCase() : undefined,
         });
         const createdChs = nvrStore.addDvrChannels(channels, password, secretUrlsById, dvrName);
         added.push(...createdChs);

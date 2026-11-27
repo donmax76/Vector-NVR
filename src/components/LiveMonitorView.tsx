@@ -12,9 +12,11 @@ import {
   Columns2,
   Crosshair,
   Eye,
+  EyeOff,
   Grid2x2,
   Home,
   Info,
+  KeyRound,
   Loader2,
   Maximize2,
   Mic,
@@ -141,9 +143,18 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     message: string;
     manualSteps?: string[];
   } | null>(null);
+  const [credPanelOpen, setCredPanelOpen] = useState(false);
+  const [credIp, setCredIp] = useState('');
+  const [credUsername, setCredUsername] = useState('admin');
+  const [credPassword, setCredPassword] = useState('');
+  const [credShowPassword, setCredShowPassword] = useState(false);
+  const [credBusy, setCredBusy] = useState(false);
+  const [healBusy, setHealBusy] = useState(false);
+  const [credResult, setCredResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [aggStats, setAggStats] = useState<AggregateStreamStats>({
     totalBitrateKbps: 0,
     liveCount: 0,
+    errorCount: 0,
     totalSubscribed: 0,
     avgFps: 0,
     isapiFallbackCount: 0,
@@ -244,13 +255,18 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     }
   };
 
-  const runCameraDiagnostic = async (target: Camera) => {
+  const runCameraDiagnostic = async (target: Camera, openCredForm = false) => {
     setDiagTargetCamera(target);
     setDiagOpen(true);
     setDiagLoading(true);
     setDiagError(null);
     setDiagReport(null);
     setDvrActionResult(null);
+    setCredResult(null);
+    setCredIp(target.ip);
+    setCredUsername(target.username || 'admin');
+    setCredPassword('');
+    setCredPanelOpen(openCredForm);
     try {
       const res = await fetch(`/api/cameras/${encodeURIComponent(target.id)}/diagnose`, {
         method: 'POST',
@@ -259,11 +275,109 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
       if (!res.ok) {
         throw new Error(data?.error || `HTTP ${res.status}`);
       }
-      setDiagReport(data as DeviceDiagnosticReport);
+      const report = data as DeviceDiagnosticReport;
+      setDiagReport(report);
+      const hasAuthIssue =
+        Boolean(report.authLocked) ||
+        report.openPorts.length === 0 ||
+        report.steps.some((s) => s.id === 'isapi-info' && s.status === 'error');
+      if (hasAuthIssue || openCredForm) {
+        setCredPanelOpen(true);
+      }
     } catch (err) {
       setDiagError(`Ошибка диагностики: ${String(err)}`);
     } finally {
       setDiagLoading(false);
+    }
+  };
+
+  const handleUpdateDvrAccess = async () => {
+    if (!diagTargetCamera || credBusy) return;
+    setCredBusy(true);
+    setCredResult(null);
+    try {
+      const res = await fetch(`/api/cameras/${encodeURIComponent(diagTargetCamera.id)}/dvr/update-access`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ip: credIp.trim(),
+          username: credUsername.trim() || 'admin',
+          password: credPassword,
+          macAddress: diagReport?.detectedMac || diagTargetCamera.macAddress,
+          verifyFirst: true,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        setCredResult({
+          ok: false,
+          message: String(data?.error || 'Не удалось подтвердить логин/пароль на регистраторе'),
+        });
+        return;
+      }
+
+      setCredResult({
+        ok: true,
+        message: String(data.message || 'Реквизиты DVR обновлены для всех каналов'),
+      });
+      setCredPassword('');
+
+      let nextTarget = diagTargetCamera;
+      if (Array.isArray(data.cameras)) {
+        onCamerasUpdated?.(data.cameras);
+        const found = (data.cameras as Camera[]).find((c) => c.id === diagTargetCamera.id);
+        if (found) {
+          nextTarget = found;
+          setDiagTargetCamera(found);
+        }
+      }
+      nvrStreamClient.retryRtspAll();
+      onNotify(String(data.message || 'Доступ к DVR обновлён — перезапускаем камеры'));
+      // Immediately refresh diagnostic report with the newly verified credentials
+      void runCameraDiagnostic(nextTarget, false);
+    } catch (err) {
+      setCredResult({ ok: false, message: `Ошибка обновления: ${String(err)}` });
+    } finally {
+      setCredBusy(false);
+    }
+  };
+
+  const handleHealDvrIpByMac = async () => {
+    if (!diagTargetCamera || healBusy) return;
+    setHealBusy(true);
+    setCredResult(null);
+    try {
+      const res = await fetch(`/api/cameras/${encodeURIComponent(diagTargetCamera.id)}/dvr/heal-ip`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          macAddress: diagReport?.detectedMac || diagTargetCamera.macAddress,
+        }),
+      });
+      const data = await res.json();
+      setCredResult({
+        ok: Boolean(data?.ok),
+        message: String(data?.message || data?.error || 'Проверка SADP завершена'),
+      });
+      if (data?.ip) {
+        setCredIp(String(data.ip));
+      }
+      if (data?.ok && Array.isArray(data.cameras)) {
+        onCamerasUpdated?.(data.cameras);
+        const updated = (data.cameras as Camera[]).find((c) => c.id === diagTargetCamera.id);
+        if (updated) {
+          setDiagTargetCamera(updated);
+          if (data.changed) {
+            nvrStreamClient.retryRtspAll();
+            onNotify(String(data.message));
+            void runCameraDiagnostic(updated, false);
+          }
+        }
+      }
+    } catch (err) {
+      setCredResult({ ok: false, message: `Ошибка SADP: ${String(err)}` });
+    } finally {
+      setHealBusy(false);
     }
   };
 
@@ -1326,11 +1440,28 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
               <AlertTriangle className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
               <span className="truncate">
                 {aggStats.fallbackReason
-                  ? `Резервный ISAPI :80 (${aggStats.isapiFallbackCount} кан.): ${aggStats.fallbackReason}`
+                  ? aggStats.isapiFallbackCount > 0
+                    ? `Резервный ISAPI :80 (${aggStats.isapiFallbackCount} кан.): ${aggStats.fallbackReason}`
+                    : `Нет видео (${aggStats.errorCount} кан.): ${aggStats.fallbackReason}`
                   : aggStats.hevcTip}
               </span>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
+              {cameras.length > 0 &&
+                aggStats.fallbackReason &&
+                /401|блокировк|неверный логин|авторизац/i.test(aggStats.fallbackReason) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = activeCamera || cameras[0];
+                      if (target) void runCameraDiagnostic(target, true);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#B45309] hover:bg-[#92400E] border border-[#F59E0B] rounded text-white font-semibold whitespace-nowrap shrink-0 transition-colors"
+                  >
+                    <KeyRound className="w-3 h-3" />
+                    Сменить пароль / IP
+                  </button>
+                )}
               {cameras.length > 0 && (
                 <button
                   type="button"
@@ -1482,22 +1613,129 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                     className={`p-3.5 rounded-md border text-xs leading-relaxed ${
                       diagReport.ffmpegFrameOk
                         ? 'bg-[#052E16]/50 border-[#166534] text-[#BBF7D0]'
+                        : diagReport.authLocked
+                        ? 'bg-[#2A1215] border-[#991B1B] text-[#FECACA]'
                         : diagReport.streamEncryptionSuspected
                         ? 'bg-[#451A03]/50 border-[#B45309] text-[#FDE68A]'
                         : 'bg-[#171E2B] border-[#263246] text-[#E2E8F0]'
                     }`}
                   >
-                    <div className="font-semibold mb-1">
-                      {diagReport.detectedModel} · {diagReport.detectedChannels} кан. · Рекомендуемый транспорт:{' '}
-                      <span className="font-mono">{diagReport.recommendedTransport}</span>
+                    <div className="font-semibold mb-1 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <span>
+                        {diagReport.detectedModel} · {diagReport.detectedChannels} кан. · Рекомендуемый транспорт:{' '}
+                        <span className="font-mono">{diagReport.recommendedTransport}</span>
+                      </span>
+                      {diagReport.httpAuthMethod === 'websession' && (
+                        <span className="font-mono text-[11px] text-[#4ADE80]">· WebSession Cookie</span>
+                      )}
+                      {diagReport.detectedMac && (
+                        <span className="font-mono text-[11px] text-[#94A3B8]">· MAC {diagReport.detectedMac}</span>
+                      )}
                       {diagReport.sdpSummary ? (
-                        <span className="ml-2 font-mono text-[#93C5FD]">· SDP: {diagReport.sdpSummary}</span>
+                        <span className="font-mono text-[#93C5FD]">· SDP: {diagReport.sdpSummary}</span>
                       ) : null}
                     </div>
                     <p>{diagReport.summary}</p>
                   </div>
 
-                  {/* Raw FFmpeg Error Detail (100% transparent output) */}
+                  {/* 1-Click DVR IP / Login / Password Updater + SADP MAC->IP Healing */}
+                  <div className="p-3.5 bg-[#0D121A] border border-[#263246] rounded-md space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setCredPanelOpen((v) => !v)}
+                        className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#E2E8F0] hover:text-white"
+                      >
+                        <KeyRound className="w-3.5 h-3.5 text-[#60A5FA]" />
+                        Обновить IP / логин / пароль для всего DVR (все каналы)
+                      </button>
+                      <button
+                        type="button"
+                        disabled={healBusy}
+                        onClick={handleHealDvrIpByMac}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium bg-[#171E2B] hover:bg-[#222E42] border border-[#263246] rounded text-[#93C5FD] disabled:opacity-50"
+                      >
+                        {healBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <Radar className="w-3 h-3" />}
+                        Найти IP по MAC (SADP)
+                      </button>
+                    </div>
+
+                    {credPanelOpen && (
+                      <div className="space-y-2.5 pt-1">
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <div>
+                            <label className="block text-[10px] text-[#94A3B8] mb-1">IP-адрес DVR</label>
+                            <input
+                              type="text"
+                              value={credIp}
+                              onChange={(e) => setCredIp(e.target.value)}
+                              placeholder="192.168.1.9"
+                              className="w-full bg-[#0A0D12] border border-[#263246] rounded px-2.5 py-1.5 text-xs font-mono text-white focus:outline-none focus:border-[#2563EB]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-[#94A3B8] mb-1">Логин (как в браузере)</label>
+                            <input
+                              type="text"
+                              value={credUsername}
+                              onChange={(e) => setCredUsername(e.target.value)}
+                              placeholder="admin"
+                              className="w-full bg-[#0A0D12] border border-[#263246] rounded px-2.5 py-1.5 text-xs font-mono text-white focus:outline-none focus:border-[#2563EB]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-[#94A3B8] mb-1">Пароль (как в браузере)</label>
+                            <div className="relative">
+                              <input
+                                type={credShowPassword ? 'text' : 'password'}
+                                value={credPassword}
+                                onChange={(e) => setCredPassword(e.target.value)}
+                                placeholder="Оставьте пустым, чтобы не менять"
+                                className="w-full bg-[#0A0D12] border border-[#263246] rounded pl-2.5 pr-8 py-1.5 text-xs font-mono text-white placeholder:text-[#64748B] focus:outline-none focus:border-[#2563EB]"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setCredShowPassword((v) => !v)}
+                                title={credShowPassword ? 'Скрыть пароль' : 'Показать пароль'}
+                                className="absolute right-2 top-1/2 -translate-y-1/2 text-[#64748B] hover:text-white"
+                              >
+                                {credShowPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[11px] text-[#64748B]">
+                            Сначала выполнит 1 безопасную проверку входа (Digest + WebSession), затем обновит все каналы DVR.
+                          </span>
+                          <button
+                            type="button"
+                            disabled={credBusy || !credIp.trim()}
+                            onClick={handleUpdateDvrAccess}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded disabled:opacity-50"
+                          >
+                            {credBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <KeyRound className="w-3.5 h-3.5" />}
+                            Проверить и применить ко всем каналам
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {credResult && (
+                      <div
+                        className={`p-2.5 rounded border text-[11px] leading-relaxed ${
+                          credResult.ok
+                            ? 'bg-[#052E16]/50 border-[#166534] text-[#BBF7D0]'
+                            : 'bg-[#2A1215] border-[#7F1D1D] text-[#FCA5A5]'
+                        }`}
+                      >
+                        {credResult.message}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Raw FFmpeg Error Detail (100% transparent output, credentials strictly masked) */}
                   {diagReport.rawFfmpegError && (
                     <div className="p-3 bg-[#1A1114] border border-[#7F1D1D]/70 rounded-md">
                       <p className="text-[11px] font-semibold text-[#FCA5A5] mb-1">

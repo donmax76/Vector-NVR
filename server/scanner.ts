@@ -21,6 +21,7 @@ import {
   inspectHikvisionStreamingChannels,
   isPrivateLanIpv4,
   isValidJpegBuffer,
+  maskCredentialsInText,
   parseDigestChallenge,
   probeHikvisionIsapi,
   probeOnvifHttpService,
@@ -233,6 +234,34 @@ export async function runHikvisionSadpDiscovery(
     }
   }
   return merged;
+}
+
+export async function findDeviceIpByMacViaSadp(
+  targetMac: string,
+  timeoutMs = 1700
+): Promise<{ found: boolean; ip?: string; mac?: string; model?: string; source?: 'sadp' | 'arp' }> {
+  const normalized = normalizeMac(targetMac);
+  if (!normalized) return { found: false };
+
+  const interfaces = getLocalInterfaces();
+  const [sadpMap, arpMap] = await Promise.all([
+    runHikvisionSadpDiscovery(interfaces, timeoutMs),
+    readSystemArpTable(),
+  ]);
+
+  for (const info of sadpMap.values()) {
+    if (info.mac && normalizeMac(info.mac) === normalized && isPrivateLanIp(info.ip)) {
+      return { found: true, ip: info.ip, mac: normalized, model: info.model, source: 'sadp' };
+    }
+  }
+
+  for (const [ip, mac] of arpMap.entries()) {
+    if (normalizeMac(mac) === normalized && isPrivateLanIp(ip)) {
+      return { found: true, ip, mac: normalized, source: 'arp' };
+    }
+  }
+
+  return { found: false, mac: normalized };
 }
 
 export function readSystemArpTable(): Promise<Map<string, string>> {
@@ -1235,7 +1264,7 @@ function testFfmpegSingleFrame(
       } catch {
         // ignore
       }
-      resolve({ ok, bytes: total, stderr: stderr.trim() });
+      resolve({ ok, bytes: total, stderr: maskCredentialsInText(stderr.trim()) });
     };
 
     const timer = setTimeout(() => finish(false), timeoutMs);
@@ -1359,15 +1388,33 @@ export async function diagnoseTargetDevice(params: {
   // Step 4: HTTP ISAPI device info + real JPEG picture grab on port 80
   let detectedBrandId = params.brandId || (sadpHit || openPorts.includes(8000) ? 'hikvision' : 'universal_auto');
   let detectedModel = sadpHit?.model || (openPorts.includes(8000) ? 'Hikvision HVR / DVR' : 'IP-устройство');
+  let detectedMac = sadpHit?.mac;
   let detectedChannels = sadpHit?.channels || (openPorts.includes(8000) || openPorts.includes(37777) ? 8 : 1);
   let detectedKind: DeviceKind = detectedChannels > 1 || openPorts.includes(8000) || openPorts.includes(37777) ? 'dvr' : 'camera';
   let isapiPictureOk = false;
+  let httpAuthMethod: DeviceDiagnosticReport['httpAuthMethod'];
+  let authLocked = false;
+  let unlockTimeSec: number | undefined;
+  let retryLoginTime: number | undefined;
+  let isapiAuthFailed = false;
 
   let subStreamHevcCount = 0;
   let ezvizStatus: DeviceDiagnosticReport['ezvizStatus'];
 
   if (openPorts.includes(httpPort)) {
     const isapi = await probeHikvisionIsapi(ip, httpPort, username, password);
+    httpAuthMethod = isapi.authUsed;
+    if (isapi.macAddress && !detectedMac) {
+      detectedMac = normalizeMac(isapi.macAddress);
+    }
+    if (isapi.lockStatus === 'lock') {
+      authLocked = true;
+      unlockTimeSec = isapi.unlockTimeSec;
+    }
+    if (isapi.retryLoginTime !== undefined) {
+      retryLoginTime = isapi.retryLoginTime;
+    }
+
     if (isapi.ok) {
       detectedBrandId = 'hikvision';
       if (isapi.model) detectedModel = isapi.model;
@@ -1375,9 +1422,15 @@ export async function diagnoseTargetDevice(params: {
         detectedChannels = isapi.channelCount;
         detectedKind = isapi.channelCount > 1 ? 'dvr' : 'camera';
       }
+      const authLabel =
+        isapi.authUsed === 'websession'
+          ? 'WebSession Cookie (как в браузере)'
+          : isapi.authUsed === 'basic'
+          ? 'Basic'
+          : 'Digest';
       steps.push({
         id: 'isapi-info',
-        label: `HTTP ISAPI (порт ${httpPort}, Digest)`,
+        label: `HTTP ISAPI (порт ${httpPort}, ${authLabel})`,
         status: 'ok',
         detail: `Успешная авторизация: ${isapi.model || 'Hikvision'}${
           isapi.firmwareVersion ? ` (${isapi.firmwareVersion})` : ''
@@ -1464,11 +1517,14 @@ export async function diagnoseTargetDevice(params: {
           : `Кадр по HTTP ISAPI не получен: ${pic.error || `HTTP ${pic.statusCode}`}`,
       });
     } else if (isapi.authFailed) {
+      isapiAuthFailed = true;
       steps.push({
         id: 'isapi-info',
-        label: `HTTP ISAPI (порт ${httpPort}, Digest)`,
+        label: `HTTP ISAPI (порт ${httpPort}, Digest + WebSession)`,
         status: 'error',
-        detail: 'Порт 80 отвечает, но логин или пароль неверны (401 Unauthorized).',
+        detail: `${isapi.error || 'Порт 80 отвечает, но логин или пароль неверны (401 Unauthorized).'}${
+          isapi.wwwAuthenticate ? ` [${isapi.wwwAuthenticate.slice(0, 72)}]` : ''
+        }`,
       });
     } else {
       steps.push({
@@ -1488,10 +1544,10 @@ export async function diagnoseTargetDevice(params: {
     });
   }
 
-  // Step 4b: ONVIF Media GetProfiles + GetStreamUri
+  // Step 4b: ONVIF Media GetProfiles + GetStreamUri (skipped on 401/locked Hikvision to protect against 30-min lockout!)
   let onvifStreamUris: string[] = [];
   let onvifFirstRtspUri: string | undefined;
-  if (openPorts.includes(httpPort)) {
+  if (openPorts.includes(httpPort) && !isapiAuthFailed && !authLocked && detectedBrandId !== 'hikvision') {
     const onvifMedia = await fetchOnvifStreamUris({
       ip,
       httpPort,
@@ -1517,19 +1573,28 @@ export async function diagnoseTargetDevice(params: {
         id: 'onvif-uris',
         label: 'ONVIF GetStreamUri',
         status: 'info',
-        detail: `${onvifMedia.error} (на Hikvision для ONVIF обычно требуется отдельный пользователь в меню Интеграция, но для RTSP он не обязателен)`,
+        detail: `${onvifMedia.error}`,
       });
     }
+  } else if (openPorts.includes(httpPort) && detectedBrandId === 'hikvision') {
+    steps.push({
+      id: 'onvif-uris',
+      label: 'ONVIF GetStreamUri (защита от блокировки Hikvision)',
+      status: 'info',
+      detail:
+        'Пропущено автоматически для Hikvision DVR: опрос ONVIF с логином admin вызывает лишние ответы 401 и может активировать 30-минутную блокировку входа.',
+    });
   }
 
-  // Step 5: Single-socket RTSP Digest DESCRIBE check (with SDP codec summary)
+  // Step 5: Single-socket RTSP Digest DESCRIBE check (with exact status code & SDP codec summary)
   let rtspDescribeOk = false;
   let recommendedRtspPath: string | undefined;
   let rtspAuthError = false;
+  let rtspLastStatusCode: number | undefined;
   let sdpSummary: string | undefined;
   let rtspAuthHeaderInfo = '';
 
-  if (openPorts.includes(rtspPort)) {
+  if (openPorts.includes(rtspPort) && !authLocked) {
     const onvifPath = (() => {
       if (!onvifFirstRtspUri) return null;
       try {
@@ -1547,6 +1612,7 @@ export async function diagnoseTargetDevice(params: {
           ...(detectedBrandId === 'hikvision'
             ? [
                 '/Streaming/Channels/101',
+                '/Streaming/channels/101',
                 '/Streaming/Channels/102',
                 '/ISAPI/Streaming/channels/101',
                 '/h264/ch1/main/av_stream',
@@ -1564,6 +1630,7 @@ export async function diagnoseTargetDevice(params: {
 
     for (const p of rtspPathsToTry) {
       const r = await sendRtspDescribe(ip, rtspPort, `rtsp://${ip}:${rtspPort}${p}`, username, password, 2400);
+      if (r.statusCode > 0) rtspLastStatusCode = r.statusCode;
       if (r.ok) {
         rtspDescribeOk = true;
         recommendedRtspPath = p;
@@ -1586,25 +1653,42 @@ export async function diagnoseTargetDevice(params: {
     }
 
     if (!rtspDescribeOk) {
+      const statusDetail = rtspAuthError
+        ? `RTSP 401 Unauthorized — регистратор отклонил логин/пароль${
+            rtspAuthHeaderInfo ? ` (${rtspAuthHeaderInfo.slice(0, 90)})` : ''
+          }`
+        : rtspLastStatusCode
+        ? `Регистратор вернул RTSP ${rtspLastStatusCode} (пути ${rtspPathsToTry.slice(0, 3).join(', ')}) — не 200 OK.${
+            rtspLastStatusCode === 403
+              ? ' Доступ по RTSP запрещён или IP временно заблокирован DVR.'
+              : rtspLastStatusCode === 453 || rtspLastStatusCode === 503
+              ? ' Превышен лимит одновременных RTSP-подключений на регистраторе.'
+              : ''
+          }`
+        : `Порт RTSP ${rtspPort} открыт, но не ответил на DESCRIBE (таймаут TCP или сброс сессии регистратором).`;
+
       steps.push({
         id: 'rtsp-describe',
         label: `RTSP Digest (порт ${rtspPort}, 1 TCP-сессия)`,
         status: 'error',
-        detail: rtspAuthError
-          ? `RTSP 401 Unauthorized — проверьте настройки RTSP-аутентификации на DVR${
-              rtspAuthHeaderInfo ? ` (${rtspAuthHeaderInfo.slice(0, 90)})` : ''
-            }`
-          : 'Ни один стандартный RTSP-путь не вернул 200 OK.',
+        detail: statusDetail,
       });
     }
+  } else if (authLocked) {
+    steps.push({
+      id: 'rtsp-describe',
+      label: `RTSP Digest (порт ${rtspPort})`,
+      status: 'warn',
+      detail: 'Проверка RTSP приостановлена, так как DVR временно заблокировал вход с этого ПК (Anti-Lockout).',
+    });
   }
 
-  // Step 6: ALWAYS run real FFmpeg decode test on Main (101) AND Sub (102) whenever port 554 is open!
+  // Step 6: Run real FFmpeg decode test on Main (101) AND Sub (102) whenever port 554 is open & not locked!
   let ffmpegFrameOk = false;
   let streamEncryptionSuspected = false;
   let rawFfmpegError: string | undefined;
 
-  if (openPorts.includes(rtspPort) && params.ffmpegAvailable && params.ffmpegBin) {
+  if (openPorts.includes(rtspPort) && !authLocked && !rtspAuthError && params.ffmpegAvailable && params.ffmpegBin) {
     const primaryPath = recommendedRtspPath || '/Streaming/Channels/101';
     const altPath = primaryPath.endsWith('101') ? '/Streaming/Channels/102' : '/Streaming/Channels/101';
     const primaryUrl = buildRtspUrl(ip, rtspPort, primaryPath, username, password, false);
@@ -1626,16 +1710,17 @@ export async function diagnoseTargetDevice(params: {
     }
 
     ffmpegFrameOk = bestFf.ok;
-    const cleanErrLines = bestFf.stderr
+    const maskedStderr = maskCredentialsInText(bestFf.stderr);
+    const cleanErrLines = maskedStderr
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter((l) => l && !l.startsWith('ffmpeg version') && !l.startsWith('built with'));
-    const rawTail = cleanErrLines.slice(-3).join(' | ').slice(0, 260);
+    const rawTail = maskCredentialsInText(cleanErrLines.slice(-3).join(' | ').slice(0, 260));
     if (!bestFf.ok && rawTail) {
       rawFfmpegError = rawTail;
     }
 
-    const lowerErr = bestFf.stderr.toLowerCase();
+    const lowerErr = maskedStderr.toLowerCase();
     if (
       !bestFf.ok &&
       (ezvizStatus?.streamEncryption === true ||
@@ -1662,22 +1747,32 @@ export async function diagnoseTargetDevice(params: {
   let recommendedTransport: StreamTransportMode = 'auto';
   let summary = '';
 
-  if (ffmpegFrameOk) {
+  if (authLocked) {
+    summary = `Регистратор ${ip} временно заблокировал вход для этого ПК (защита Illegal Login Lock${
+      unlockTimeSec ? `, осталось ~${Math.ceil(unlockTimeSec / 60)} мин` : ''
+    }). Фоновые попытки Vektor NVR поставлены на паузу — подождите разблокировки или перезагрузите DVR, затем проверьте пароль ниже.`;
+  } else if (isapiAuthFailed || rtspAuthError) {
+    summary = `Порт 80/554 на ${ip} отвечает, но сохранённый в Vektor NVR логин или пароль не подходит${
+      retryLoginTime !== undefined ? ` (осталось попыток до блокировки DVR: ${retryLoginTime})` : ''
+    }. Введите рабочий логин/пароль из браузера в форме «Обновить IP / пароль DVR» ниже — он обновится сразу для всех каналов.`;
+  } else if (ffmpegFrameOk) {
     recommendedTransport = 'auto';
     summary = `RTSP и FFmpeg работают отлично (${detectedModel}, ${detectedChannels} кан.)! Нажмите «Применить и перезапустить RTSP», чтобы запустить 25 FPS HD на всех каналах.`;
   } else if (streamEncryptionSuspected) {
     recommendedTransport = 'auto';
-    summary = `Порт RTSP 554 отвечает, но видеопоток зашифрован прошивкой DVR (Stream Encryption). Отключение Stream Encryption НЕ отключает просмотр с телефона через Hik-Connect — воспользуйтесь кнопкой «Отключить Stream Encryption» ниже или снимите галочку в меню DVR (Сеть → Доп. настройки → Доступ к платформе).`;
+    summary = `Порт RTSP 554 отвечает, но видеопоток зашифрован прошивкой DVR (Stream Encryption). Отключение Stream Encryption НЕ отключает просмотр с телефона через Hik-Connect — воспользуйтесь кнопкой «Отключить Stream Encryption» ниже или снимите галочку в браузере http://${ip} (Сеть → Доп. настройки → Доступ к платформе).`;
   } else if (isapiPictureOk) {
     recommendedTransport = 'auto';
-    summary = `Живые кадры получены по HTTP ISAPI (порт ${httpPort}). Проверьте ответ FFmpeg выше для запуска быстрого RTSP 25 FPS.`;
+    summary = `Живые кадры получены по HTTP ISAPI (порт ${httpPort}${
+      httpAuthMethod === 'websession' ? ' · WebSession Cookie' : ''
+    }). Проверьте ответ FFmpeg выше для запуска быстрого RTSP 25 FPS.`;
   } else if (rtspDescribeOk) {
     recommendedTransport = 'auto';
     summary = `RTSP (порт ${rtspPort}) отвечает 200 OK. Подключите устройство в режиме «Авто».`;
   } else if (openPorts.length === 0) {
-    summary = `Устройство ${ip} недоступно по сети с этого ПК. Проверьте, что ноутбук подключён к той же Wi-Fi/LAN сети (${targetPrefix}.x).`;
+    summary = `Устройство ${ip} недоступно по сети с этого ПК. Если роутер сменил IP регистратора, нажмите «Найти IP по MAC (SADP)» ниже.`;
   } else {
-    summary = `Устройство ${ip} найдено в сети (порты ${openPorts.join(', ')}), но авторизация не пройдена — проверьте логин и пароль.`;
+    summary = `Устройство ${ip} найдено в сети (порты ${openPorts.join(', ')}), но авторизация не пройдена — проверьте логин и пароль ниже.`;
   }
 
   return {
@@ -1687,13 +1782,19 @@ export async function diagnoseTargetDevice(params: {
     openPorts,
     detectedBrandId,
     detectedModel,
+    detectedMac,
     detectedKind,
     detectedChannels,
     recommendedTransport,
     recommendedRtspPath,
     onvifStreamUris: onvifStreamUris.length > 0 ? onvifStreamUris : undefined,
     isapiPictureOk,
+    httpAuthMethod,
+    authLocked,
+    unlockTimeSec,
+    retryLoginTime,
     rtspDescribeOk,
+    rtspLastStatusCode,
     ffmpegFrameOk,
     streamEncryptionSuspected,
     ezvizStatus,

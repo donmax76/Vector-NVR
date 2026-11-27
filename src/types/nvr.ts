@@ -49,6 +49,7 @@ export interface Camera {
   channelNumber?: number;
   dvrTotalChannels?: number;
   parentDeviceIp?: string;
+  macAddress?: string;
   brandId: string;
   brandLabel: string;
   model: string;
@@ -119,13 +120,19 @@ export interface DeviceDiagnosticReport {
   openPorts: number[];
   detectedBrandId: string;
   detectedModel: string;
+  detectedMac?: string;
   detectedKind: DeviceKind;
   detectedChannels: number;
   recommendedTransport: StreamTransportMode;
   recommendedRtspPath?: string;
   onvifStreamUris?: string[];
   isapiPictureOk: boolean;
+  httpAuthMethod?: 'digest' | 'websession' | 'basic' | 'none';
+  authLocked?: boolean;
+  unlockTimeSec?: number;
+  retryLoginTime?: number;
   rtspDescribeOk: boolean;
+  rtspLastStatusCode?: number;
   ffmpegFrameOk: boolean;
   streamEncryptionSuspected: boolean;
   ezvizStatus?: {
