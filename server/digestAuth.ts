@@ -72,6 +72,14 @@ export function isPrivateLanIpv4(ip: string): boolean {
   return false;
 }
 
+export function encodeRtspCredential(value: string): string {
+  // Full RFC-3986 encoding including ! ' ( ) * so special-character passwords never confuse FFmpeg URL parsers
+  return encodeURIComponent(value || '').replace(
+    /[!'()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+}
+
 function md5Hex(input: string): string {
   return crypto.createHash('md5').update(input).digest('hex');
 }
@@ -244,13 +252,19 @@ export async function httpRequestWithDigest(params: {
   method?: string;
   username: string;
   password: string;
+  body?: string;
+  contentType?: string;
   timeoutMs?: number;
   keepAlive?: boolean;
 }): Promise<HttpDigestResponse> {
   const method = params.method || 'GET';
   const timeoutMs = params.timeoutMs || 2500;
-  const keepAlive = params.keepAlive ?? true;
+  const keepAlive = params.keepAlive ?? (method === 'GET');
   const cacheKey = `${params.ip}:${params.port}:${params.username}`;
+  const extraHeaders: Record<string, string> = {};
+  if (params.contentType) {
+    extraHeaders['Content-Type'] = params.contentType;
+  }
 
   // Fast path: reuse cached Digest nonce so ISAPI frames take 1 RTT instead of 2!
   const cached = digestCache.get(cacheKey);
@@ -271,7 +285,8 @@ export async function httpRequestWithDigest(params: {
       port: params.port,
       reqPath: params.reqPath,
       method,
-      headers: { Authorization: authHeader },
+      headers: { ...extraHeaders, Authorization: authHeader },
+      body: params.body,
       timeoutMs,
       keepAlive,
     });
@@ -299,7 +314,8 @@ export async function httpRequestWithDigest(params: {
         port: params.port,
         reqPath: params.reqPath,
         method,
-        headers: { Authorization: retryHeader },
+        headers: { ...extraHeaders, Authorization: retryHeader },
+        body: params.body,
         timeoutMs,
         keepAlive,
       });
@@ -315,6 +331,8 @@ export async function httpRequestWithDigest(params: {
     port: params.port,
     reqPath: params.reqPath,
     method,
+    headers: extraHeaders,
+    body: params.body,
     timeoutMs,
     keepAlive,
   });
@@ -342,7 +360,8 @@ export async function httpRequestWithDigest(params: {
       port: params.port,
       reqPath: params.reqPath,
       method,
-      headers: { Authorization: authHeader },
+      headers: { ...extraHeaders, Authorization: authHeader },
+      body: params.body,
       timeoutMs,
       keepAlive,
     });
@@ -356,7 +375,8 @@ export async function httpRequestWithDigest(params: {
     port: params.port,
     reqPath: params.reqPath,
     method,
-    headers: { Authorization: `Basic ${basic}` },
+    headers: { ...extraHeaders, Authorization: `Basic ${basic}` },
+    body: params.body,
     timeoutMs,
     keepAlive,
   });
@@ -530,7 +550,7 @@ async function sendOnvifSoap(params: {
   password: string;
   timeoutMs?: number;
 }): Promise<{ statusCode: number; xml: string; error?: string }> {
-  const timeoutMs = params.timeoutMs || 2400;
+  const timeoutMs = params.timeoutMs || 3800;
   const envelope = `<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:trt="http://www.onvif.org/ver10/media/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema" xmlns:tds="http://www.onvif.org/ver10/device/wsdl">
   ${buildWsSecurityHeader(params.username, params.password)}
@@ -546,7 +566,7 @@ async function sendOnvifSoap(params: {
     headers: { 'Content-Type': contentType },
     body: envelope,
     timeoutMs,
-    keepAlive: true,
+    keepAlive: false,
   });
 
   if (first.statusCode === 401 && (params.username || params.password)) {
@@ -569,7 +589,7 @@ async function sendOnvifSoap(params: {
         headers: { 'Content-Type': contentType, Authorization: authHeader },
         body: envelope,
         timeoutMs,
-        keepAlive: true,
+        keepAlive: false,
       });
       return { statusCode: second.statusCode, xml: second.body.toString('utf8'), error: second.error };
     }
@@ -583,11 +603,17 @@ function injectRtspCreds(rawUri: string, username: string, password: string, mas
   if (!cleaned.toLowerCase().startsWith('rtsp://')) return cleaned;
   try {
     const u = new URL(cleaned);
-    if (username) {
-      u.username = username;
-      u.password = mask ? (password ? '••••••' : '') : password;
+    const hostPort = u.port ? `${u.hostname}:${u.port}` : u.hostname;
+    const pathAndQuery = `${u.pathname}${u.search}`;
+    if (!username) {
+      return `rtsp://${hostPort}${pathAndQuery}`;
     }
-    return u.toString();
+    const encUser = encodeRtspCredential(username);
+    if (!password) {
+      return `rtsp://${encUser}@${hostPort}${pathAndQuery}`;
+    }
+    const encPass = mask ? '••••••' : encodeRtspCredential(password);
+    return `rtsp://${encUser}:${encPass}@${hostPort}${pathAndQuery}`;
   } catch {
     return cleaned;
   }
@@ -941,4 +967,258 @@ export async function fetchHikvisionIsapiPicture(params: {
   }
 
   return { ok: false, statusCode: lastStatus, error: lastError };
+}
+
+export interface HikvisionEzvizStatus {
+  supported: boolean;
+  enabled?: boolean;
+  streamEncryption?: boolean;
+  detail: string;
+  rawXml?: string;
+}
+
+export async function inspectHikvisionEzvizStatus(params: {
+  ip: string;
+  httpPort: number;
+  username: string;
+  password: string;
+}): Promise<HikvisionEzvizStatus> {
+  const port = Number.isInteger(params.httpPort) && params.httpPort > 0 && params.httpPort <= 65535 ? params.httpPort : 80;
+  const res = await httpRequestWithDigest({
+    ip: params.ip,
+    port,
+    reqPath: '/ISAPI/System/Network/EZVIZ',
+    method: 'GET',
+    username: params.username,
+    password: params.password,
+    timeoutMs: 2800,
+    keepAlive: false,
+  });
+
+  if (res.statusCode !== 200) {
+    return {
+      supported: false,
+      detail: `ISAPI /EZVIZ недоступен (HTTP ${res.statusCode || res.error || 'err'})`,
+    };
+  }
+
+  const xml = res.body.toString('utf8');
+  const enabledRaw = extractXmlTag(xml, 'enabled')?.toLowerCase();
+  const enabled = enabledRaw === 'true' ? true : enabledRaw === 'false' ? false : undefined;
+
+  const encTag =
+    extractXmlTag(xml, 'streamEncryptionEnabled') ||
+    extractXmlTag(xml, 'streamEncryption') ||
+    extractXmlTag(xml, 'isEncrypted') ||
+    extractXmlTag(xml, 'encryptEnabled');
+
+  let streamEncryption: boolean | undefined;
+  if (encTag) {
+    const lower = encTag.toLowerCase();
+    if (lower === 'true' || lower === '1') streamEncryption = true;
+    else if (lower === 'false' || lower === '0') streamEncryption = false;
+  }
+
+  const parts: string[] = [];
+  if (enabled !== undefined) parts.push(`Hik-Connect (Platform Access): ${enabled ? 'Вкл' : 'Выкл'}`);
+  if (streamEncryption === true) {
+    parts.push('Stream Encryption: ВКЛЮЧЕНО (блокирует локальный RTSP)');
+  } else if (streamEncryption === false) {
+    parts.push('Stream Encryption: Выключено');
+  } else if (enabled) {
+    parts.push('Stream Encryption: проверьте галочку в меню DVR (Сеть → Доп. настройки → Доступ к платформе)');
+  }
+
+  return {
+    supported: true,
+    enabled,
+    streamEncryption,
+    detail: parts.join(' · ') || 'Служба Hik-Connect (EZVIZ) найдена',
+    rawXml: xml.slice(0, 1500),
+  };
+}
+
+export async function disableHikvisionStreamEncryption(params: {
+  ip: string;
+  httpPort: number;
+  username: string;
+  password: string;
+}): Promise<{ ok: boolean; disabled: boolean; message: string; manualSteps: string[] }> {
+  const manualSteps = [
+    `Откройте веб-интерфейс регистратора http://${params.ip} (или локальное меню на мониторе DVR).`,
+    'Перейдите в: Настройки → Сеть → Доп. настройки → Доступ к платформе (Configuration → Network → Advanced Settings → Platform Access / Hik-Connect).',
+    'Снимите галочку «Шифрование потока» (Stream Encryption) и нажмите «Сохранить». Галочку «Включить» (Platform Access / Hik-Connect) оставьте включённой — просмотр с телефона продолжит работать!',
+  ];
+
+  const port = Number.isInteger(params.httpPort) && params.httpPort > 0 && params.httpPort <= 65535 ? params.httpPort : 80;
+  const current = await inspectHikvisionEzvizStatus({
+    ip: params.ip,
+    httpPort: port,
+    username: params.username,
+    password: params.password,
+  });
+
+  if (!current.supported || !current.rawXml) {
+    return {
+      ok: false,
+      disabled: false,
+      message: 'Прошивка DVR не отдала XML-конфигурацию EZVIZ для удалённого изменения — отключите Stream Encryption вручную в меню DVR (3 шага ниже).',
+      manualSteps,
+    };
+  }
+
+  let nextXml = current.rawXml;
+  let modified = false;
+
+  for (const tag of ['streamEncryptionEnabled', 'streamEncryption', 'isEncrypted', 'encryptEnabled']) {
+    const rx = new RegExp(`(<${tag}[^>]*>)\\s*true\\s*(</${tag}>)`, 'i');
+    if (rx.test(nextXml)) {
+      nextXml = nextXml.replace(rx, '$1false$2');
+      modified = true;
+    }
+  }
+
+  if (!modified) {
+    if (current.streamEncryption === false) {
+      return {
+        ok: true,
+        disabled: true,
+        message: 'По данным ISAPI, Stream Encryption уже выключен на регистраторе.',
+        manualSteps,
+      };
+    }
+    // Try injecting <streamEncryptionEnabled>false</streamEncryptionEnabled> before </EZVIZ>
+    if (/<\/EZVIZ>/i.test(nextXml)) {
+      nextXml = nextXml.replace(/<\/EZVIZ>/i, '  <streamEncryptionEnabled>false</streamEncryptionEnabled>\n</EZVIZ>');
+      modified = true;
+    }
+  }
+
+  const putRes = await httpRequestWithDigest({
+    ip: params.ip,
+    port,
+    reqPath: '/ISAPI/System/Network/EZVIZ',
+    method: 'PUT',
+    username: params.username,
+    password: params.password,
+    body: nextXml,
+    contentType: 'application/xml; charset=utf-8',
+    timeoutMs: 3200,
+    keepAlive: false,
+  });
+
+  const respText = putRes.body.toString('utf8');
+  if (putRes.statusCode === 200 && !/statusString>\s*(Invalid|Not Support|Device Error)/i.test(respText)) {
+    return {
+      ok: true,
+      disabled: true,
+      message: 'Команда отключения Stream Encryption принята регистратором (Hik-Connect остался включён). Перезапускаем RTSP…',
+      manualSteps,
+    };
+  }
+
+  return {
+    ok: false,
+    disabled: false,
+    message: `Прошивка V4.30 требует ручного подтверждения отключения Stream Encryption (HTTP ${putRes.statusCode || 'err'}). Выполните 3 шага ниже — просмотр на телефоне через Hik-Connect сохранится.`,
+    manualSteps,
+  };
+}
+
+export async function switchHikvisionSubStreamsToH264(params: {
+  ip: string;
+  httpPort: number;
+  username: string;
+  password: string;
+  maxChannels?: number;
+}): Promise<{ ok: boolean; updatedCount: number; failedCount: number; message: string }> {
+  const port = Number.isInteger(params.httpPort) && params.httpPort > 0 && params.httpPort <= 65535 ? params.httpPort : 80;
+  const profiles = await inspectHikvisionStreamingChannels({
+    ip: params.ip,
+    httpPort: port,
+    username: params.username,
+    password: params.password,
+    forceRefresh: true,
+  });
+
+  const subTargets = profiles
+    .filter((p) => p.quality === 'sub' && (p.codec === 'H.265' || p.smartCodec))
+    .slice(0, params.maxChannels || 16);
+
+  if (subTargets.length === 0) {
+    return {
+      ok: true,
+      updatedCount: 0,
+      failedCount: 0,
+      message: 'Все дополнительные потоки (102–802) уже работают в H.264!',
+    };
+  }
+
+  let updatedCount = 0;
+  let failedCount = 0;
+
+  for (const target of subTargets) {
+    const chPath = `/ISAPI/Streaming/channels/${target.id}`;
+    const getRes = await httpRequestWithDigest({
+      ip: params.ip,
+      port,
+      reqPath: chPath,
+      method: 'GET',
+      username: params.username,
+      password: params.password,
+      timeoutMs: 2500,
+      keepAlive: false,
+    });
+    if (getRes.statusCode !== 200) {
+      failedCount += 1;
+      continue;
+    }
+
+    let xml = getRes.body.toString('utf8');
+    xml = xml.replace(/(<videoCodecType[^>]*>)[^<]+(<\/videoCodecType>)/i, '$1H.264$2');
+    xml = xml.replace(/(<H265Plus[^>]*>)[^<]+(<\/H265Plus>)/i, '$1false$2');
+    xml = xml.replace(/(<SmartCodec[^>]*>)[^<]+(<\/SmartCodec>)/i, '$1false$2');
+    xml = xml.replace(/(<SVC[^>]*>)[\s\S]*?(<\/SVC>)/i, (m) => m.replace(/(<enabled[^>]*>)true(<\/enabled>)/i, '$1false$2'));
+
+    const putRes = await httpRequestWithDigest({
+      ip: params.ip,
+      port,
+      reqPath: chPath,
+      method: 'PUT',
+      username: params.username,
+      password: params.password,
+      body: xml,
+      contentType: 'application/xml; charset=utf-8',
+      timeoutMs: 3000,
+      keepAlive: false,
+    });
+
+    const putText = putRes.body.toString('utf8');
+    if (putRes.statusCode === 200 && !/statusString>\s*(Invalid|Not Support|Device Error)/i.test(putText)) {
+      updatedCount += 1;
+    } else {
+      failedCount += 1;
+    }
+  }
+
+  // Bust cached channel profiles so StreamHub immediately sees H.264!
+  channelProfileCache.delete(`${params.ip}:${port}:${params.username}`);
+
+  if (updatedCount > 0) {
+    return {
+      ok: true,
+      updatedCount,
+      failedCount,
+      message: `Переключено ${updatedCount} из ${subTargets.length} доп. потоков (102–802) с H.265 на H.264.${
+        failedCount > 0 ? ` Не удалось изменить: ${failedCount}.` : ''
+      }`,
+    };
+  }
+
+  return {
+    ok: false,
+    updatedCount: 0,
+    failedCount,
+    message: 'Регистратор отклонил изменение кодека доп. потока через ISAPI. Переключите «Доп. поток → H.264» в веб-меню DVR (Видео и аудио).',
+  };
 }

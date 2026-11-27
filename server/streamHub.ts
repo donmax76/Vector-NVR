@@ -3,6 +3,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { WebSocketServer, WebSocket } from 'ws';
 import { nvrStore } from './store.ts';
 import {
+  encodeRtspCredential,
   fetchHikvisionIsapiPicture,
   inspectHikvisionStreamingChannels,
   isPrivateLanIpv4,
@@ -71,8 +72,25 @@ function isSafePrivateStreamUrl(raw: string): boolean {
   }
 }
 
+function extractFfmpegTail(stderrText: string): string {
+  const lines = stderrText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(
+      (l) =>
+        l &&
+        !l.startsWith('ffmpeg version') &&
+        !l.startsWith('built with') &&
+        !l.startsWith('configuration:') &&
+        !l.startsWith('lib')
+    );
+  const tail = lines[lines.length - 1];
+  return tail ? tail.slice(0, 120) : '';
+}
+
 function translateFfmpegError(stderrText: string): string {
   const lower = stderrText.toLowerCase();
+  const tail = extractFfmpegTail(stderrText);
   if (lower.includes('401 unauthorized') || lower.includes('unauthorized')) {
     return 'RTSP 401 — неверный логин или пароль устройства';
   }
@@ -86,9 +104,10 @@ function translateFfmpegError(stderrText: string): string {
     lower.includes('invalid data found') ||
     lower.includes('could not find codec') ||
     lower.includes('non-existing pps') ||
+    lower.includes('decode_slice_header') ||
     lower.includes('could not write header')
   ) {
-    return 'Поток RTSP не декодируется (возможен H.265+ или Stream Encryption на DVR)';
+    return `Поток RTSP не декодируется (Stream Encryption или кодек)${tail ? `: ${tail}` : ''}`;
   }
   if (lower.includes('connection refused')) {
     return 'Порт RTSP (554) отклонил подключение';
@@ -99,19 +118,7 @@ function translateFfmpegError(stderrText: string): string {
   if (lower.includes('no route to host') || lower.includes('network is unreachable')) {
     return 'Нет маршрута к IP-адресу камеры/DVR (проверьте подсеть Wi-Fi/LAN)';
   }
-  const lines = stderrText
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(
-      (l) =>
-        l &&
-        !l.startsWith('ffmpeg version') &&
-        !l.startsWith('built with') &&
-        !l.startsWith('configuration:') &&
-        !l.startsWith('lib')
-    );
-  const tail = lines[lines.length - 1];
-  return tail ? tail.slice(0, 160) : 'Поток RTSP прерван';
+  return tail || 'Поток RTSP прерван';
 }
 
 function buildHikvisionRtspUrl(
@@ -121,8 +128,8 @@ function buildHikvisionRtspUrl(
   variant: 'standard' | 'isapi' | 'legacy'
 ): string {
   const ch = cam.channelNumber || 1;
-  const user = encodeURIComponent(cam.username || 'admin');
-  const pass = password ? `:${encodeURIComponent(password)}` : '';
+  const user = encodeRtspCredential(cam.username || 'admin');
+  const pass = password ? `:${encodeRtspCredential(password)}` : '';
   const port = cam.port || 554;
   if (variant === 'standard') {
     return `rtsp://${user}${pass}@${cam.ip}:${port}/Streaming/Channels/${ch}0${quality === 'sub' ? '2' : '1'}`;
@@ -233,6 +240,7 @@ class StreamWorker {
   private mp4InitSegment: Buffer | null = null;
   private mp4Meta: ParsedMp4Meta | null = null;
   private detectedProfile: HikvisionStreamChannelProfile | null = null;
+  private mainChannelProfile: HikvisionStreamChannelProfile | null = null;
   private onvifStream: OnvifProfileStream | null = null;
 
   private bytesInWindow = 0;
@@ -525,18 +533,30 @@ class StreamWorker {
     }
 
     // Build deduplicated ordered list of real RTSP URLs:
-    // 1) ONVIF GetStreamUri (exact canonical URI from DVR!)
-    // 2) Standard Hikvision /Streaming/Channels/{ch}0{2|1} (even if saved under universal_auto!)
+    // 0) If requested Sub stream is H.265 while Main stream on the same channel is ALREADY H.264
+    //    (e.g. Hikvision DS-7108HQHI-K1), prioritize native Main H.264 (0% CPU, 25 FPS!)
+    // 1) ONVIF GetStreamUri
+    // 2) Standard Hikvision /Streaming/Channels/{ch}0{2|1}
     // 3) Saved primary URL
     // 4) Alternate /ISAPI/Streaming/channels/{ch}0{2|1}
-    const orderedUrls: Array<{ url: string; tag: string }> = [];
+    const orderedUrls: Array<{ url: string; tag: string; isNativeH264Main?: boolean }> = [];
     const seenUrls = new Set<string>();
-    const pushUrl = (url: string | undefined, tag: string) => {
+    const pushUrl = (url: string | undefined, tag: string, isNativeH264Main = false) => {
       if (!url || seenUrls.has(url) || !isSafePrivateStreamUrl(url)) return;
       seenUrls.add(url);
-      orderedUrls.push({ url, tag });
+      orderedUrls.push({ url, tag, isNativeH264Main });
     };
 
+    const preferMainH264OverHevcSub =
+      this.quality === 'sub' &&
+      isHikvisionLike &&
+      isPrivateLanIpv4(cam.ip) &&
+      profile?.codec === 'H.265' &&
+      this.mainChannelProfile?.codec === 'H.264';
+
+    if (preferMainH264OverHevcSub) {
+      pushUrl(buildHikvisionRtspUrl(cam, password, 'main', 'standard'), 'RTSP Main H.264', true);
+    }
     if (onvif?.rtspUri) {
       pushUrl(onvif.rtspUri, 'ONVIF RTSP');
     }
@@ -556,8 +576,14 @@ class StreamWorker {
     const bestUrl = orderedUrls[0];
     const secondUrl = orderedUrls[1];
 
-    const addPipelinesForUrl = (entry: { url: string; tag: string }, rtspTransport: 'tcp' | 'udp') => {
-      if ((isKnownHevc && !hevcOk) || isSmartCodec) {
+    const addPipelinesForUrl = (
+      entry: { url: string; tag: string; isNativeH264Main?: boolean },
+      rtspTransport: 'tcp' | 'udp'
+    ) => {
+      const entryIsHevc = entry.isNativeH264Main ? false : isKnownHevc;
+      const entryIsSmart = entry.isNativeH264Main ? false : isSmartCodec;
+
+      if ((entryIsHevc && !hevcOk) || entryIsSmart) {
         // Known H.265 on non-HEVC GPU -> go directly to low-latency H.265->H.264 fMP4
         list.push({
           kind: 'fmp4_transcode',
@@ -570,7 +596,7 @@ class StreamWorker {
           kind: 'fmp4_copy',
           rtspTransport,
           url: entry.url,
-          label: isKnownHevc ? `${entry.tag} H.265` : `${entry.tag} H.264`,
+          label: entryIsHevc ? `${entry.tag} H.265` : `${entry.tag} H.264`,
         });
         list.push({
           kind: 'fmp4_transcode',
@@ -678,6 +704,8 @@ class StreamWorker {
       profilesRes.find((p) => p.channelNumber === ch && p.quality === this.quality) ||
       profilesRes.find((p) => p.channelNumber === ch) ||
       null;
+    this.mainChannelProfile =
+      profilesRes.find((p) => p.channelNumber === ch && p.quality === 'main') || null;
     this.onvifStream = onvifRes;
 
     const cachedFail = hostRtspFailureCache.get(cam.ip);
@@ -715,7 +743,10 @@ class StreamWorker {
     const nextIdx = this.candidateIndex + 1;
     if (nextIdx < this.candidates.length) {
       const nextCand = this.candidates[nextIdx];
-      if (nextCand.kind === 'isapi_http' && this.primaryRtspError) {
+      // Only cache host-level RTSP failure for genuine port-unreachable errors, NEVER for single-channel codec errors!
+      const isHostUnreachable =
+        /отклонил подключение|таймаут подключения|нет маршрута|401/i.test(this.primaryRtspError);
+      if (nextCand.kind === 'isapi_http' && this.primaryRtspError && isHostUnreachable) {
         hostRtspFailureCache.set(cam.ip, { reason: this.primaryRtspError, at: Date.now() });
       }
       this.candidateIndex = nextIdx;
@@ -804,9 +835,11 @@ class StreamWorker {
         '-rtsp_transport',
         rtspTransport,
         '-analyzeduration',
-        '1500000',
+        '5000000',
         '-probesize',
-        '1500000',
+        '5000000',
+        '-err_detect',
+        'ignore_err',
         '-fflags',
         '+nobuffer+genpts+discardcorrupt',
         '-flags',
@@ -847,6 +880,7 @@ class StreamWorker {
         'pipe:1',
       ];
     } else {
+      const isHevcCopy = candidate.label.includes('H.265');
       args = [
         '-hide_banner',
         '-loglevel',
@@ -854,9 +888,11 @@ class StreamWorker {
         '-rtsp_transport',
         rtspTransport,
         '-analyzeduration',
-        '1200000',
+        '5000000',
         '-probesize',
-        '1200000',
+        '5000000',
+        '-err_detect',
+        'ignore_err',
         '-fflags',
         '+nobuffer+genpts+discardcorrupt',
         '-flags',
@@ -866,6 +902,7 @@ class StreamWorker {
         '-an',
         '-c:v',
         'copy',
+        ...(isHevcCopy ? ['-tag:v', 'hvc1'] : []),
         '-flush_packets',
         '1',
         '-f',
@@ -1021,9 +1058,11 @@ class StreamWorker {
       '-rtsp_transport',
       rtspTransport,
       '-analyzeduration',
-      '1500000',
+      '5000000',
       '-probesize',
-      '1500000',
+      '5000000',
+      '-err_detect',
+      'ignore_err',
       '-fflags',
       '+nobuffer+discardcorrupt',
       '-flags',

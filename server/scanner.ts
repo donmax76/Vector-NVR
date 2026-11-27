@@ -17,6 +17,7 @@ import {
   buildDigestAuthHeader,
   fetchHikvisionIsapiPicture,
   fetchOnvifStreamUris,
+  inspectHikvisionEzvizStatus,
   inspectHikvisionStreamingChannels,
   isPrivateLanIpv4,
   isValidJpegBuffer,
@@ -841,114 +842,181 @@ export async function discoverRealNetworkDevices(options: {
   };
 }
 
-function sendSingleRtspDescribeRequest(
-  ip: string,
-  port: number,
-  rtspUrl: string,
-  authHeader: string,
-  cseq: number,
-  timeoutMs: number
-): Promise<{ statusCode: number; wwwAuthenticate: string; rawHeader: string }> {
-  return new Promise((resolve) => {
-    const socket = new net.Socket();
-    let settled = false;
-    let buffer = '';
-
-    const finish = (res: { statusCode: number; wwwAuthenticate: string; rawHeader: string }) => {
-      if (settled) return;
-      settled = true;
-      socket.destroy();
-      resolve(res);
-    };
-
-    socket.setTimeout(timeoutMs);
-    socket.on('timeout', () => finish({ statusCode: 0, wwwAuthenticate: '', rawHeader: '' }));
-    socket.on('error', () => finish({ statusCode: 0, wwwAuthenticate: '', rawHeader: '' }));
-
-    socket.on('connect', () => {
-      const req =
-        `DESCRIBE ${rtspUrl} RTSP/1.0\r\n` +
-        `CSeq: ${cseq}\r\n` +
-        `User-Agent: VektorNVR/1.0\r\n` +
-        `Accept: application/sdp\r\n` +
-        (authHeader ? `Authorization: ${authHeader}\r\n` : '') +
-        `\r\n`;
-      socket.write(req);
-    });
-
-    socket.on('data', (chunk) => {
-      buffer += chunk.toString('utf8');
-      const headerEnd = buffer.indexOf('\r\n\r\n');
-      if (headerEnd !== -1 || buffer.length > 2048) {
-        const hdr = headerEnd !== -1 ? buffer.slice(0, headerEnd) : buffer;
-        const match = hdr.match(/RTSP\/1\.\d\s+(\d{3})/);
-        if (match) {
-          const authMatches = Array.from(hdr.matchAll(/WWW-Authenticate:\s*(.+)/gi)).map((m) => m[1].trim());
-          // Prefer Digest challenge over Basic when both are offered (Hikvision GUI 4.0)
-          const preferredAuth =
-            authMatches.find((h) => /^digest\b/i.test(h)) || authMatches[0] || '';
-          finish({
-            statusCode: Number(match[1]),
-            wwwAuthenticate: preferredAuth,
-            rawHeader: hdr,
-          });
-        }
-      }
-    });
-
-    socket.connect(port, ip);
-  });
+function extractSdpSummary(sdpBody: string): string | undefined {
+  if (!sdpBody) return undefined;
+  const rtpmaps = Array.from(sdpBody.matchAll(/a=rtpmap:\d+\s+([^\r\n]+)/gi))
+    .map((m) => m[1].trim())
+    .filter((v) => !/^pcmu|^pcma|^mpeg4-generic|^l16/i.test(v));
+  if (rtpmaps.length > 0) {
+    return Array.from(new Set(rtpmaps)).slice(0, 3).join(', ');
+  }
+  const mVideo = sdpBody.match(/m=video\s+[^\r\n]+/i)?.[0];
+  return mVideo?.trim();
 }
 
-// Full RFC 2617 MD5 Digest + Basic RTSP DESCRIBE probe
+// Single-socket persistent TCP RTSP DESCRIBE with full RFC 2617 MD5 Digest + Basic fallback
+// (CRITICAL: Hikvision V4.30 binds RTSP Digest nonces to the SAME TCP socket!)
 export async function sendRtspDescribe(
   ip: string,
   port: number,
   rtspUrl: string,
   username: string,
   password: string,
-  timeoutMs = 1500
-): Promise<{ statusCode: number; ok: boolean; authRequired: boolean; authMode: 'none' | 'digest' | 'basic' }> {
-  // Step 1: Unauthenticated DESCRIBE to obtain WWW-Authenticate Digest realm & nonce
-  const first = await sendSingleRtspDescribeRequest(ip, port, rtspUrl, '', 1, timeoutMs);
-  if (first.statusCode === 200) {
-    return { statusCode: 200, ok: true, authRequired: false, authMode: 'none' };
-  }
-  if (first.statusCode !== 401) {
-    return { statusCode: first.statusCode, ok: false, authRequired: false, authMode: 'none' };
-  }
-  if (!username && !password) {
-    return { statusCode: 401, ok: false, authRequired: true, authMode: 'none' };
-  }
+  timeoutMs = 2200
+): Promise<{
+  statusCode: number;
+  ok: boolean;
+  authRequired: boolean;
+  authMode: 'none' | 'digest' | 'basic';
+  sdpSummary?: string;
+  wwwAuthenticate?: string;
+}> {
+  return new Promise((resolve) => {
+    const socket = new net.Socket();
+    let settled = false;
+    let recvBuf = '';
+    let phase: 'initial' | 'digest' | 'basic' = 'initial';
+    let lastWwwAuth = '';
+    let offersBasic = false;
 
-  // Step 2: Compute real RFC 2617 MD5 Digest Authorization header
-  const digestChallenge = parseDigestChallenge(first.wwwAuthenticate);
-  if (digestChallenge) {
-    const authHeader = buildDigestAuthHeader({
-      method: 'DESCRIBE',
-      uri: rtspUrl,
-      username,
-      password,
-      challenge: digestChallenge,
-    });
-    const second = await sendSingleRtspDescribeRequest(ip, port, rtspUrl, authHeader, 2, timeoutMs);
-    return {
-      statusCode: second.statusCode,
-      ok: second.statusCode === 200,
-      authRequired: second.statusCode === 401,
-      authMode: 'digest',
+    const finish = (res: {
+      statusCode: number;
+      ok: boolean;
+      authRequired: boolean;
+      authMode: 'none' | 'digest' | 'basic';
+      sdpSummary?: string;
+      wwwAuthenticate?: string;
+    }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(overallTimer);
+      socket.destroy();
+      resolve(res);
     };
-  }
 
-  // Fallback to Basic if device specifically requested Basic
-  const basic = `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`;
-  const second = await sendSingleRtspDescribeRequest(ip, port, rtspUrl, basic, 2, timeoutMs);
-  return {
-    statusCode: second.statusCode,
-    ok: second.statusCode === 200,
-    authRequired: second.statusCode === 401,
-    authMode: 'basic',
-  };
+    const overallTimer = setTimeout(() => {
+      finish({ statusCode: 0, ok: false, authRequired: false, authMode: 'none', wwwAuthenticate: lastWwwAuth });
+    }, Math.max(timeoutMs * 2, 3200));
+
+    const writeDescribe = (cseq: number, authHeader?: string) => {
+      const req =
+        `DESCRIBE ${rtspUrl} RTSP/1.0\r\n` +
+        `CSeq: ${cseq}\r\n` +
+        `User-Agent: Lavf60.16.100\r\n` +
+        `Accept: application/sdp\r\n` +
+        (authHeader ? `Authorization: ${authHeader}\r\n` : '') +
+        `\r\n`;
+      socket.write(req);
+    };
+
+    socket.setTimeout(timeoutMs);
+    socket.on('timeout', () => {
+      finish({ statusCode: 0, ok: false, authRequired: false, authMode: 'none', wwwAuthenticate: lastWwwAuth });
+    });
+    socket.on('error', () => {
+      finish({ statusCode: 0, ok: false, authRequired: false, authMode: 'none', wwwAuthenticate: lastWwwAuth });
+    });
+
+    socket.on('connect', () => {
+      writeDescribe(1);
+    });
+
+    socket.on('data', (chunk) => {
+      recvBuf += chunk.toString('utf8');
+
+      // Wait for complete header + optional Content-Length body
+      const headerEnd = recvBuf.indexOf('\r\n\r\n');
+      if (headerEnd === -1) {
+        if (recvBuf.length > 8192) {
+          finish({ statusCode: 0, ok: false, authRequired: false, authMode: 'none' });
+        }
+        return;
+      }
+
+      const hdr = recvBuf.slice(0, headerEnd);
+      const clMatch = hdr.match(/Content-Length:\s*(\d+)/i);
+      const contentLen = clMatch ? Math.min(32768, Number(clMatch[1])) : 0;
+      const totalNeeded = headerEnd + 4 + contentLen;
+      if (recvBuf.length < totalNeeded) {
+        return; // Wait for full SDP body
+      }
+
+      const body = recvBuf.slice(headerEnd + 4, totalNeeded);
+      recvBuf = recvBuf.slice(totalNeeded);
+
+      const statusMatch = hdr.match(/RTSP\/1\.\d\s+(\d{3})/);
+      if (!statusMatch) {
+        finish({ statusCode: 0, ok: false, authRequired: false, authMode: 'none' });
+        return;
+      }
+
+      const statusCode = Number(statusMatch[1]);
+      const authMatches = Array.from(hdr.matchAll(/WWW-Authenticate:\s*(.+)/gi)).map((m) => m[1].trim());
+      const digestLine = authMatches.find((h) => /^digest\b/i.test(h)) || '';
+      const basicLine = authMatches.find((h) => /^basic\b/i.test(h)) || '';
+      if (authMatches.length > 0) lastWwwAuth = authMatches.join(' | ');
+      if (basicLine) offersBasic = true;
+
+      if (statusCode === 200) {
+        finish({
+          statusCode: 200,
+          ok: true,
+          authRequired: false,
+          authMode: phase === 'initial' ? 'none' : phase,
+          sdpSummary: extractSdpSummary(body),
+        });
+        return;
+      }
+
+      if (statusCode === 401 && (username || password)) {
+        if (phase === 'initial') {
+          const challenge = parseDigestChallenge(digestLine);
+          if (challenge) {
+            phase = 'digest';
+            const authHeader = buildDigestAuthHeader({
+              method: 'DESCRIBE',
+              uri: rtspUrl,
+              username,
+              password,
+              challenge,
+            });
+            writeDescribe(2, authHeader);
+            return;
+          }
+          if (basicLine || authMatches.length === 0) {
+            phase = 'basic';
+            const basic = `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`;
+            writeDescribe(2, basic);
+            return;
+          }
+        } else if (phase === 'digest' && offersBasic) {
+          phase = 'basic';
+          const basic = `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`;
+          writeDescribe(3, basic);
+          return;
+        }
+
+        finish({
+          statusCode: 401,
+          ok: false,
+          authRequired: true,
+          authMode: phase === 'initial' ? 'none' : phase,
+          wwwAuthenticate: lastWwwAuth,
+        });
+        return;
+      }
+
+      finish({
+        statusCode,
+        ok: false,
+        authRequired: statusCode === 401,
+        authMode: phase === 'initial' ? 'none' : phase,
+        wwwAuthenticate: lastWwwAuth,
+      });
+    });
+
+    socket.connect(port, ip);
+  });
 }
 
 export async function probeCameraConnection(params: {
@@ -1133,13 +1201,15 @@ function testFfmpegSingleFrame(
       [
         '-hide_banner',
         '-loglevel',
-        'error',
+        'warning',
         '-rtsp_transport',
         'tcp',
         '-analyzeduration',
-        '2000000',
+        '5000000',
         '-probesize',
-        '2000000',
+        '5000000',
+        '-err_detect',
+        'ignore_err',
         '-i',
         rtspUrl,
         '-an',
@@ -1293,6 +1363,9 @@ export async function diagnoseTargetDevice(params: {
   let detectedKind: DeviceKind = detectedChannels > 1 || openPorts.includes(8000) || openPorts.includes(37777) ? 'dvr' : 'camera';
   let isapiPictureOk = false;
 
+  let subStreamHevcCount = 0;
+  let ezvizStatus: DeviceDiagnosticReport['ezvizStatus'];
+
   if (openPorts.includes(httpPort)) {
     const isapi = await probeHikvisionIsapi(ip, httpPort, username, password);
     if (isapi.ok) {
@@ -1311,16 +1384,44 @@ export async function diagnoseTargetDevice(params: {
         }${isapi.channelCount ? ` · Каналов: ${isapi.channelCount}` : ''}`,
       });
 
-      const chProfiles = await inspectHikvisionStreamingChannels({
-        ip,
-        httpPort,
-        username,
-        password,
-        forceRefresh: true,
-      });
+      const [chProfiles, ezviz] = await Promise.all([
+        inspectHikvisionStreamingChannels({
+          ip,
+          httpPort,
+          username,
+          password,
+          forceRefresh: true,
+        }),
+        inspectHikvisionEzvizStatus({
+          ip,
+          httpPort,
+          username,
+          password,
+        }),
+      ]);
+
+      ezvizStatus = {
+        supported: ezviz.supported,
+        enabled: ezviz.enabled,
+        streamEncryption: ezviz.streamEncryption,
+        detail: ezviz.detail,
+      };
+
+      if (ezviz.supported) {
+        steps.push({
+          id: 'isapi-ezviz',
+          label: 'Stream Encryption и Hik-Connect (ISAPI EZVIZ)',
+          status: ezviz.streamEncryption === true ? 'warn' : ezviz.streamEncryption === false ? 'ok' : 'info',
+          detail: ezviz.detail,
+        });
+      }
+
       if (chProfiles.length > 0) {
         const mainP = chProfiles.find((p) => p.channelNumber === 1 && p.quality === 'main');
         const subP = chProfiles.find((p) => p.channelNumber === 1 && p.quality === 'sub');
+        subStreamHevcCount = chProfiles.filter(
+          (p) => p.quality === 'sub' && (p.codec === 'H.265' || p.smartCodec)
+        ).length;
         const hasHevc = chProfiles.some((p) => p.codec === 'H.265');
         const hasSmart = chProfiles.some((p) => p.smartCodec);
         const parts: string[] = [];
@@ -1336,9 +1437,11 @@ export async function diagnoseTargetDevice(params: {
           status: hasHevc || hasSmart ? 'warn' : 'ok',
           detail:
             parts.join(' · ') +
-            (hasHevc || hasSmart
-              ? ' — Для 0% нагрузки CPU в локальной сети рекомендуем переключить на H.264 в меню DVR (но Vektor NVR также поддерживает H.265 автоматически).'
-              : ' — Идеально для нативного аппаратного воспроизведения 25 FPS!'),
+            (subStreamHevcCount > 0
+              ? ` — Доп. поток (${subStreamHevcCount} кан.) всё ещё в H.265! Нажмите кнопку «Перевести доп. поток на H.264» ниже.`
+              : hasHevc || hasSmart
+              ? ' — Часть потоков в H.265 (рекомендуется H.264 для 0% CPU).'
+              : ' — Все потоки в H.264, идеально для 25 FPS без нагрузки CPU!'),
         });
       }
 
@@ -1346,7 +1449,7 @@ export async function diagnoseTargetDevice(params: {
         ip,
         httpPort,
         channelNumber: 1,
-        quality: 'sub',
+        quality: 'main',
         username,
         password,
         timeoutMs: 2800,
@@ -1385,7 +1488,7 @@ export async function diagnoseTargetDevice(params: {
     });
   }
 
-  // Step 4b: ONVIF Media GetProfiles + GetStreamUri (returns exact canonical RTSP URIs from DVR!)
+  // Step 4b: ONVIF Media GetProfiles + GetStreamUri
   let onvifStreamUris: string[] = [];
   let onvifFirstRtspUri: string | undefined;
   if (openPorts.includes(httpPort)) {
@@ -1400,7 +1503,7 @@ export async function diagnoseTargetDevice(params: {
     if (onvifMedia.streams.length > 0) {
       onvifStreamUris = onvifMedia.streams.slice(0, 6).map((s) => s.maskedUri);
       const preferred =
-        onvifMedia.streams.find((s) => s.channelNumber === 1 && s.quality === 'sub') ||
+        onvifMedia.streams.find((s) => s.channelNumber === 1 && s.quality === 'main') ||
         onvifMedia.streams[0];
       onvifFirstRtspUri = preferred?.rtspUri;
       steps.push({
@@ -1414,15 +1517,17 @@ export async function diagnoseTargetDevice(params: {
         id: 'onvif-uris',
         label: 'ONVIF GetStreamUri',
         status: 'info',
-        detail: onvifMedia.error,
+        detail: `${onvifMedia.error} (на Hikvision для ONVIF обычно требуется отдельный пользователь в меню Интеграция, но для RTSP он не обязателен)`,
       });
     }
   }
 
-  // Step 5: RTSP Digest DESCRIBE check
+  // Step 5: Single-socket RTSP Digest DESCRIBE check (with SDP codec summary)
   let rtspDescribeOk = false;
   let recommendedRtspPath: string | undefined;
   let rtspAuthError = false;
+  let sdpSummary: string | undefined;
+  let rtspAuthHeaderInfo = '';
 
   if (openPorts.includes(rtspPort)) {
     const onvifPath = (() => {
@@ -1441,16 +1546,15 @@ export async function diagnoseTargetDevice(params: {
           onvifPath,
           ...(detectedBrandId === 'hikvision'
             ? [
-                '/Streaming/Channels/102',
                 '/Streaming/Channels/101',
-                '/ISAPI/Streaming/channels/102',
-                '/h264/ch1/sub/av_stream',
+                '/Streaming/Channels/102',
+                '/ISAPI/Streaming/channels/101',
                 '/h264/ch1/main/av_stream',
               ]
             : [
-                '/Streaming/Channels/102',
                 '/Streaming/Channels/101',
-                '/cam/realmonitor?channel=1&subtype=1',
+                '/Streaming/Channels/102',
+                '/cam/realmonitor?channel=1&subtype=0',
                 '/live/ch00_1',
                 '/stream1',
               ]),
@@ -1459,18 +1563,22 @@ export async function diagnoseTargetDevice(params: {
     );
 
     for (const p of rtspPathsToTry) {
-      const r = await sendRtspDescribe(ip, rtspPort, `rtsp://${ip}:${rtspPort}${p}`, username, password, 2000);
+      const r = await sendRtspDescribe(ip, rtspPort, `rtsp://${ip}:${rtspPort}${p}`, username, password, 2400);
       if (r.ok) {
         rtspDescribeOk = true;
         recommendedRtspPath = p;
+        sdpSummary = r.sdpSummary;
         steps.push({
           id: 'rtsp-describe',
-          label: `RTSP Digest (порт ${rtspPort})`,
+          label: `RTSP Digest (порт ${rtspPort}, 1 TCP-сессия)`,
           status: 'ok',
-          detail: `Поток ${p} подтверждён (200 OK · ${r.authMode.toUpperCase()})`,
+          detail: `Поток ${p} подтверждён (200 OK · ${r.authMode.toUpperCase()})${
+            sdpSummary ? ` · SDP: ${sdpSummary}` : ''
+          }`,
         });
         break;
       }
+      if (r.wwwAuthenticate) rtspAuthHeaderInfo = r.wwwAuthenticate;
       if (r.authRequired) {
         rtspAuthError = true;
         break;
@@ -1480,44 +1588,74 @@ export async function diagnoseTargetDevice(params: {
     if (!rtspDescribeOk) {
       steps.push({
         id: 'rtsp-describe',
-        label: `RTSP Digest (порт ${rtspPort})`,
+        label: `RTSP Digest (порт ${rtspPort}, 1 TCP-сессия)`,
         status: 'error',
         detail: rtspAuthError
-          ? 'RTSP 401 Unauthorized — регистратор отклонил логин/пароль.'
+          ? `RTSP 401 Unauthorized — проверьте настройки RTSP-аутентификации на DVR${
+              rtspAuthHeaderInfo ? ` (${rtspAuthHeaderInfo.slice(0, 90)})` : ''
+            }`
           : 'Ни один стандартный RTSP-путь не вернул 200 OK.',
       });
     }
   }
 
-  // Step 6: Real 1-frame FFmpeg decode test (9s window for long-GOP H.265/H.265+)
+  // Step 6: ALWAYS run real FFmpeg decode test on Main (101) AND Sub (102) whenever port 554 is open!
   let ffmpegFrameOk = false;
   let streamEncryptionSuspected = false;
+  let rawFfmpegError: string | undefined;
 
-  if (rtspDescribeOk && recommendedRtspPath && params.ffmpegAvailable && params.ffmpegBin) {
-    const testUrl =
-      onvifFirstRtspUri || buildRtspUrl(ip, rtspPort, recommendedRtspPath, username, password, false);
-    const ffRes = await testFfmpegSingleFrame(params.ffmpegBin, testUrl, 9000);
-    ffmpegFrameOk = ffRes.ok;
-    const lowerErr = ffRes.stderr.toLowerCase();
+  if (openPorts.includes(rtspPort) && params.ffmpegAvailable && params.ffmpegBin) {
+    const primaryPath = recommendedRtspPath || '/Streaming/Channels/101';
+    const altPath = primaryPath.endsWith('101') ? '/Streaming/Channels/102' : '/Streaming/Channels/101';
+    const primaryUrl = buildRtspUrl(ip, rtspPort, primaryPath, username, password, false);
+    const ffMain = await testFfmpegSingleFrame(params.ffmpegBin, primaryUrl, 9000);
+
+    let bestFf = ffMain;
+    let usedPath = primaryPath;
+
+    if (!ffMain.ok && detectedBrandId === 'hikvision') {
+      const altUrl = buildRtspUrl(ip, rtspPort, altPath, username, password, false);
+      const ffAlt = await testFfmpegSingleFrame(params.ffmpegBin, altUrl, 7500);
+      if (ffAlt.ok) {
+        bestFf = ffAlt;
+        usedPath = altPath;
+        recommendedRtspPath = altPath;
+      } else if (!ffMain.stderr && ffAlt.stderr) {
+        bestFf = ffAlt;
+      }
+    }
+
+    ffmpegFrameOk = bestFf.ok;
+    const cleanErrLines = bestFf.stderr
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith('ffmpeg version') && !l.startsWith('built with'));
+    const rawTail = cleanErrLines.slice(-3).join(' | ').slice(0, 260);
+    if (!bestFf.ok && rawTail) {
+      rawFfmpegError = rawTail;
+    }
+
+    const lowerErr = bestFf.stderr.toLowerCase();
     if (
-      !ffRes.ok &&
-      (lowerErr.includes('invalid data') ||
-        lowerErr.includes('could not find codec') ||
+      !bestFf.ok &&
+      (ezvizStatus?.streamEncryption === true ||
+        lowerErr.includes('invalid data') ||
         lowerErr.includes('non-existing pps') ||
-        ffRes.bytes === 0)
+        lowerErr.includes('could not find codec') ||
+        lowerErr.includes('pps') ||
+        lowerErr.includes('decode_slice_header') ||
+        (rtspDescribeOk && bestFf.bytes === 0))
     ) {
       streamEncryptionSuspected = true;
     }
 
     steps.push({
       id: 'ffmpeg-test',
-      label: 'Декодирование видеокадра (FFmpeg по RTSP)',
-      status: ffRes.ok ? 'ok' : 'warn',
-      detail: ffRes.ok
-        ? `Живой кадр по RTSP успешно декодирован (${Math.round(ffRes.bytes / 1024)} КБ)! Можно смотреть на 25 FPS.`
-        : streamEncryptionSuspected
-        ? `RTSP открылся (200 OK), но видеокадр не декодируется (${ffRes.stderr.slice(0, 120) || 'таймаут 9 сек'}). Вероятно, прошивка DVR шифрует локальный RTSP при включённом Stream Encryption.`
-        : `FFmpeg ошибка: ${ffRes.stderr.slice(0, 160) || 'нет кадра за 9 сек'}`,
+      label: `Декодирование кадра FFmpeg (${usedPath})`,
+      status: bestFf.ok ? 'ok' : 'warn',
+      detail: bestFf.ok
+        ? `Живой видеокадр по RTSP успешно декодирован (${Math.round(bestFf.bytes / 1024)} КБ · ${usedPath})! Готово для 25 FPS HD.`
+        : `Кадр не декодирован за 9 сек.${rawTail ? ` Ответ FFmpeg: ${rawTail}` : ''}`,
     });
   }
 
@@ -1526,12 +1664,13 @@ export async function diagnoseTargetDevice(params: {
 
   if (ffmpegFrameOk) {
     recommendedTransport = 'auto';
-    summary = `RTSP и FFmpeg работают отлично (${detectedModel}, ${detectedChannels} кан.)! Нажмите «Применить», чтобы перевести все каналы на быстрый RTSP 25 FPS.`;
+    summary = `RTSP и FFmpeg работают отлично (${detectedModel}, ${detectedChannels} кан.)! Нажмите «Применить и перезапустить RTSP», чтобы запустить 25 FPS HD на всех каналах.`;
+  } else if (streamEncryptionSuspected) {
+    recommendedTransport = 'auto';
+    summary = `Порт RTSP 554 отвечает, но видеопоток зашифрован прошивкой DVR (Stream Encryption). Отключение Stream Encryption НЕ отключает просмотр с телефона через Hik-Connect — воспользуйтесь кнопкой «Отключить Stream Encryption» ниже или снимите галочку в меню DVR (Сеть → Доп. настройки → Доступ к платформе).`;
   } else if (isapiPictureOk) {
     recommendedTransport = 'auto';
-    summary = streamEncryptionSuspected
-      ? `Порт 80 ISAPI отдаёт кадры, но RTSP-видео не декодируется (вероятно, прошивка DVR шифрует поток из-за Stream Encryption). Примечание: отключение Stream Encryption в меню DVR не отключает просмотр с телефона через Hik-Connect — приложение продолжит работать по паролю аккаунта.`
-      : `Живые кадры получены по HTTP ISAPI (порт ${httpPort}). Проверьте статус RTSP выше.`;
+    summary = `Живые кадры получены по HTTP ISAPI (порт ${httpPort}). Проверьте ответ FFmpeg выше для запуска быстрого RTSP 25 FPS.`;
   } else if (rtspDescribeOk) {
     recommendedTransport = 'auto';
     summary = `RTSP (порт ${rtspPort}) отвечает 200 OK. Подключите устройство в режиме «Авто».`;
@@ -1557,6 +1696,10 @@ export async function diagnoseTargetDevice(params: {
     rtspDescribeOk,
     ffmpegFrameOk,
     streamEncryptionSuspected,
+    ezvizStatus,
+    subStreamHevcCount,
+    rawFfmpegError,
+    sdpSummary,
     summary,
     steps,
   };

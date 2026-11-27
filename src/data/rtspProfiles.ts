@@ -183,6 +183,13 @@ export function getBrandProfile(brandId: string): CameraBrandProfile {
   );
 }
 
+function encodeRtspCred(val: string): string {
+  return encodeURIComponent(val).replace(
+    /[!'()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+}
+
 export function buildRtspUrl(
   ip: string,
   port: number,
@@ -200,12 +207,12 @@ export function buildRtspUrl(
     return `rtsp://${cleanIp}:${safePort}${normalizedPath}`;
   }
 
-  const encodedUser = encodeURIComponent(cleanUser);
+  const encodedUser = encodeRtspCred(cleanUser);
   if (!password) {
     return `rtsp://${encodedUser}@${cleanIp}:${safePort}${normalizedPath}`;
   }
 
-  const passPart = maskPassword ? '••••••' : encodeURIComponent(password);
+  const passPart = maskPassword ? '••••••' : encodeRtspCred(password);
   return `rtsp://${encodedUser}:${passPart}@${cleanIp}:${safePort}${normalizedPath}`;
 }
 

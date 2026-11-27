@@ -135,6 +135,12 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   const [diagTargetCamera, setDiagTargetCamera] = useState<Camera | null>(null);
   const [diagReport, setDiagReport] = useState<DeviceDiagnosticReport | null>(null);
   const [diagError, setDiagError] = useState<string | null>(null);
+  const [dvrActionBusy, setDvrActionBusy] = useState<'substreams' | 'encryption' | null>(null);
+  const [dvrActionResult, setDvrActionResult] = useState<{
+    ok: boolean;
+    message: string;
+    manualSteps?: string[];
+  } | null>(null);
   const [aggStats, setAggStats] = useState<AggregateStreamStats>({
     totalBitrateKbps: 0,
     liveCount: 0,
@@ -244,6 +250,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     setDiagLoading(true);
     setDiagError(null);
     setDiagReport(null);
+    setDvrActionResult(null);
     try {
       const res = await fetch(`/api/cameras/${encodeURIComponent(target.id)}/diagnose`, {
         method: 'POST',
@@ -257,6 +264,55 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
       setDiagError(`Ошибка диагностики: ${String(err)}`);
     } finally {
       setDiagLoading(false);
+    }
+  };
+
+  const handleSwitchSubStreamsH264 = async () => {
+    if (!diagTargetCamera || dvrActionBusy) return;
+    setDvrActionBusy('substreams');
+    setDvrActionResult(null);
+    try {
+      const res = await fetch(`/api/cameras/${encodeURIComponent(diagTargetCamera.id)}/dvr/substreams-h264`, {
+        method: 'POST',
+      });
+      const data = await res.json();
+      setDvrActionResult({
+        ok: Boolean(data?.ok),
+        message: String(data?.message || (data?.ok ? 'Доп. потоки переключены на H.264' : 'Не удалось изменить кодек')),
+      });
+      if (data?.ok) {
+        nvrStreamClient.retryRtspAll();
+        onNotify(String(data.message || 'Доп. потоки переведены на H.264 — перезапускаем RTSP'));
+      }
+    } catch (err) {
+      setDvrActionResult({ ok: false, message: `Ошибка ISAPI: ${String(err)}` });
+    } finally {
+      setDvrActionBusy(null);
+    }
+  };
+
+  const handleDisableStreamEncryption = async () => {
+    if (!diagTargetCamera || dvrActionBusy) return;
+    setDvrActionBusy('encryption');
+    setDvrActionResult(null);
+    try {
+      const res = await fetch(`/api/cameras/${encodeURIComponent(diagTargetCamera.id)}/dvr/disable-encryption`, {
+        method: 'POST',
+      });
+      const data = await res.json();
+      setDvrActionResult({
+        ok: Boolean(data?.disabled),
+        message: String(data?.message || 'Проверьте настройки на DVR'),
+        manualSteps: Array.isArray(data?.manualSteps) ? data.manualSteps : undefined,
+      });
+      if (data?.disabled) {
+        nvrStreamClient.retryRtspAll();
+        onNotify('Stream Encryption отключён на DVR — перезапускаем RTSP на всех каналах');
+      }
+    } catch (err) {
+      setDvrActionResult({ ok: false, message: `Ошибка ISAPI: ${String(err)}` });
+    } finally {
+      setDvrActionBusy(null);
     }
   };
 
@@ -1434,9 +1490,94 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                     <div className="font-semibold mb-1">
                       {diagReport.detectedModel} · {diagReport.detectedChannels} кан. · Рекомендуемый транспорт:{' '}
                       <span className="font-mono">{diagReport.recommendedTransport}</span>
+                      {diagReport.sdpSummary ? (
+                        <span className="ml-2 font-mono text-[#93C5FD]">· SDP: {diagReport.sdpSummary}</span>
+                      ) : null}
                     </div>
                     <p>{diagReport.summary}</p>
                   </div>
+
+                  {/* Raw FFmpeg Error Detail (100% transparent output) */}
+                  {diagReport.rawFfmpegError && (
+                    <div className="p-3 bg-[#1A1114] border border-[#7F1D1D]/70 rounded-md">
+                      <p className="text-[11px] font-semibold text-[#FCA5A5] mb-1">
+                        Точный ответ FFmpeg (порт 554):
+                      </p>
+                      <p className="font-mono text-[11px] text-[#FECACA] break-all leading-snug">
+                        {diagReport.rawFfmpegError}
+                      </p>
+                    </div>
+                  )}
+
+                  {/* 1-Click Hikvision DVR Optimization Panel via already-authenticated ISAPI :80 */}
+                  {(diagReport.isapiPictureOk || diagReport.detectedBrandId === 'hikvision') && (
+                    <div className="p-3.5 bg-[#0D1320] border border-[#2563EB]/45 rounded-md space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-xs font-semibold text-[#DBEAFE]">
+                          Прямая оптимизация DVR через ISAPI (порт 80)
+                        </p>
+                        <span className="text-[10px] font-mono text-[#60A5FA]">Hik-Connect на телефоне сохранится</span>
+                      </div>
+
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          disabled={dvrActionBusy !== null}
+                          onClick={handleSwitchSubStreamsH264}
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded border transition-colors disabled:opacity-50 ${
+                            (diagReport.subStreamHevcCount || 0) > 0
+                              ? 'bg-[#2563EB] hover:bg-[#1D4ED8] border-[#3B82F6] text-white'
+                              : 'bg-[#171E2B] hover:bg-[#222E42] border-[#263246] text-[#CBD5E1]'
+                          }`}
+                        >
+                          {dvrActionBusy === 'substreams' ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Wrench className="w-3.5 h-3.5" />
+                          )}
+                          Перевести доп. поток (102–802) на H.264
+                          {(diagReport.subStreamHevcCount || 0) > 0 ? ` (${diagReport.subStreamHevcCount} кан.)` : ''}
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={dvrActionBusy !== null}
+                          onClick={handleDisableStreamEncryption}
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded border transition-colors disabled:opacity-50 ${
+                            diagReport.streamEncryptionSuspected || diagReport.ezvizStatus?.streamEncryption === true
+                              ? 'bg-[#B45309] hover:bg-[#92400E] border-[#F59E0B] text-white'
+                              : 'bg-[#171E2B] hover:bg-[#222E42] border-[#263246] text-[#CBD5E1]'
+                          }`}
+                        >
+                          {dvrActionBusy === 'encryption' ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <AlertTriangle className="w-3.5 h-3.5" />
+                          )}
+                          Отключить Stream Encryption
+                        </button>
+                      </div>
+
+                      {dvrActionResult && (
+                        <div
+                          className={`p-2.5 rounded border text-[11px] leading-relaxed ${
+                            dvrActionResult.ok
+                              ? 'bg-[#052E16]/50 border-[#166534] text-[#BBF7D0]'
+                              : 'bg-[#291B0C] border-[#B45309]/80 text-[#FDE68A]'
+                          }`}
+                        >
+                          <p className="font-medium">{dvrActionResult.message}</p>
+                          {!dvrActionResult.ok && dvrActionResult.manualSteps && dvrActionResult.manualSteps.length > 0 && (
+                            <ol className="mt-2 ml-4 list-decimal space-y-1 text-[#FEF3C7]">
+                              {dvrActionResult.manualSteps.map((st, idx) => (
+                                <li key={idx}>{st}</li>
+                              ))}
+                            </ol>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {/* ONVIF discovered URIs */}
                   {diagReport.onvifStreamUris && diagReport.onvifStreamUris.length > 0 && (

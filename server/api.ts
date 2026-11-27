@@ -10,6 +10,10 @@ import {
   isPrivateLanIp,
   probeCameraConnection,
 } from './scanner.ts';
+import {
+  disableHikvisionStreamEncryption,
+  switchHikvisionSubStreamsToH264,
+} from './digestAuth.ts';
 import { nvrStore, SNAPSHOTS_DIR } from './store.ts';
 import { NvrStreamHub } from './streamHub.ts';
 import { buildChannelRtspUrl, buildRtspUrl, getBrandProfile } from '../src/data/rtspProfiles.ts';
@@ -392,6 +396,54 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
       streamQuality: quality,
       cameras: nvrStore.getPublicState().cameras,
     });
+  });
+
+  // 1-click Hikvision ISAPI: switch all sub-streams (102..802) from H.265 to H.264
+  app.post('/api/cameras/:id/dvr/substreams-h264', async (req, res) => {
+    try {
+      const cam = nvrStore.getCameraById(req.params.id);
+      if (!cam) {
+        res.status(404).json({ error: 'Камера или регистратор не найдены.' });
+        return;
+      }
+      const password = nvrStore.getCameraPassword(cam.id) || '';
+      const result = await switchHikvisionSubStreamsToH264({
+        ip: cam.ip,
+        httpPort: cam.httpPort || 80,
+        username: cam.username || 'admin',
+        password,
+      });
+      if (result.ok) {
+        streamHub.retryAllRtsp();
+      }
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, message: `Ошибка ISAPI: ${String(err)}` });
+    }
+  });
+
+  // 1-click Hikvision ISAPI: disable Stream Encryption while keeping Hik-Connect mobile access ON
+  app.post('/api/cameras/:id/dvr/disable-encryption', async (req, res) => {
+    try {
+      const cam = nvrStore.getCameraById(req.params.id);
+      if (!cam) {
+        res.status(404).json({ error: 'Камера или регистратор не найдены.' });
+        return;
+      }
+      const password = nvrStore.getCameraPassword(cam.id) || '';
+      const result = await disableHikvisionStreamEncryption({
+        ip: cam.ip,
+        httpPort: cam.httpPort || 80,
+        username: cam.username || 'admin',
+        password,
+      });
+      if (result.disabled) {
+        streamHub.retryAllRtsp();
+      }
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, disabled: false, message: `Ошибка ISAPI: ${String(err)}`, manualSteps: [] });
+    }
   });
 
   app.post('/api/cameras/probe', async (req, res) => {

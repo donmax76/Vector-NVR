@@ -128,6 +128,15 @@ export interface DeviceDiagnosticReport {
   rtspDescribeOk: boolean;
   ffmpegFrameOk: boolean;
   streamEncryptionSuspected: boolean;
+  ezvizStatus?: {
+    supported: boolean;
+    enabled?: boolean;
+    streamEncryption?: boolean;
+    detail: string;
+  };
+  subStreamHevcCount?: number;
+  rawFfmpegError?: string;
+  sdpSummary?: string;
   summary: string;
   steps: DiagnosticStep[];
 }
