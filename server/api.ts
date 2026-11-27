@@ -16,6 +16,7 @@ import {
   clearHostAuthCaches,
   disableHikvisionStreamEncryption,
   probeHikvisionIsapi,
+  releaseHostWebSessions,
   switchHikvisionSubStreamsToH264,
 } from './digestAuth.ts';
 import { nvrStore, SNAPSHOTS_DIR } from './store.ts';
@@ -177,8 +178,8 @@ function buildDvrChannelEntities(input: {
       hasPassword: input.password.length > 0,
       rtspMainUrl: maskedMain,
       rtspSubUrl: maskedSub,
-      // Use sub-stream by default for multi-channel DVRs (prevents 100Mbps NIC saturation; solo fullscreen auto-switches to main)
-      streamQuality: count > 1 ? 'sub' : 'main',
+      // Use Main H.264 stream (101-801) by default: native 0% CPU copy, consistent 960x1080/1080p 25 FPS across all 8 channels
+      streamQuality: 'main',
       streamTransport: input.streamTransport || 'auto',
       status: 'online',
       resolution: '1920×1080',
@@ -365,6 +366,7 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
 
       if (verifyFirst) {
         const isapi = await probeHikvisionIsapi(newIp, newHttpPort, newUser, effectivePassword);
+        await releaseHostWebSessions(newIp).catch(() => {});
         if (isapi.ok) {
           authMethod = isapi.authUsed;
           detectedModel = isapi.model;
@@ -749,6 +751,7 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
         username: cam.username || 'admin',
         password,
       });
+      await releaseHostWebSessions(cam.ip).catch(() => {});
       if (result.ok) {
         streamHub.retryAllRtsp();
       }
@@ -773,6 +776,7 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
         username: cam.username || 'admin',
         password,
       });
+      await releaseHostWebSessions(cam.ip).catch(() => {});
       if (result.disabled) {
         streamHub.retryAllRtsp();
       }

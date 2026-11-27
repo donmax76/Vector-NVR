@@ -3,6 +3,19 @@ import { AlertTriangle, Loader2, RefreshCw, VideoOff, Zap } from 'lucide-react';
 import type { Camera, StreamTransportMode } from '../types/nvr';
 import { nvrStreamClient, type LiveStreamStatus } from '../utils/streamClient';
 
+export type VideoFitMode = 'auto16x9' | 'contain' | 'cover';
+
+export function isAnamorphicDvrFrame(w: number, h: number): boolean {
+  if (w <= 0 || h <= 0) return false;
+  // Hikvision 1080p Lite (960x1080), 720p Lite / WD1 / 960H / D1 (960x576, 704x576, 704x480)
+  // are anamorphic widescreen frames intended to display as 16:9 without vertical cropping.
+  return (
+    w / h < 1.35 ||
+    (w === 960 && (h === 1080 || h === 576 || h === 480)) ||
+    (w === 704 && (h === 576 || h === 480))
+  );
+}
+
 export interface CameraFeedHandle {
   captureSnapshot: () => string | null;
 }
@@ -13,6 +26,7 @@ interface CameraCanvasFeedProps {
   showMotionZones?: boolean;
   compact?: boolean;
   forceMainStream?: boolean;
+  videoFitMode?: VideoFitMode;
   playbackMode?: boolean;
   playbackDate?: string;
   playbackMinute?: number;
@@ -81,6 +95,7 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
     showMotionZones = false,
     compact = false,
     forceMainStream = false,
+    videoFitMode = 'auto16x9',
     playbackMode = false,
     playbackDate,
     playbackMinute,
@@ -299,21 +314,21 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
           setMseHasVideo(true);
         }
 
-        // Keep latency tight (< 0.6s behind live edge) and evict old buffer to keep RAM flat
+        // Keep latency tight (< 0.55s behind live edge) and evict old buffer to keep RAM flat across 8 cameras
         if (vid.buffered.length > 0) {
           const bufStart = vid.buffered.start(0);
           const bufEnd = vid.buffered.end(vid.buffered.length - 1);
           const lag = bufEnd - vid.currentTime;
-          if (lag > 0.75) {
+          if (lag > 0.55) {
             try {
-              vid.currentTime = Math.max(bufStart, bufEnd - 0.14);
+              vid.currentTime = Math.max(bufStart, bufEnd - 0.12);
             } catch {
               // ignore
             }
           }
-          if (sourceBuffer && !sourceBuffer.updating && vid.currentTime - bufStart > 12) {
+          if (sourceBuffer && !sourceBuffer.updating && vid.currentTime - bufStart > 8) {
             try {
-              sourceBuffer.remove(bufStart, vid.currentTime - 4);
+              sourceBuffer.remove(bufStart, vid.currentTime - 3);
             } catch {
               // ignore
             }
@@ -407,6 +422,7 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
       }
       setFrameUrl(null);
       setRenderMode('none');
+      setResolution({ w: 0, h: 0 });
       setLiveFps(0);
       setLiveBitrateKbps(0);
     };
@@ -451,6 +467,15 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
   const displayedBitrate = formatBitrate(liveBitrateKbps || streamStatus.bitrateKbps || 0);
   const resText = resolution.w > 0 && resolution.h > 0 ? `${resolution.w}×${resolution.h}` : '';
 
+  const objectFitClass =
+    videoFitMode === 'cover'
+      ? 'object-cover'
+      : videoFitMode === 'contain'
+      ? 'object-contain'
+      : isAnamorphicDvrFrame(resolution.w, resolution.h) || (camera.deviceKind === 'dvr' && resolution.w === 0)
+      ? 'object-fill'
+      : 'object-contain';
+
   return (
     <div className={`relative w-full h-full bg-[#090C11] overflow-hidden ${className}`}>
       {/* Hardware-accelerated native H.264 / H.265 MSE Video Player */}
@@ -469,7 +494,7 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
         style={{
           transform: `scale(${zoom}) translate(${tx}%, ${ty}%)`,
         }}
-        className={`w-full h-full object-cover transition-transform duration-150 ${
+        className={`w-full h-full ${objectFitClass} transition-transform duration-150 ${
           renderMode === 'mse' ? 'block' : 'hidden'
         } ${camera.irNightMode ? 'grayscale contrast-125' : ''}`}
       />
@@ -483,7 +508,7 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
           style={{
             transform: `scale(${zoom}) translate(${tx}%, ${ty}%)`,
           }}
-          className={`w-full h-full object-cover transition-transform duration-150 ${
+          className={`w-full h-full ${objectFitClass} transition-transform duration-150 ${
             camera.irNightMode ? 'grayscale contrast-125' : ''
           }`}
         />

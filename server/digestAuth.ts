@@ -37,11 +37,22 @@ interface CachedDigestEntry {
 
 interface CachedWebSessionEntry {
   cookie: string;
+  ip: string;
+  port: number;
   updatedAt: number;
 }
 
 const digestCache = new Map<string, CachedDigestEntry>();
 const webSessionCache = new Map<string, CachedWebSessionEntry>();
+const inFlightWebLogins = new Map<string, Promise<{
+  ok: boolean;
+  cookie?: string;
+  statusCode: number;
+  lockStatus?: string;
+  unlockTimeSec?: number;
+  retryLoginTime?: number;
+  error?: string;
+}>>();
 const picturePathCache = new Map<string, string>();
 const channelProfileCache = new Map<
   string,
@@ -350,6 +361,35 @@ function extractSetCookiePair(headers: http.IncomingHttpHeaders): string | null 
   return pairs.length > 0 ? pairs.join('; ') : null;
 }
 
+export async function releaseHostWebSessions(ip: string): Promise<void> {
+  const prefix = `${ip}:`;
+  const toLogout: Array<{ key: string; entry: CachedWebSessionEntry }> = [];
+  for (const [key, entry] of webSessionCache.entries()) {
+    if (key.startsWith(prefix)) {
+      toLogout.push({ key, entry });
+    }
+  }
+  for (const { key, entry } of toLogout) {
+    webSessionCache.delete(key);
+    try {
+      await sendRawHttp({
+        ip: entry.ip,
+        port: entry.port,
+        reqPath: '/ISAPI/Security/sessionLogout',
+        method: 'PUT',
+        headers: {
+          Cookie: entry.cookie,
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        timeoutMs: 1200,
+        keepAlive: false,
+      });
+    } catch {
+      // best-effort logout
+    }
+  }
+}
+
 export async function loginHikvisionWebSession(params: {
   ip: string;
   port: number;
@@ -365,88 +405,102 @@ export async function loginHikvisionWebSession(params: {
   retryLoginTime?: number;
   error?: string;
 }> {
-  const timeoutMs = params.timeoutMs || 2800;
-  const capRes = await sendRawHttp({
-    ip: params.ip,
-    port: params.port,
-    reqPath: `/ISAPI/Security/sessionLogin/capabilities?username=${encodeURIComponent(params.username)}`,
-    method: 'GET',
-    timeoutMs,
-    keepAlive: false,
-  });
+  const cacheKey = `${params.ip}:${params.port}:${params.username}:${shortPasswordFingerprint(params.password)}`;
+  const existingInFlight = inFlightWebLogins.get(cacheKey);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
 
-  if (capRes.statusCode !== 200) {
+  const promise = (async () => {
+    const timeoutMs = params.timeoutMs || 2800;
+    const capRes = await sendRawHttp({
+      ip: params.ip,
+      port: params.port,
+      reqPath: `/ISAPI/Security/sessionLogin/capabilities?username=${encodeURIComponent(params.username)}`,
+      method: 'GET',
+      timeoutMs,
+      keepAlive: false,
+    });
+
+    if (capRes.statusCode !== 200) {
+      return {
+        ok: false,
+        statusCode: capRes.statusCode,
+        error: capRes.error || `sessionLogin/capabilities HTTP ${capRes.statusCode}`,
+      };
+    }
+
+    const capXml = capRes.body.toString('utf8');
+    const sessionID = extractXmlTag(capXml, 'sessionID');
+    const challenge = extractXmlTag(capXml, 'challenge');
+    const iterations = Number(extractXmlTag(capXml, 'iterations')) || 100;
+    const salt = extractXmlTag(capXml, 'salt');
+    const isIrreversibleRaw = extractXmlTag(capXml, 'isIrreversible')?.toLowerCase();
+    const isIrreversible = isIrreversibleRaw === 'true' || isIrreversibleRaw === '1';
+    const sessionIDVersion = extractXmlTag(capXml, 'sessionIDVersion') || '2';
+
+    if (!sessionID || !challenge) {
+      return { ok: false, statusCode: capRes.statusCode, error: 'Неполный XML sessionLogin/capabilities' };
+    }
+
+    const passwordHash = computeHikvisionSessionPasswordHash({
+      username: params.username,
+      password: params.password,
+      challenge,
+      iterations,
+      salt,
+      isIrreversible,
+    });
+
+    const safeUser = params.username.replace(/[<>&"]/g, '');
+    const loginXml =
+      `<SessionLogin>` +
+      `<userName>${safeUser}</userName>` +
+      `<password>${passwordHash}</password>` +
+      `<sessionID>${sessionID}</sessionID>` +
+      `<isSessionIDValidLongTerm>false</isSessionIDValidLongTerm>` +
+      `<sessionIDVersion>${sessionIDVersion}</sessionIDVersion>` +
+      `</SessionLogin>`;
+
+    const loginRes = await sendRawHttp({
+      ip: params.ip,
+      port: params.port,
+      reqPath: `/ISAPI/Security/sessionLogin?timeStamp=${Date.now()}`,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+      body: loginXml,
+      timeoutMs,
+      keepAlive: false,
+    });
+
+    const respXml = loginRes.body.toString('utf8');
+    const lockInfo = parseHikvisionAuthLockXml(respXml);
+    const cookie = extractSetCookiePair(loginRes.headers);
+
+    if (loginRes.statusCode === 200 && cookie && !/statusValue>\s*401/i.test(respXml)) {
+      webSessionCache.set(cacheKey, { cookie, ip: params.ip, port: params.port, updatedAt: Date.now() });
+      return { ok: true, cookie, statusCode: 200 };
+    }
+
     return {
       ok: false,
-      statusCode: capRes.statusCode,
-      error: capRes.error || `sessionLogin/capabilities HTTP ${capRes.statusCode}`,
+      statusCode: loginRes.statusCode || 401,
+      ...lockInfo,
+      error: lockInfo.lockStatus === 'lock'
+        ? `Учётная запись заблокирована DVR${lockInfo.unlockTimeSec ? ` на ${Math.ceil(lockInfo.unlockTimeSec / 60)} мин` : ''}`
+        : 'WebSession отклонил логин/пароль (401)',
     };
+  })();
+
+  inFlightWebLogins.set(cacheKey, promise);
+  try {
+    return await promise;
+  } finally {
+    inFlightWebLogins.delete(cacheKey);
   }
-
-  const capXml = capRes.body.toString('utf8');
-  const sessionID = extractXmlTag(capXml, 'sessionID');
-  const challenge = extractXmlTag(capXml, 'challenge');
-  const iterations = Number(extractXmlTag(capXml, 'iterations')) || 100;
-  const salt = extractXmlTag(capXml, 'salt');
-  const isIrreversibleRaw = extractXmlTag(capXml, 'isIrreversible')?.toLowerCase();
-  const isIrreversible = isIrreversibleRaw === 'true' || isIrreversibleRaw === '1';
-  const sessionIDVersion = extractXmlTag(capXml, 'sessionIDVersion') || '2';
-
-  if (!sessionID || !challenge) {
-    return { ok: false, statusCode: capRes.statusCode, error: 'Неполный XML sessionLogin/capabilities' };
-  }
-
-  const passwordHash = computeHikvisionSessionPasswordHash({
-    username: params.username,
-    password: params.password,
-    challenge,
-    iterations,
-    salt,
-    isIrreversible,
-  });
-
-  const safeUser = params.username.replace(/[<>&"]/g, '');
-  const loginXml =
-    `<SessionLogin>` +
-    `<userName>${safeUser}</userName>` +
-    `<password>${passwordHash}</password>` +
-    `<sessionID>${sessionID}</sessionID>` +
-    `<isSessionIDValidLongTerm>false</isSessionIDValidLongTerm>` +
-    `<sessionIDVersion>${sessionIDVersion}</sessionIDVersion>` +
-    `</SessionLogin>`;
-
-  const loginRes = await sendRawHttp({
-    ip: params.ip,
-    port: params.port,
-    reqPath: `/ISAPI/Security/sessionLogin?timeStamp=${Date.now()}`,
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-      'X-Requested-With': 'XMLHttpRequest',
-    },
-    body: loginXml,
-    timeoutMs,
-    keepAlive: false,
-  });
-
-  const respXml = loginRes.body.toString('utf8');
-  const lockInfo = parseHikvisionAuthLockXml(respXml);
-  const cookie = extractSetCookiePair(loginRes.headers);
-
-  if (loginRes.statusCode === 200 && cookie && !/statusValue>\s*401/i.test(respXml)) {
-    const cacheKey = `${params.ip}:${params.port}:${params.username}:${shortPasswordFingerprint(params.password)}`;
-    webSessionCache.set(cacheKey, { cookie, updatedAt: Date.now() });
-    return { ok: true, cookie, statusCode: 200 };
-  }
-
-  return {
-    ok: false,
-    statusCode: loginRes.statusCode || 401,
-    ...lockInfo,
-    error: lockInfo.lockStatus === 'lock'
-      ? `Учётная запись заблокирована DVR${lockInfo.unlockTimeSec ? ` на ${Math.ceil(lockInfo.unlockTimeSec / 60)} мин` : ''}`
-      : 'WebSession отклонил логин/пароль (401)',
-  };
 }
 
 export async function httpRequestWithDigest(params: {

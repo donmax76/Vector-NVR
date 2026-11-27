@@ -25,6 +25,7 @@ import {
   parseDigestChallenge,
   probeHikvisionIsapi,
   probeOnvifHttpService,
+  releaseHostWebSessions,
 } from './digestAuth.ts';
 
 // Primary fast sweep ports for IP cameras and DVR/NVR recorders
@@ -1774,6 +1775,9 @@ export async function diagnoseTargetDevice(params: {
   } else {
     summary = `Устройство ${ip} найдено в сети (порты ${openPorts.join(', ')}), но авторизация не пройдена — проверьте логин и пароль ниже.`;
   }
+
+  // Cleanly close any temporary WebSession opened during diagnostics so DVR web session slots stay 100% free!
+  await releaseHostWebSessions(ip).catch(() => {});
 
   return {
     ip,

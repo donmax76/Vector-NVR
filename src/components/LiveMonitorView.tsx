@@ -49,7 +49,7 @@ import type {
   ScreenWorkspace,
   StreamTransportMode,
 } from '../types/nvr';
-import { CameraCanvasFeed, formatBitrate, type CameraFeedHandle } from './CameraCanvasFeed';
+import { CameraCanvasFeed, formatBitrate, type CameraFeedHandle, type VideoFitMode } from './CameraCanvasFeed';
 import { nvrAudio } from '../utils/audioSynth';
 import { nvrStreamClient, type AggregateStreamStats } from '../utils/streamClient';
 
@@ -125,6 +125,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   const [soloCameraId, setSoloCameraId] = useState<string | null>(null);
   const [showOsd, setShowOsd] = useState(true);
   const [showMotionZones, setShowMotionZones] = useState(false);
+  const [videoFitMode, setVideoFitMode] = useState<VideoFitMode>('auto16x9');
   const [dualScreenMode, setDualScreenMode] = useState(false);
   const [talkbackCameraId, setTalkbackCameraId] = useState<string | null>(null);
   const [dragCameraId, setDragCameraId] = useState<string | null>(null);
@@ -666,6 +667,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                     showMotionZones={showMotionZones}
                     compact={slotCount >= 9 && !isSolo}
                     forceMainStream={isSolo || screen.layout === '1'}
+                    videoFitMode={videoFitMode}
                     onMotionDetected={onMotionDetected}
                     onSwitchTransport={(id, transport) => {
                       onUpdateCamera(id, { streamTransport: transport });
@@ -1184,10 +1186,10 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                 }}
                 className="w-full bg-[#0A0D12] border border-[#222C3D] rounded px-2 py-1 text-[11px] text-[#E2E8F0] focus:outline-none focus:border-[#2563EB]"
               >
-                <option value="auto">Авто (RTSP → ISAPI :80)</option>
+                <option value="auto">Авто (Прямой RTSP :554)</option>
                 <option value="rtsp_tcp">RTSP TCP (порт {activeCamera.port})</option>
                 <option value="rtsp_udp">RTSP UDP (порт {activeCamera.port})</option>
-                <option value="isapi_http">HTTP ISAPI (порт {activeCamera.httpPort || 80})</option>
+                <option value="isapi_http">HTTP ISAPI :{activeCamera.httpPort || 80} (ручной резерв)</option>
               </select>
             </div>
           </div>
@@ -1244,6 +1246,17 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
               }`}
             >
               OSD
+            </button>
+
+            <button
+              type="button"
+              title="Режим пропорций кадра (16:9 для 960×1080 1080p Lite / Вписать / Обрезать)"
+              onClick={() =>
+                setVideoFitMode((m) => (m === 'auto16x9' ? 'contain' : m === 'contain' ? 'cover' : 'auto16x9'))
+              }
+              className="px-2 py-1 text-[11px] font-medium rounded border bg-[#171E2B] border-[#334155] text-[#CBD5E1] hover:text-white whitespace-nowrap"
+            >
+              {videoFitMode === 'auto16x9' ? '16:9' : videoFitMode === 'contain' ? 'Вписать' : 'Обрезать'}
             </button>
 
             <div className="flex items-center gap-1.5 px-2 py-1 rounded bg-[#0A0D12] border border-[#1E2736] text-[11px] font-mono tabular-nums text-[#CBD5E1] whitespace-nowrap">
@@ -1380,6 +1393,21 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                   </button>
                 </>
               )}
+
+              <button
+                type="button"
+                title="Пропорции кадра в ячейках: 16:9 Авто (без обрезки для 960×1080) / Вписать / Обрезать"
+                onClick={() =>
+                  setVideoFitMode((m) => (m === 'auto16x9' ? 'contain' : m === 'contain' ? 'cover' : 'auto16x9'))
+                }
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
+                  videoFitMode === 'auto16x9'
+                    ? 'bg-[#171E2B] border-[#334155] text-white'
+                    : 'bg-[#171E2B] border-[#263246] text-[#CBD5E1] hover:text-white'
+                }`}
+              >
+                {videoFitMode === 'auto16x9' ? '16:9 Авто' : videoFitMode === 'contain' ? 'Вписать' : 'Обрезать'}
+              </button>
 
               <button
                 type="button"

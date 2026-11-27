@@ -25,6 +25,9 @@ interface PersistedState {
   events: SecurityEvent[];
   snapshots: SnapshotItem[];
   settings: NvrSystemSettings;
+  migrations?: {
+    directRtspMainV1?: boolean;
+  };
 }
 
 const DATA_DIR = process.env.VEKTOR_DATA_DIR
@@ -127,11 +130,25 @@ class NvrStore {
 
         // Purge any legacy simulated/demo cameras from previous versions
         const rawCameras = Array.isArray(parsed.cameras) ? parsed.cameras : [];
-        const realCameras = rawCameras.filter(
+        let realCameras = rawCameras.filter(
           (c) => (c as unknown as { protocol?: string }).protocol !== 'SIMULATED'
         );
         const realCameraIds = new Set(realCameras.map((c) => c.id));
         const hadLegacySimulated = realCameras.length !== rawCameras.length;
+
+        // One-time upgrade: move existing multi-channel DVR cameras to Main H.264 stream (101-801) + direct RTSP
+        const needsDirectRtspMainMigration = !parsed.migrations?.directRtspMainV1;
+        if (needsDirectRtspMainMigration && realCameras.length > 0) {
+          realCameras = realCameras.map((c) =>
+            c.deviceKind === 'dvr'
+              ? {
+                  ...c,
+                  streamQuality: 'main',
+                  streamTransport: c.streamTransport === 'isapi_http' ? 'auto' : (c.streamTransport || 'auto'),
+                }
+              : c
+          );
+        }
 
         const screens = (parsed.screens && parsed.screens.length > 0 ? parsed.screens : defaults.screens).map(
           (scr) => ({
@@ -153,6 +170,10 @@ class NvrStore {
           snapshots: (parsed.snapshots || []).filter((s) => realCameraIds.has(s.cameraId)),
           cameraPasswords: parsed.cameraPasswords || {},
           cameraSecretUrls: parsed.cameraSecretUrls || {},
+          migrations: {
+            ...(parsed.migrations || {}),
+            directRtspMainV1: true,
+          },
           settings: {
             serverName: parsed.settings?.serverName || defaults.settings.serverName,
             storagePathWindows: parsed.settings?.storagePathWindows || defaults.settings.storagePathWindows,
@@ -170,7 +191,7 @@ class NvrStore {
           },
         };
 
-        if (hadLegacySimulated) {
+        if (hadLegacySimulated || needsDirectRtspMainMigration) {
           this.save(cleaned);
         }
         return cleaned;
