@@ -38,7 +38,7 @@ export interface AggregateStreamStats {
 
 interface StreamListener {
   onJpegFrame: (jpegBlob: Blob, byteLength: number) => void;
-  onMp4Chunk: (chunk: Uint8Array, isInit: boolean, byteLength: number) => void;
+  onMp4Chunk: (chunk: Uint8Array, isInit: boolean, isKeyframe: boolean, byteLength: number) => void;
   onStatus: (status: LiveStreamStatus) => void;
 }
 
@@ -47,10 +47,8 @@ const textDecoder = new TextDecoder();
 export function detectHevcMseSupport(): boolean {
   if (typeof window === 'undefined' || typeof MediaSource === 'undefined') return false;
   try {
-    return (
-      MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L93.B0"') ||
-      MediaSource.isTypeSupported('video/mp4; codecs="hev1.1.6.L93.B0"')
-    );
+    // FFmpeg fMP4 copy emits hev1 for Hikvision H.265; require exact hev1 support so we never feed H.265 into avc1!
+    return MediaSource.isTypeSupported('video/mp4; codecs="hev1.1.6.L93.B0"');
   } catch {
     return false;
   }
@@ -261,13 +259,15 @@ class NvrStreamClient {
     }
 
     if (packetType === 0x02) {
-      // fMP4 chunk (init or media fragment)
+      // fMP4 chunk (flags: 1 = init, 2 = IDR keyframe batch, 0 = delta batch)
       const idLen = view.getUint16(1, false);
       if (buffer.byteLength < 5 + idLen + 8) return;
 
       const cameraId = textDecoder.decode(new Uint8Array(buffer, 3, idLen));
       const qualityByte = view.getUint8(3 + idLen);
-      const isInit = view.getUint8(4 + idLen) === 1;
+      const flags = view.getUint8(4 + idLen);
+      const isInit = flags === 1;
+      const isKeyframe = flags === 2;
       const quality: StreamQuality = qualityByte === 1 ? 'main' : 'sub';
       const key = `${cameraId}::${quality}`;
 
@@ -277,7 +277,7 @@ class NvrStreamClient {
       // Copy slice cleanly so each MSE SourceBuffer append receives an owned Uint8Array
       const payload = new Uint8Array(buffer.slice(5 + idLen));
       for (const l of set) {
-        l.onMp4Chunk(payload, isInit, payload.byteLength);
+        l.onMp4Chunk(payload, isInit, isKeyframe, payload.byteLength);
       }
     }
   }
@@ -327,6 +327,14 @@ class NvrStreamClient {
         quality,
         hevcSupported: this.getHevcSupported(),
       });
+    } else {
+      // Another component subscribed to the same running stream (e.g. Solo / 2nd monitor) -> replay cached GOP!
+      this.sendJson({
+        type: 'resync',
+        cameraId,
+        quality,
+        hevcSupported: this.getHevcSupported(),
+      });
     }
 
     return () => {
@@ -339,6 +347,17 @@ class NvrStreamClient {
         this.sendJson({ type: 'unsubscribe', cameraId, quality });
       }
     };
+  }
+
+  // Non-destructive local MSE recovery: asks server to resend [init + latest IDR GOP] without killing RTSP!
+  resync(cameraId: string, quality: StreamQuality) {
+    this.ensureSocket();
+    this.sendJson({
+      type: 'resync',
+      cameraId,
+      quality,
+      hevcSupported: this.getHevcSupported(),
+    });
   }
 
   restart(cameraId: string, quality: StreamQuality) {

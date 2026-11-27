@@ -47,6 +47,7 @@ import type {
   DeviceDiagnosticReport,
   GridLayoutId,
   ScreenWorkspace,
+  StreamQuality,
   StreamTransportMode,
 } from '../types/nvr';
 import { CameraCanvasFeed, formatBitrate, type CameraFeedHandle, type VideoFitMode } from './CameraCanvasFeed';
@@ -126,12 +127,21 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   const [showOsd, setShowOsd] = useState(true);
   const [showMotionZones, setShowMotionZones] = useState(false);
   const [videoFitMode, setVideoFitMode] = useState<VideoFitMode>('auto16x9');
+  const [gridQualityMode, setGridQualityMode] = useState<'adaptive' | 'main' | 'sub'>(() => {
+    try {
+      const saved = window.localStorage.getItem('vektor_grid_quality_mode');
+      if (saved === 'main' || saved === 'sub' || saved === 'adaptive') return saved;
+    } catch {
+      // ignore
+    }
+    return 'adaptive';
+  });
+  const [cellQualityOverrides, setCellQualityOverrides] = useState<Record<string, StreamQuality>>({});
   const [dualScreenMode, setDualScreenMode] = useState(false);
   const [talkbackCameraId, setTalkbackCameraId] = useState<string | null>(null);
   const [dragCameraId, setDragCameraId] = useState<string | null>(null);
   const [newPresetName, setNewPresetName] = useState('');
   const [fsOverlayVisible, setFsOverlayVisible] = useState(true);
-  const [bulkQualityBusy, setBulkQualityBusy] = useState(false);
   const [diagOpen, setDiagOpen] = useState(false);
   const [diagLoading, setDiagLoading] = useState(false);
   const [diagApplying, setDiagApplying] = useState(false);
@@ -223,37 +233,23 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   const activeCameraId = soloCameraId || activeScreen?.slots[selectedSlotIdx] || cameras[0]?.id || null;
   const activeCamera = activeCameraId ? cameraMap.get(activeCameraId) || null : null;
 
-  const allMainMode = useMemo(() => {
-    if (cameras.length === 0) return false;
-    const mainCount = cameras.filter((c) => c.streamQuality === 'main').length;
-    return mainCount >= Math.ceil(cameras.length / 2);
-  }, [cameras]);
-
-  const handleBulkQualityToggle = async () => {
-    if (cameras.length === 0 || bulkQualityBusy) return;
-    const nextQuality: 'main' | 'sub' = allMainMode ? 'sub' : 'main';
-    setBulkQualityBusy(true);
+  const handleCycleGridQualityMode = () => {
+    const nextMode: 'adaptive' | 'main' | 'sub' =
+      gridQualityMode === 'adaptive' ? 'main' : gridQualityMode === 'main' ? 'sub' : 'adaptive';
+    setGridQualityMode(nextMode);
+    setCellQualityOverrides({});
     try {
-      const res = await fetch('/api/cameras/bulk-quality', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ streamQuality: nextQuality }),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      if (Array.isArray(data.cameras)) {
-        onCamerasUpdated?.(data.cameras);
-      }
-      onNotify(
-        nextQuality === 'main'
-          ? 'Все камеры переключены на Основной поток (HD)'
-          : 'Все камеры переключены на Дополнительный поток (SD)'
-      );
+      window.localStorage.setItem('vektor_grid_quality_mode', nextMode);
     } catch {
-      onNotify('Не удалось переключить качество потоков');
-    } finally {
-      setBulkQualityBusy(false);
+      // ignore
     }
+    onNotify(
+      nextMode === 'adaptive'
+        ? 'Режим Hik-Connect (Авто SD→HD): в сетке лёгкий доп. поток, при двойном клике — Основной HD'
+        : nextMode === 'main'
+        ? 'Все камеры переключены на Основной поток (HD)'
+        : 'Все камеры переключены на Дополнительный поток (SD)'
+    );
   };
 
   const runCameraDiagnostic = async (target: Camera, openCredForm = false) => {
@@ -613,175 +609,234 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   const renderGridForScreen = (screen: ScreenWorkspace, isPrimary: boolean) => {
     const slotCount = getSlotCount(screen.layout);
     const isSolo = isPrimary && soloCameraId !== null;
-    const slotsToRender = isSolo
-      ? [soloCameraId]
-      : Array.from({ length: slotCount }, (_, i) => screen.slots[i] ?? null);
+    const soloCam = isSolo && soloCameraId ? cameraMap.get(soloCameraId) || null : null;
+    const slotsToRender = Array.from({ length: slotCount }, (_, i) => screen.slots[i] ?? null);
+
+    const resolveCellQuality = (cam: Camera): StreamQuality => {
+      if (screen.layout === '1') return 'main';
+      if (cellQualityOverrides[cam.id]) return cellQualityOverrides[cam.id];
+      if (gridQualityMode === 'adaptive') return 'sub';
+      return gridQualityMode;
+    };
 
     return (
-      <div
-        className={`grid flex-1 min-h-0 ${
-          isMonitorFullscreen ? 'gap-0.5' : 'gap-1.5'
-        } ${isSolo ? 'grid-cols-1 grid-rows-1' : getGridClasses(screen.layout)}`}
-      >
-        {slotsToRender.map((camId, slotIdx) => {
-          const cam = camId ? cameraMap.get(camId) || null : null;
-          const isSelected = isPrimary && !isSolo && selectedSlotIdx === slotIdx;
-          const spanClass = isSolo ? '' : getSlotSpanClass(screen.layout, slotIdx);
-          const refKey = `${screen.id}-${slotIdx}-${camId || 'empty'}`;
+      <div className="relative flex-1 min-h-0 flex flex-col">
+        {/* Zero-Unmount Solo HD Overlay: opens Main HD immediately while keeping all grid streams warm underneath! */}
+        {isSolo && soloCam && (
+          <div
+            onDoubleClick={() => setSoloCameraId(null)}
+            className="group relative flex-1 min-h-0 bg-[#0D1118] border border-[#2563EB] ring-1 ring-[#2563EB]/60 rounded overflow-hidden select-none"
+          >
+            <CameraCanvasFeed
+              ref={(el) => {
+                feedRefs.current[`${screen.id}-solo-${soloCam.id}`] = el;
+              }}
+              camera={soloCam}
+              showOsd={showOsd}
+              showMotionZones={showMotionZones}
+              compact={false}
+              forceMainStream
+              qualityOverride="main"
+              videoFitMode={videoFitMode}
+              onMotionDetected={onMotionDetected}
+              onSwitchTransport={(id, transport) => {
+                onUpdateCamera(id, { streamTransport: transport });
+                onNotify(`Транспорт потока переключён: ${transport === 'isapi_http' ? 'HTTP ISAPI (порт 80)' : transport}`);
+              }}
+            />
 
-          return (
-            <div
-              key={`${screen.id}-slot-${slotIdx}`}
-              onClick={() => {
-                if (isPrimary) setSelectedSlotIdx(slotIdx);
-              }}
-              onDoubleClick={() => {
-                if (!cam || !isPrimary) return;
-                setSoloCameraId((prev) => (prev === cam.id ? null : cam.id));
-              }}
-              onDragOver={(e) => {
-                e.preventDefault();
-                e.dataTransfer.dropEffect = 'copy';
-              }}
-              onDrop={(e) => {
-                e.preventDefault();
-                const droppedId = e.dataTransfer.getData('text/plain') || dragCameraId;
-                if (droppedId && cameraMap.has(droppedId)) {
-                  handleAssignCameraToSlot(screen.id, slotIdx, droppedId);
-                  setDragCameraId(null);
+            <div className="absolute top-8 right-2 flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity duration-150 bg-[#0A0D12]/88 border border-[#222C3D] rounded px-1.5 py-1">
+              <button
+                type="button"
+                title="Сделать снимок PNG"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleTakeSnapshot(soloCam, `${screen.id}-solo-${soloCam.id}`);
+                }}
+                className="p-1 text-[#CBD5E1] hover:text-white hover:bg-[#1E293B] rounded transition-colors"
+              >
+                <CameraIcon className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                title="Вернуться в сетку (мгновенно)"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSoloCameraId(null);
+                }}
+                className="p-1 text-[#CBD5E1] hover:text-white hover:bg-[#1E293B] rounded transition-colors"
+              >
+                <Minimize2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Persistent Multi-Camera Grid (hidden via CSS while Solo overlay is active so exiting Solo takes 0ms!) */}
+        <div
+          className={`${isSolo ? 'hidden' : 'grid'} flex-1 min-h-0 ${
+            isMonitorFullscreen ? 'gap-0.5' : 'gap-1.5'
+          } ${getGridClasses(screen.layout)}`}
+        >
+          {slotsToRender.map((camId, slotIdx) => {
+            const cam = camId ? cameraMap.get(camId) || null : null;
+            const isSelected = isPrimary && !isSolo && selectedSlotIdx === slotIdx;
+            const spanClass = getSlotSpanClass(screen.layout, slotIdx);
+            const refKey = `${screen.id}-${slotIdx}-${camId || 'empty'}`;
+            const effectiveCellQuality = cam ? resolveCellQuality(cam) : 'sub';
+
+            return (
+              <div
+                key={`${screen.id}-slot-${slotIdx}`}
+                onClick={() => {
                   if (isPrimary) setSelectedSlotIdx(slotIdx);
-                }
-              }}
-              className={`group relative min-h-0 bg-[#0D1118] border rounded overflow-hidden select-none transition-colors ${spanClass} ${
-                isSelected ? 'border-[#2563EB] ring-1 ring-[#2563EB]/60' : 'border-[#1E2736] hover:border-[#314059]'
-              }`}
-            >
-              {cam ? (
-                <>
-                  <CameraCanvasFeed
-                    ref={(el) => {
-                      feedRefs.current[refKey] = el;
-                    }}
-                    camera={cam}
-                    showOsd={showOsd}
-                    showMotionZones={showMotionZones}
-                    compact={slotCount >= 9 && !isSolo}
-                    forceMainStream={isSolo || screen.layout === '1'}
-                    videoFitMode={videoFitMode}
-                    onMotionDetected={onMotionDetected}
-                    onSwitchTransport={(id, transport) => {
-                      onUpdateCamera(id, { streamTransport: transport });
-                      onNotify(`Транспорт потока переключён: ${transport === 'isapi_http' ? 'HTTP ISAPI (порт 80)' : transport}`);
-                    }}
-                  />
-
-                  {/* Per-cell interactive toolbar revealed cleanly on hover/focus */}
-                  <div className="absolute top-8 right-2 flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity duration-150 bg-[#0A0D12]/88 border border-[#222C3D] rounded px-1.5 py-1">
-                    <button
-                      type="button"
-                      title="Сделать снимок PNG"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleTakeSnapshot(cam, refKey);
+                }}
+                onDoubleClick={() => {
+                  if (!cam || !isPrimary) return;
+                  setSoloCameraId((prev) => (prev === cam.id ? null : cam.id));
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'copy';
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const droppedId = e.dataTransfer.getData('text/plain') || dragCameraId;
+                  if (droppedId && cameraMap.has(droppedId)) {
+                    handleAssignCameraToSlot(screen.id, slotIdx, droppedId);
+                    setDragCameraId(null);
+                    if (isPrimary) setSelectedSlotIdx(slotIdx);
+                  }
+                }}
+                className={`group relative min-h-0 bg-[#0D1118] border rounded overflow-hidden select-none transition-colors ${spanClass} ${
+                  isSelected ? 'border-[#2563EB] ring-1 ring-[#2563EB]/60' : 'border-[#1E2736] hover:border-[#314059]'
+                }`}
+              >
+                {cam ? (
+                  <>
+                    <CameraCanvasFeed
+                      ref={(el) => {
+                        feedRefs.current[refKey] = el;
                       }}
-                      className="p-1 text-[#CBD5E1] hover:text-white hover:bg-[#1E293B] rounded transition-colors"
-                    >
-                      <CameraIcon className="w-3.5 h-3.5" />
-                    </button>
+                      camera={cam}
+                      showOsd={showOsd}
+                      showMotionZones={showMotionZones}
+                      compact={slotCount >= 9}
+                      forceMainStream={screen.layout === '1'}
+                      qualityOverride={effectiveCellQuality}
+                      videoFitMode={videoFitMode}
+                      onMotionDetected={onMotionDetected}
+                      onSwitchTransport={(id, transport) => {
+                        onUpdateCamera(id, { streamTransport: transport });
+                        onNotify(`Транспорт потока переключён: ${transport === 'isapi_http' ? 'HTTP ISAPI (порт 80)' : transport}`);
+                      }}
+                    />
 
-                    {cam.audioEnabled && (
+                    {/* Per-cell interactive toolbar revealed cleanly on hover/focus */}
+                    <div className="absolute top-8 right-2 flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity duration-150 bg-[#0A0D12]/88 border border-[#222C3D] rounded px-1.5 py-1">
                       <button
                         type="button"
-                        title={cam.audioMuted ? 'Включить звук' : 'Отключить звук'}
+                        title="Сделать снимок PNG"
                         onClick={(e) => {
                           e.stopPropagation();
-                          handleToggleAudio(cam);
-                        }}
-                        className={`p-1 rounded transition-colors ${
-                          !cam.audioMuted
-                            ? 'text-[#60A5FA] bg-[#1E3A8A]/40'
-                            : 'text-[#CBD5E1] hover:text-white hover:bg-[#1E293B]'
-                        }`}
-                      >
-                        {cam.audioMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
-                      </button>
-                    )}
-
-                    {cam.talkbackSupported && (
-                      <button
-                        type="button"
-                        title="Двусторонняя голосовая связь"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleToggleTalkback(cam);
-                        }}
-                        className={`p-1 rounded transition-colors ${
-                          talkbackCameraId === cam.id
-                            ? 'text-[#F59E0B] bg-[#78350F]/40'
-                            : 'text-[#CBD5E1] hover:text-white hover:bg-[#1E293B]'
-                        }`}
-                      >
-                        {talkbackCameraId === cam.id ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      title={cam.isRecording ? 'Остановить запись' : 'Начать запись'}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onUpdateCamera(cam.id, { isRecording: !cam.isRecording });
-                      }}
-                      className={`p-1 rounded transition-colors ${
-                        cam.isRecording ? 'text-[#EF4444]' : 'text-[#94A3B8] hover:text-white'
-                      }`}
-                    >
-                      <Circle className="w-3.5 h-3.5 fill-current" />
-                    </button>
-
-                    <button
-                      type="button"
-                      title="Ночной ИК-режим"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onUpdateCamera(cam.id, { irNightMode: !cam.irNightMode });
-                      }}
-                      className={`p-1 rounded transition-colors ${
-                        cam.irNightMode ? 'text-[#60A5FA]' : 'text-[#CBD5E1] hover:text-white'
-                      }`}
-                    >
-                      <Moon className="w-3.5 h-3.5" />
-                    </button>
-
-                    <button
-                      type="button"
-                      title="Переключить Основной / Доп. поток"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onUpdateCamera(cam.id, {
-                          streamQuality: cam.streamQuality === 'main' ? 'sub' : 'main',
-                        });
-                      }}
-                      className="px-1.5 py-0.5 text-[10px] font-mono font-semibold text-[#CBD5E1] hover:text-white hover:bg-[#1E293B] rounded"
-                    >
-                      {cam.streamQuality === 'main' ? 'HD' : 'SD'}
-                    </button>
-
-                    {isPrimary && (
-                      <button
-                        type="button"
-                        title={isSolo ? 'Вернуться в сетку' : 'На весь экран'}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setSoloCameraId((prev) => (prev === cam.id ? null : cam.id));
+                          handleTakeSnapshot(cam, refKey);
                         }}
                         className="p-1 text-[#CBD5E1] hover:text-white hover:bg-[#1E293B] rounded transition-colors"
                       >
-                        {isSolo ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+                        <CameraIcon className="w-3.5 h-3.5" />
                       </button>
-                    )}
 
-                    {!isSolo && (
+                      {cam.audioEnabled && (
+                        <button
+                          type="button"
+                          title={cam.audioMuted ? 'Включить звук' : 'Отключить звук'}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleToggleAudio(cam);
+                          }}
+                          className={`p-1 rounded transition-colors ${
+                            !cam.audioMuted
+                              ? 'text-[#60A5FA] bg-[#1E3A8A]/40'
+                              : 'text-[#CBD5E1] hover:text-white hover:bg-[#1E293B]'
+                          }`}
+                        >
+                          {cam.audioMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                        </button>
+                      )}
+
+                      {cam.talkbackSupported && (
+                        <button
+                          type="button"
+                          title="Двусторонняя голосовая связь"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleToggleTalkback(cam);
+                          }}
+                          className={`p-1 rounded transition-colors ${
+                            talkbackCameraId === cam.id
+                              ? 'text-[#F59E0B] bg-[#78350F]/40'
+                              : 'text-[#CBD5E1] hover:text-white hover:bg-[#1E293B]'
+                          }`}
+                        >
+                          {talkbackCameraId === cam.id ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        title={cam.isRecording ? 'Остановить запись' : 'Начать запись'}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onUpdateCamera(cam.id, { isRecording: !cam.isRecording });
+                        }}
+                        className={`p-1 rounded transition-colors ${
+                          cam.isRecording ? 'text-[#EF4444]' : 'text-[#94A3B8] hover:text-white'
+                        }`}
+                      >
+                        <Circle className="w-3.5 h-3.5 fill-current" />
+                      </button>
+
+                      <button
+                        type="button"
+                        title="Ночной ИК-режим"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onUpdateCamera(cam.id, { irNightMode: !cam.irNightMode });
+                        }}
+                        className={`p-1 rounded transition-colors ${
+                          cam.irNightMode ? 'text-[#60A5FA]' : 'text-[#CBD5E1] hover:text-white'
+                        }`}
+                      >
+                        <Moon className="w-3.5 h-3.5" />
+                      </button>
+
+                      <button
+                        type="button"
+                        title="Переключить Основной (HD) / Доп. поток (SD) для этой камеры"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const nextQ: StreamQuality = effectiveCellQuality === 'main' ? 'sub' : 'main';
+                          setCellQualityOverrides((prev) => ({ ...prev, [cam.id]: nextQ }));
+                        }}
+                        className="px-1.5 py-0.5 text-[10px] font-mono font-semibold text-[#CBD5E1] hover:text-white hover:bg-[#1E293B] rounded"
+                      >
+                        {effectiveCellQuality === 'main' ? 'HD' : 'SD'}
+                      </button>
+
+                      {isPrimary && (
+                        <button
+                          type="button"
+                          title="Раскрыть в HD на весь экран"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSoloCameraId(cam.id);
+                          }}
+                          className="p-1 text-[#CBD5E1] hover:text-white hover:bg-[#1E293B] rounded transition-colors"
+                        >
+                          <Maximize2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+
                       <button
                         type="button"
                         title="Очистить ячейку"
@@ -793,35 +848,35 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                       >
                         <X className="w-3.5 h-3.5" />
                       </button>
+                    </div>
+                  </>
+                ) : (
+                  <div className="w-full h-full flex flex-col items-center justify-center p-3 text-center">
+                    <span className="text-xs font-mono text-[#475569] tabular-nums">Канал {slotIdx + 1}</span>
+                    <p className="text-[11px] text-[#64748B] mt-1">Перетащите камеру из списка слева</p>
+                    {cameras.length > 0 && (
+                      <select
+                        aria-label={`Выбрать камеру для ячейки ${slotIdx + 1}`}
+                        value=""
+                        onChange={(e) => {
+                          if (e.target.value) handleAssignCameraToSlot(screen.id, slotIdx, e.target.value);
+                        }}
+                        className="mt-2 bg-[#11161F] border border-[#222C3D] text-[#CBD5E1] text-xs rounded px-2 py-1 focus:outline-none focus:border-[#2563EB]"
+                      >
+                        <option value="">Назначить камеру…</option>
+                        {cameras.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.name} ({c.ip})
+                          </option>
+                        ))}
+                      </select>
                     )}
                   </div>
-                </>
-              ) : (
-                <div className="w-full h-full flex flex-col items-center justify-center p-3 text-center">
-                  <span className="text-xs font-mono text-[#475569] tabular-nums">Канал {slotIdx + 1}</span>
-                  <p className="text-[11px] text-[#64748B] mt-1">Перетащите камеру из списка слева</p>
-                  {cameras.length > 0 && (
-                    <select
-                      aria-label={`Выбрать камеру для ячейки ${slotIdx + 1}`}
-                      value=""
-                      onChange={(e) => {
-                        if (e.target.value) handleAssignCameraToSlot(screen.id, slotIdx, e.target.value);
-                      }}
-                      className="mt-2 bg-[#11161F] border border-[#222C3D] text-[#CBD5E1] text-xs rounded px-2 py-1 focus:outline-none focus:border-[#2563EB]"
-                    >
-                      <option value="">Назначить камеру…</option>
-                      {cameras.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.name} ({c.ip})
-                        </option>
-                      ))}
-                    </select>
-                  )}
-                </div>
-              )}
-            </div>
-          );
-        })}
+                )}
+              </div>
+            );
+          })}
+        </div>
       </div>
     );
   };
@@ -1362,21 +1417,25 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                 <>
                   <button
                     type="button"
-                    disabled={bulkQualityBusy}
                     title={
-                      allMainMode
-                        ? 'Сейчас включён Основной поток (HD) — нажать для переключения всех камер на SD'
-                        : 'Сейчас включён Доп. поток (SD) — нажать для переключения всех камер на Основной HD'
+                      gridQualityMode === 'adaptive'
+                        ? 'Режим Hik-Connect: лёгкий доп. поток в сетке, Основной HD при двойном клике (нажмите для смены)'
+                        : gridQualityMode === 'main'
+                        ? 'Все камеры в Основном HD-потоке (нажмите для переключения на Все: SD)'
+                        : 'Все камеры в Доп. SD-потоке (нажмите для режима Авто SD→HD)'
                     }
-                    onClick={handleBulkQualityToggle}
+                    onClick={handleCycleGridQualityMode}
                     className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-mono font-semibold rounded border transition-colors whitespace-nowrap shrink-0 ${
-                      allMainMode
+                      gridQualityMode === 'adaptive' || gridQualityMode === 'main'
                         ? 'bg-[#1E3A8A]/45 border-[#2563EB] text-[#93C5FD] hover:text-white'
                         : 'bg-[#171E2B] border-[#263246] text-[#CBD5E1] hover:text-white'
                     }`}
                   >
-                    {bulkQualityBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : null}
-                    {allMainMode ? 'Все: HD' : 'Все: SD'}
+                    {gridQualityMode === 'adaptive'
+                      ? 'Авто SD→HD'
+                      : gridQualityMode === 'main'
+                      ? 'Все: HD'
+                      : 'Все: SD'}
                   </button>
 
                   <button

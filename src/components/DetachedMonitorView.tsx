@@ -93,9 +93,8 @@ export const DetachedMonitorView: React.FC<DetachedMonitorViewProps> = ({ screen
   }, [cameras]);
 
   const count = Number(screen.layout);
-  const slots = soloCameraId
-    ? [soloCameraId]
-    : Array.from({ length: count }, (_, idx) => screen.slots[idx] ?? null);
+  const soloCam = soloCameraId ? camMap.get(soloCameraId) || null : null;
+  const slots = Array.from({ length: count }, (_, idx) => screen.slots[idx] ?? null);
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[#0A0D12] overflow-hidden">
@@ -137,20 +136,30 @@ export const DetachedMonitorView: React.FC<DetachedMonitorViewProps> = ({ screen
         </button>
       )}
 
+      {soloCam && (
+        <div
+          onDoubleClick={() => setSoloCameraId(null)}
+          className={`flex-1 min-h-0 ${isFullscreen ? 'p-0.5' : 'p-1.5'}`}
+        >
+          <div className="w-full h-full bg-[#0D1118] border border-[#2563EB] rounded overflow-hidden">
+            <CameraCanvasFeed camera={soloCam} showOsd compact={false} forceMainStream qualityOverride="main" />
+          </div>
+        </div>
+      )}
+
       <div
-        className={`flex-1 min-h-0 grid ${isFullscreen ? 'p-0.5 gap-0.5' : 'p-1.5 gap-1.5'} ${
-          soloCameraId ? 'grid-cols-1 grid-rows-1' : getGridClasses(screen.layout)
-        }`}
+        className={`flex-1 min-h-0 ${soloCam ? 'hidden' : 'grid'} ${
+          isFullscreen ? 'p-0.5 gap-0.5' : 'p-1.5 gap-1.5'
+        } ${getGridClasses(screen.layout)}`}
       >
         {slots.map((camId, idx) => {
           const cam = camId ? camMap.get(camId) || null : null;
-          const spanClass = soloCameraId
-            ? ''
-            : screen.layout === '6' && idx === 0
-            ? 'col-span-2 row-span-2'
-            : screen.layout === '8' && idx === 0
-            ? 'col-span-3 row-span-3'
-            : '';
+          const spanClass =
+            screen.layout === '6' && idx === 0
+              ? 'col-span-2 row-span-2'
+              : screen.layout === '8' && idx === 0
+              ? 'col-span-3 row-span-3'
+              : '';
           return (
             <div
               key={idx}
@@ -164,8 +173,9 @@ export const DetachedMonitorView: React.FC<DetachedMonitorViewProps> = ({ screen
                 <CameraCanvasFeed
                   camera={cam}
                   showOsd
-                  compact={count >= 9 && !soloCameraId}
-                  forceMainStream={Boolean(soloCameraId) || screen.layout === '1'}
+                  compact={count >= 9}
+                  forceMainStream={screen.layout === '1'}
+                  qualityOverride={count > 1 ? 'sub' : 'main'}
                 />
               ) : (
                 <div className="w-full h-full flex items-center justify-center text-xs font-mono text-[#475569]">

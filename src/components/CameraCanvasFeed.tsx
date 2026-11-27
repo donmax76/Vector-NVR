@@ -1,6 +1,6 @@
 import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { AlertTriangle, Loader2, RefreshCw, VideoOff, Zap } from 'lucide-react';
-import type { Camera, StreamTransportMode } from '../types/nvr';
+import type { Camera, StreamQuality, StreamTransportMode } from '../types/nvr';
 import { nvrStreamClient, type LiveStreamStatus } from '../utils/streamClient';
 
 export type VideoFitMode = 'auto16x9' | 'contain' | 'cover';
@@ -26,6 +26,7 @@ interface CameraCanvasFeedProps {
   showMotionZones?: boolean;
   compact?: boolean;
   forceMainStream?: boolean;
+  qualityOverride?: StreamQuality;
   videoFitMode?: VideoFitMode;
   playbackMode?: boolean;
   playbackDate?: string;
@@ -95,6 +96,7 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
     showMotionZones = false,
     compact = false,
     forceMainStream = false,
+    qualityOverride,
     videoFitMode = 'auto16x9',
     playbackMode = false,
     playbackDate,
@@ -117,16 +119,17 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
   const [liveBitrateKbps, setLiveBitrateKbps] = useState<number>(0);
   const [resolution, setResolution] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
 
+  const effectiveQuality: StreamQuality = qualityOverride || (forceMainStream ? 'main' : camera.streamQuality);
+
   const [streamStatus, setStreamStatus] = useState<LiveStreamStatus>({
     cameraId: camera.id,
-    quality: forceMainStream ? 'main' : camera.streamQuality,
+    quality: effectiveQuality,
     state: 'connecting',
     transport: 'none',
     detail: 'Подключение к устройству…',
   });
   const [clockText, setClockText] = useState(() => formatClock(playbackMode, playbackDate, playbackMinute));
 
-  const effectiveQuality = forceMainStream ? 'main' : camera.streamQuality;
   const statusRef = useRef<LiveStreamStatus>(streamStatus);
   statusRef.current = streamStatus;
 
@@ -154,8 +157,9 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
     let mediaSource: MediaSource | null = null;
     let mediaSourceUrl: string | null = null;
     let sourceBuffer: SourceBuffer | null = null;
-    let mp4Queue: Uint8Array[] = [];
+    let mp4Queue: Array<{ data: Uint8Array; isKeyframe: boolean }> = [];
     let currentMimeCodec = 'video/mp4; codecs="avc1.42E01E"';
+    let lastResyncAt = 0;
 
     const cleanupMse = () => {
       mp4Queue = [];
@@ -181,6 +185,16 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
       setMseHasVideo(false);
     };
 
+    // Local MSE recovery: NEVER kills the server RTSP stream; simply replays cached [init + latest IDR GOP]
+    const triggerLocalResync = () => {
+      if (disposed) return;
+      const now = Date.now();
+      if (now - lastResyncAt < 650) return;
+      lastResyncAt = now;
+      cleanupMse();
+      nvrStreamClient.resync(camera.id, effectiveQuality);
+    };
+
     const flushMp4Queue = () => {
       if (disposed || !sourceBuffer || sourceBuffer.updating || mp4Queue.length === 0) return;
       if (!mediaSource || mediaSource.readyState !== 'open') return;
@@ -188,11 +202,12 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
       const next = mp4Queue.shift();
       if (!next) return;
       try {
-        sourceBuffer.appendBuffer(next as unknown as BufferSource);
+        sourceBuffer.appendBuffer(next.data as unknown as BufferSource);
       } catch (err) {
         const name = (err as DOMException)?.name || '';
         if (name === 'QuotaExceededError') {
           // Evict old buffered video and retry next chunk
+          mp4Queue.unshift(next);
           try {
             const vid = videoRef.current;
             if (vid && sourceBuffer.buffered.length > 0) {
@@ -206,9 +221,8 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
             // ignore
           }
         } else {
-          // Unrecoverable MSE buffer error -> request fresh stream
-          cleanupMse();
-          nvrStreamClient.restart(camera.id, effectiveQuality);
+          // Local MSE decode/buffer hiccup -> resync cleanly from server GOP cache without killing RTSP!
+          triggerLocalResync();
         }
       }
     };
@@ -217,12 +231,16 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
       cleanupMse();
       if (typeof MediaSource === 'undefined') return;
 
-      const candidates = [
-        mimeCandidate,
-        'video/mp4; codecs="avc1.42E01E"',
-        'video/mp4; codecs="avc1.640028"',
-        'video/mp4; codecs="avc1.4D401F"',
-      ].filter(Boolean);
+      const isHevcCandidate = /hvc1|hev1/i.test(mimeCandidate);
+      // CRITICAL: Never fall back an H.265/HEVC stream into an H.264 (avc1) SourceBuffer!
+      const candidates = isHevcCandidate
+        ? [mimeCandidate, 'video/mp4; codecs="hev1.1.6.L93.B0"', 'video/mp4; codecs="hvc1.1.6.L93.B0"'].filter(Boolean)
+        : [
+            mimeCandidate,
+            'video/mp4; codecs="avc1.42E01E"',
+            'video/mp4; codecs="avc1.640028"',
+            'video/mp4; codecs="avc1.4D401F"',
+          ].filter(Boolean);
 
       const chosenMime = candidates.find((m) => {
         try {
@@ -238,7 +256,7 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
       const ms = new MediaSource();
       mediaSource = ms;
       mediaSourceUrl = URL.createObjectURL(ms);
-      mp4Queue = [initChunk];
+      mp4Queue = [{ data: initChunk, isKeyframe: true }];
 
       setRenderMode('mse');
       if (objectUrlRef.current) {
@@ -266,19 +284,19 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
             sb.addEventListener('updateend', () => {
               if (disposed) return;
               const vid = videoRef.current;
-              if (vid && vid.readyState >= 2 && vid.paused) {
+              if (vid && vid.readyState >= 2 && vid.paused && !document.hidden) {
                 vid.play().catch(() => {});
               }
               flushMp4Queue();
             });
             sb.addEventListener('error', () => {
               if (!disposed) {
-                cleanupMse();
+                triggerLocalResync();
               }
             });
             flushMp4Queue();
           } catch {
-            cleanupMse();
+            triggerLocalResync();
           }
         },
         { once: true }
@@ -287,6 +305,30 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
       // Attach on next microtask so <video> is mounted if mode just switched to 'mse'
       window.setTimeout(attachToVideo, 0);
     };
+
+    const snapToLiveEdge = () => {
+      const vid = videoRef.current;
+      if (!vid || !mediaSource || vid.buffered.length === 0) return;
+      const bufStart = vid.buffered.start(0);
+      const bufEnd = vid.buffered.end(vid.buffered.length - 1);
+      if (bufEnd - vid.currentTime > 0.65) {
+        try {
+          vid.currentTime = Math.max(bufStart, bufEnd - 0.14);
+        } catch {
+          // ignore
+        }
+      }
+      if (vid.paused && !document.hidden) {
+        vid.play().catch(() => {});
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (!disposed && document.visibilityState === 'visible') {
+        snapToLiveEdge();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     // 1-second telemetry & MSE live-edge maintenance ticker
     const maintenanceInterval = window.setInterval(() => {
@@ -314,14 +356,14 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
           setMseHasVideo(true);
         }
 
-        // Keep latency tight (< 0.55s behind live edge) and evict old buffer to keep RAM flat across 8 cameras
+        // Keep latency tight (< 0.65s behind live edge) when visible and evict old buffer to keep RAM flat
         if (vid.buffered.length > 0) {
           const bufStart = vid.buffered.start(0);
           const bufEnd = vid.buffered.end(vid.buffered.length - 1);
           const lag = bufEnd - vid.currentTime;
-          if (lag > 0.55) {
+          if (!document.hidden && lag > 0.65) {
             try {
-              vid.currentTime = Math.max(bufStart, bufEnd - 0.12);
+              vid.currentTime = Math.max(bufStart, bufEnd - 0.14);
             } catch {
               // ignore
             }
@@ -334,7 +376,7 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
             }
           }
         }
-        if (vid.paused) {
+        if (vid.paused && !document.hidden) {
           vid.play().catch(() => {});
         }
       } else if (jpegFramesWindow > 0) {
@@ -380,7 +422,7 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
           window.setTimeout(() => URL.revokeObjectURL(prevUrl), 250);
         }
       },
-      onMp4Chunk: (chunk, isInit, byteLength) => {
+      onMp4Chunk: (chunk, isInit, isKeyframe, byteLength) => {
         if (disposed) return;
         bytesWindow += byteLength;
         if (isInit) {
@@ -389,11 +431,26 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
           return;
         }
         if (!mediaSource) return;
-        // Keep queue bounded so hidden/throttled tabs never build up lag
-        if (mp4Queue.length > 10) {
-          mp4Queue.splice(0, mp4Queue.length - 4);
+
+        mp4Queue.push({ data: chunk, isKeyframe });
+
+        // GOP-safe queue pruning: NEVER slice out middle P-frames! Only drop whole old GOPs up to the latest IDR keyframe
+        if (mp4Queue.length > 16) {
+          let lastKeyIdx = -1;
+          for (let i = mp4Queue.length - 1; i >= 1; i--) {
+            if (mp4Queue[i].isKeyframe) {
+              lastKeyIdx = i;
+              break;
+            }
+          }
+          if (lastKeyIdx > 0) {
+            mp4Queue.splice(0, lastKeyIdx);
+          } else if (mp4Queue.length > 32) {
+            triggerLocalResync();
+            return;
+          }
         }
-        mp4Queue.push(chunk);
+
         flushMp4Queue();
       },
       onStatus: (status) => {
@@ -413,6 +470,7 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
 
     return () => {
       disposed = true;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       window.clearInterval(maintenanceInterval);
       unsubscribe();
       cleanupMse();

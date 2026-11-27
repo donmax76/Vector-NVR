@@ -417,38 +417,40 @@ export default function App() {
         />
       )}
 
-      {activeTab === 'live' && screens.length > 0 && (
-        <LiveMonitorView
-          cameras={cameras}
-          screens={screens}
-          activeScreenId={activeScreenId}
-          isMonitorFullscreen={isMonitorFullscreen}
-          onToggleMonitorFullscreen={(next) => {
-            const target = typeof next === 'boolean' ? next : !isMonitorFullscreen;
-            void setMonitorFullscreen(target);
-          }}
-          onSelectScreen={setActiveScreenId}
-          onUpdateScreens={handleUpdateScreens}
-          onUpdateCamera={handleUpdateCamera}
-          onCamerasUpdated={(nextCameras) => {
-            setCameras(nextCameras);
-            broadcastSync();
-          }}
-          onPtzCommand={handlePtzCommand}
-          onCaptureSnapshot={handleCaptureSnapshot}
-          onMotionDetected={(cam) => handleLogMotion(cam, false)}
-          onOpenScanner={() => {
-            void setMonitorFullscreen(false);
-            setOpenManualOnCamerasTab(false);
-            setActiveTab('cameras');
-          }}
-          onOpenManualAdd={() => {
-            void setMonitorFullscreen(false);
-            setOpenManualOnCamerasTab(true);
-            setActiveTab('cameras');
-          }}
-          onNotify={notify}
-        />
+      {screens.length > 0 && (
+        <div className={activeTab === 'live' ? 'flex flex-1 min-h-0 overflow-hidden' : 'hidden'}>
+          <LiveMonitorView
+            cameras={cameras}
+            screens={screens}
+            activeScreenId={activeScreenId}
+            isMonitorFullscreen={isMonitorFullscreen}
+            onToggleMonitorFullscreen={(next) => {
+              const target = typeof next === 'boolean' ? next : !isMonitorFullscreen;
+              void setMonitorFullscreen(target);
+            }}
+            onSelectScreen={setActiveScreenId}
+            onUpdateScreens={handleUpdateScreens}
+            onUpdateCamera={handleUpdateCamera}
+            onCamerasUpdated={(nextCameras) => {
+              setCameras(nextCameras);
+              broadcastSync();
+            }}
+            onPtzCommand={handlePtzCommand}
+            onCaptureSnapshot={handleCaptureSnapshot}
+            onMotionDetected={(cam) => handleLogMotion(cam, false)}
+            onOpenScanner={() => {
+              void setMonitorFullscreen(false);
+              setOpenManualOnCamerasTab(false);
+              setActiveTab('cameras');
+            }}
+            onOpenManualAdd={() => {
+              void setMonitorFullscreen(false);
+              setOpenManualOnCamerasTab(true);
+              setActiveTab('cameras');
+            }}
+            onNotify={notify}
+          />
+        </div>
       )}
 
       {activeTab === 'archive' && (
