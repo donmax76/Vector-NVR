@@ -162,6 +162,18 @@ function attachWindowDiagnostics(win, dataDir) {
   win.webContents.on('render-process-gone', (_event, details) => {
     writeDesktopLog(dataDir, `render-process-gone: reason=${details.reason} exitCode=${details.exitCode}`);
   });
+
+  win.on('enter-full-screen', () => {
+    if (!win.isDestroyed()) {
+      win.webContents.send('nvr:fullscreen-changed', true);
+    }
+  });
+
+  win.on('leave-full-screen', () => {
+    if (!win.isDestroyed()) {
+      win.webContents.send('nvr:fullscreen-changed', false);
+    }
+  });
 }
 
 function createMainWindow(port, dataDir, startupError = null) {
@@ -198,6 +210,20 @@ function createMainWindow(port, dataDir, startupError = null) {
 }
 
 ipcMain.handle('nvr:get-version', () => app.getVersion());
+
+ipcMain.handle('nvr:set-fullscreen', (event, flag) => {
+  const win = BrowserWindow.fromWebContents(event.sender) || mainWindow;
+  if (!win || win.isDestroyed()) return false;
+  const target = Boolean(flag);
+  win.setFullScreen(target);
+  return win.isFullScreen();
+});
+
+ipcMain.handle('nvr:get-fullscreen', (event) => {
+  const win = BrowserWindow.fromWebContents(event.sender) || mainWindow;
+  if (!win || win.isDestroyed()) return false;
+  return win.isFullScreen();
+});
 
 ipcMain.handle('nvr:get-displays', () => {
   return screen.getAllDisplays().map((d, idx) => ({
@@ -238,6 +264,12 @@ ipcMain.handle('nvr:open-monitor-window', (_event, payload) => {
     },
   });
 
+  win.on('enter-full-screen', () => {
+    if (!win.isDestroyed()) win.webContents.send('nvr:fullscreen-changed', true);
+  });
+  win.on('leave-full-screen', () => {
+    if (!win.isDestroyed()) win.webContents.send('nvr:fullscreen-changed', false);
+  });
   win.loadURL(`http://127.0.0.1:${activePort}/?monitor=${encodeURIComponent(screenId)}`);
   win.on('closed', () => {
     monitorWindows.delete(screenId);

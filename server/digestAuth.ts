@@ -9,6 +9,39 @@ export interface DigestChallenge {
   algorithm?: string;
 }
 
+export interface HikvisionStreamChannelProfile {
+  id: number;
+  channelNumber: number;
+  quality: 'main' | 'sub';
+  codec: 'H.264' | 'H.265' | 'MJPEG' | 'UNKNOWN';
+  rawCodec: string;
+  width: number;
+  height: number;
+  maxFrameRate: number;
+  smartCodec?: boolean;
+}
+
+// Persistent HTTP Keep-Alive agent for high-FPS ISAPI polling and fast metadata checks
+const lanKeepAliveAgent = new http.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 15000,
+  maxSockets: 32,
+  maxFreeSockets: 16,
+});
+
+interface CachedDigestEntry {
+  challenge: DigestChallenge;
+  nc: number;
+  updatedAt: number;
+}
+
+const digestCache = new Map<string, CachedDigestEntry>();
+const picturePathCache = new Map<string, string>();
+const channelProfileCache = new Map<
+  string,
+  { profiles: HikvisionStreamChannelProfile[]; fetchedAt: number }
+>();
+
 export function isPrivateLanIpv4(ip: string): boolean {
   const parts = String(ip || '').trim().split('.').map((p) => Number(p));
   if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
@@ -114,7 +147,9 @@ function sendRawHttp(options: {
   reqPath: string;
   method: string;
   headers?: Record<string, string>;
+  body?: string;
   timeoutMs: number;
+  keepAlive?: boolean;
 }): Promise<{ statusCode: number; headers: http.IncomingHttpHeaders; body: Buffer; error?: string }> {
   return new Promise((resolve) => {
     if (!isPrivateLanIpv4(options.ip)) {
@@ -129,17 +164,24 @@ function sendRawHttp(options: {
       resolve(res);
     };
 
+    const bodyBuf = options.body ? Buffer.from(options.body, 'utf8') : null;
+    const reqHeaders: Record<string, string> = {
+      'User-Agent': 'VektorNVR/1.2',
+      Connection: options.keepAlive ? 'keep-alive' : 'close',
+      ...(options.headers || {}),
+    };
+    if (bodyBuf) {
+      reqHeaders['Content-Length'] = String(bodyBuf.length);
+    }
+
     const req = http.request(
       {
         host: options.ip,
         port: options.port,
         path: options.reqPath,
         method: options.method,
-        headers: {
-          'User-Agent': 'VektorNVR/1.0',
-          Connection: 'close',
-          ...(options.headers || {}),
-        },
+        agent: options.keepAlive ? lanKeepAliveAgent : undefined,
+        headers: reqHeaders,
         timeout: options.timeoutMs,
       },
       (res) => {
@@ -171,6 +213,9 @@ function sendRawHttp(options: {
       done({ statusCode: 0, headers: {}, body: Buffer.alloc(0), error: err.message });
     });
 
+    if (bodyBuf) {
+      req.write(bodyBuf);
+    }
     req.end();
   });
 }
@@ -183,9 +228,70 @@ export async function httpRequestWithDigest(params: {
   username: string;
   password: string;
   timeoutMs?: number;
+  keepAlive?: boolean;
 }): Promise<HttpDigestResponse> {
   const method = params.method || 'GET';
   const timeoutMs = params.timeoutMs || 2500;
+  const keepAlive = params.keepAlive ?? true;
+  const cacheKey = `${params.ip}:${params.port}:${params.username}`;
+
+  // Fast path: reuse cached Digest nonce so ISAPI frames take 1 RTT instead of 2!
+  const cached = digestCache.get(cacheKey);
+  if (cached && Date.now() - cached.updatedAt < 5 * 60 * 1000 && (params.username || params.password)) {
+    cached.nc += 1;
+    const ncHex = cached.nc.toString(16).padStart(8, '0');
+    const authHeader = buildDigestAuthHeader({
+      method,
+      uri: params.reqPath,
+      username: params.username,
+      password: params.password,
+      challenge: cached.challenge,
+      nc: ncHex,
+    });
+
+    const fastRes = await sendRawHttp({
+      ip: params.ip,
+      port: params.port,
+      reqPath: params.reqPath,
+      method,
+      headers: { Authorization: authHeader },
+      timeoutMs,
+      keepAlive,
+    });
+
+    if (fastRes.statusCode !== 401) {
+      return { ...fastRes, authUsed: 'digest' };
+    }
+
+    // Stale nonce: parse fresh challenge from 401 and immediately retry once
+    const freshAuthRaw = fastRes.headers['www-authenticate'];
+    const freshAuth = Array.isArray(freshAuthRaw) ? freshAuthRaw.join(', ') : String(freshAuthRaw || '');
+    const freshChallenge = parseDigestChallenge(freshAuth);
+    if (freshChallenge) {
+      digestCache.set(cacheKey, { challenge: freshChallenge, nc: 1, updatedAt: Date.now() });
+      const retryHeader = buildDigestAuthHeader({
+        method,
+        uri: params.reqPath,
+        username: params.username,
+        password: params.password,
+        challenge: freshChallenge,
+        nc: '00000001',
+      });
+      const retryRes = await sendRawHttp({
+        ip: params.ip,
+        port: params.port,
+        reqPath: params.reqPath,
+        method,
+        headers: { Authorization: retryHeader },
+        timeoutMs,
+        keepAlive,
+      });
+      return { ...retryRes, authUsed: 'digest' };
+    }
+
+    digestCache.delete(cacheKey);
+    return { ...fastRes, authUsed: 'digest' };
+  }
 
   const first = await sendRawHttp({
     ip: params.ip,
@@ -193,6 +299,7 @@ export async function httpRequestWithDigest(params: {
     reqPath: params.reqPath,
     method,
     timeoutMs,
+    keepAlive,
   });
 
   if (first.statusCode !== 401 || (!params.username && !params.password)) {
@@ -204,12 +311,14 @@ export async function httpRequestWithDigest(params: {
   const challenge = parseDigestChallenge(wwwAuth);
 
   if (challenge) {
+    digestCache.set(cacheKey, { challenge, nc: 1, updatedAt: Date.now() });
     const authHeader = buildDigestAuthHeader({
       method,
       uri: params.reqPath,
       username: params.username,
       password: params.password,
       challenge,
+      nc: '00000001',
     });
     const second = await sendRawHttp({
       ip: params.ip,
@@ -218,6 +327,7 @@ export async function httpRequestWithDigest(params: {
       method,
       headers: { Authorization: authHeader },
       timeoutMs,
+      keepAlive,
     });
     return { ...second, authUsed: 'digest' };
   }
@@ -231,6 +341,7 @@ export async function httpRequestWithDigest(params: {
     method,
     headers: { Authorization: `Basic ${basic}` },
     timeoutMs,
+    keepAlive,
   });
   return { ...second, authUsed: 'basic' };
 }
@@ -254,6 +365,122 @@ function extractXmlTag(xml: string, tag: string): string | undefined {
   return match?.[1]?.trim();
 }
 
+function normalizeCodecName(raw: string): 'H.264' | 'H.265' | 'MJPEG' | 'UNKNOWN' {
+  const u = (raw || '').toUpperCase();
+  if (u.includes('265') || u.includes('HEVC')) return 'H.265';
+  if (u.includes('264') || u.includes('AVC')) return 'H.264';
+  if (u.includes('MJPEG') || u.includes('JPEG')) return 'MJPEG';
+  return 'UNKNOWN';
+}
+
+export async function inspectHikvisionStreamingChannels(params: {
+  ip: string;
+  httpPort: number;
+  username: string;
+  password: string;
+  forceRefresh?: boolean;
+}): Promise<HikvisionStreamChannelProfile[]> {
+  const port = Number.isInteger(params.httpPort) && params.httpPort > 0 && params.httpPort <= 65535 ? params.httpPort : 80;
+  const cacheKey = `${params.ip}:${port}:${params.username}`;
+  const cached = channelProfileCache.get(cacheKey);
+  if (!params.forceRefresh && cached && Date.now() - cached.fetchedAt < 60_000) {
+    return cached.profiles;
+  }
+
+  const res = await httpRequestWithDigest({
+    ip: params.ip,
+    port,
+    reqPath: '/ISAPI/Streaming/channels',
+    username: params.username,
+    password: params.password,
+    timeoutMs: 2200,
+    keepAlive: true,
+  });
+
+  if (res.statusCode !== 200) {
+    channelProfileCache.set(cacheKey, { profiles: [], fetchedAt: Date.now() });
+    return [];
+  }
+
+  const xml = res.body.toString('utf8');
+  const blocks = xml.match(/<StreamingChannel\b[\s\S]*?<\/StreamingChannel>/gi) || [];
+  const profiles: HikvisionStreamChannelProfile[] = [];
+
+  for (const block of blocks) {
+    const idRaw = extractXmlTag(block, 'id');
+    const id = Number(idRaw);
+    if (!Number.isFinite(id) || id < 101) continue;
+
+    const streamType = id % 100;
+    if (streamType !== 1 && streamType !== 2) continue;
+    const channelNumber = Math.floor(id / 100);
+    if (channelNumber < 1 || channelNumber > 32) continue;
+
+    const rawCodec = extractXmlTag(block, 'videoCodecType') || '';
+    const width = Number(extractXmlTag(block, 'videoResolutionWidth')) || 0;
+    const height = Number(extractXmlTag(block, 'videoResolutionHeight')) || 0;
+    const rawFps = Number(extractXmlTag(block, 'maxFrameRate')) || 0;
+    // Hikvision encodes maxFrameRate as FPS * 100 (e.g. 2500 = 25 fps)
+    const maxFrameRate = rawFps > 100 ? Math.round(rawFps / 100) : rawFps;
+    const smartCodecRaw = (extractXmlTag(block, 'SmartCodec') || extractXmlTag(block, 'H265Plus') || '').toLowerCase();
+    const smartCodec = smartCodecRaw === 'true' || smartCodecRaw === '1' || /265\+|264\+/i.test(rawCodec);
+
+    profiles.push({
+      id,
+      channelNumber,
+      quality: streamType === 2 ? 'sub' : 'main',
+      codec: normalizeCodecName(rawCodec),
+      rawCodec,
+      width,
+      height,
+      maxFrameRate,
+      smartCodec,
+    });
+  }
+
+  channelProfileCache.set(cacheKey, { profiles, fetchedAt: Date.now() });
+  return profiles;
+}
+
+export async function probeOnvifHttpService(
+  ip: string,
+  httpPort: number
+): Promise<{ active: boolean; statusCode: number; detail: string }> {
+  const port = Number.isInteger(httpPort) && httpPort > 0 && httpPort <= 65535 ? httpPort : 80;
+  const soapBody = `<?xml version="1.0" encoding="utf-8"?>
+<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">
+  <s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+    <GetSystemDateAndTime xmlns="http://www.onvif.org/ver10/device/wsdl"/>
+  </s:Body>
+</s:Envelope>`;
+
+  const res = await sendRawHttp({
+    ip,
+    port,
+    reqPath: '/onvif/device_service',
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/soap+xml; charset=utf-8; action="http://www.onvif.org/ver10/device/wsdl/GetSystemDateAndTime"',
+    },
+    body: soapBody,
+    timeoutMs: 1600,
+    keepAlive: false,
+  });
+
+  const text = res.body.toString('utf8');
+  if (res.statusCode === 200 && /GetSystemDateAndTimeResponse|SystemDateAndTime|onvif/i.test(text)) {
+    return { active: true, statusCode: 200, detail: `ONVIF-сервис активен на порту ${port} (/onvif/device_service)` };
+  }
+  if (res.statusCode === 401) {
+    return { active: true, statusCode: 401, detail: `ONVIF-сервис активен на порту ${port} (требуется ONVIF-логин)` };
+  }
+  return {
+    active: false,
+    statusCode: res.statusCode,
+    detail: res.statusCode > 0 ? `ONVIF не активен (HTTP ${res.statusCode})` : res.error || 'ONVIF не отвечает',
+  };
+}
+
 export async function probeHikvisionIsapi(
   ip: string,
   httpPort: number,
@@ -268,6 +495,7 @@ export async function probeHikvisionIsapi(
     username,
     password,
     timeoutMs: 2500,
+    keepAlive: true,
   });
 
   if (infoRes.statusCode === 401) {
@@ -306,6 +534,7 @@ export async function probeHikvisionIsapi(
     username,
     password,
     timeoutMs: 2000,
+    keepAlive: true,
   });
 
   if (inputsRes.statusCode === 200) {
@@ -317,21 +546,15 @@ export async function probeHikvisionIsapi(
   }
 
   if (!channelCount) {
-    const streamChRes = await httpRequestWithDigest({
+    const profiles = await inspectHikvisionStreamingChannels({
       ip,
-      port,
-      reqPath: '/ISAPI/Streaming/channels',
+      httpPort: port,
       username,
       password,
-      timeoutMs: 2000,
     });
-    if (streamChRes.statusCode === 200) {
-      const streamXml = streamChRes.body.toString('utf8');
-      const ids = Array.from(streamXml.matchAll(/<id>(\d{3,4})<\/id>/gi)).map((m) => Number(m[1]));
-      const uniqueCh = new Set(ids.map((id) => Math.floor(id / 100)).filter((ch) => ch >= 1 && ch <= 32));
-      if (uniqueCh.size > 0) {
-        channelCount = uniqueCh.size;
-      }
+    const uniqueCh = new Set(profiles.map((p) => p.channelNumber));
+    if (uniqueCh.size > 0) {
+      channelCount = uniqueCh.size;
     }
   }
 
@@ -367,11 +590,17 @@ export async function fetchHikvisionIsapiPicture(params: {
   const primaryId = `${ch}0${params.quality === 'sub' ? '2' : '1'}`;
   const fallbackId = `${ch}0${params.quality === 'sub' ? '1' : '2'}`;
 
-  const paths = [
+  const pathCacheKey = `${params.ip}:${port}:${ch}:${params.quality}`;
+  const cachedPath = picturePathCache.get(pathCacheKey);
+
+  const defaultPaths = [
     `/ISAPI/Streaming/channels/${primaryId}/picture`,
     `/ISAPI/Streaming/channels/${fallbackId}/picture`,
     `/ISAPI/Streaming/channels/${ch}/picture`,
   ];
+  const paths = cachedPath
+    ? [cachedPath, ...defaultPaths.filter((p) => p !== cachedPath)]
+    : defaultPaths;
 
   let lastStatus = 0;
   let lastError = 'Не удалось получить кадр ISAPI';
@@ -383,11 +612,13 @@ export async function fetchHikvisionIsapiPicture(params: {
       reqPath,
       username: params.username,
       password: params.password,
-      timeoutMs: params.timeoutMs || 2500,
+      timeoutMs: params.timeoutMs || 2200,
+      keepAlive: true,
     });
     lastStatus = res.statusCode;
 
     if (res.statusCode === 200 && isValidJpegBuffer(res.body)) {
+      picturePathCache.set(pathCacheKey, reqPath);
       return { ok: true, buffer: res.body, statusCode: 200, pathUsed: reqPath };
     }
     if (res.statusCode === 401) {

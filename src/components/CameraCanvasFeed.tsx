@@ -1,5 +1,5 @@
 import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
-import { Loader2, RefreshCw, VideoOff, Zap } from 'lucide-react';
+import { AlertTriangle, Loader2, RefreshCw, VideoOff, Zap } from 'lucide-react';
 import type { Camera, StreamTransportMode } from '../types/nvr';
 import { nvrStreamClient, type LiveStreamStatus } from '../utils/streamClient';
 
@@ -41,10 +41,14 @@ function formatClock(playbackMode: boolean, playbackDate?: string, playbackMinut
   return `${y}-${mo}-${d} ${hh}:${mm}:${ss}`;
 }
 
-function formatTransportBadge(transport: LiveStreamStatus['transport']): string {
+function formatTransportBadge(transport: LiveStreamStatus['transport'], sourceCodec?: string): string {
   switch (transport) {
-    case 'rtsp_tcp':
-      return 'RTSP TCP';
+    case 'rtsp_h264':
+      return 'RTSP H.264';
+    case 'rtsp_h265':
+      return 'RTSP H.265';
+    case 'rtsp_transcode':
+      return sourceCodec === 'H.265' ? 'H.265→264' : 'RTSP H.264*';
     case 'rtsp_udp':
       return 'RTSP UDP';
     case 'isapi_http':
@@ -52,6 +56,20 @@ function formatTransportBadge(transport: LiveStreamStatus['transport']): string 
     default:
       return 'RTSP';
   }
+}
+
+export function formatBitrate(kbps: number): string {
+  if (!kbps || kbps <= 0) return '';
+  if (kbps >= 1000) {
+    return `${(kbps / 1000).toFixed(1)} Мбит/с`;
+  }
+  return `${Math.round(kbps)} Кбит/с`;
+}
+
+function fpsColorClass(fps: number): string {
+  if (fps >= 15) return 'text-[#4ADE80]';
+  if (fps >= 6) return 'text-[#FBBF24]';
+  return 'text-[#F87171]';
 }
 
 export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedProps>(function CameraCanvasFeed(
@@ -71,8 +89,17 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
   ref
 ) {
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
   const objectUrlRef = useRef<string | null>(null);
+
+  const [renderMode, setRenderMode] = useState<'none' | 'mse' | 'jpeg'>('none');
   const [frameUrl, setFrameUrl] = useState<string | null>(null);
+  const [mseHasVideo, setMseHasVideo] = useState(false);
+
+  const [liveFps, setLiveFps] = useState<number>(0);
+  const [liveBitrateKbps, setLiveBitrateKbps] = useState<number>(0);
+  const [resolution, setResolution] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+
   const [streamStatus, setStreamStatus] = useState<LiveStreamStatus>({
     cameraId: camera.id,
     quality: forceMainStream ? 'main' : camera.streamQuality,
@@ -83,7 +110,10 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
   const [clockText, setClockText] = useState(() => formatClock(playbackMode, playbackDate, playbackMinute));
 
   const effectiveQuality = forceMainStream ? 'main' : camera.streamQuality;
+  const statusRef = useRef<LiveStreamStatus>(streamStatus);
+  statusRef.current = streamStatus;
 
+  // Live clock
   useEffect(() => {
     setClockText(formatClock(playbackMode, playbackDate, playbackMinute));
     if (playbackMode) return;
@@ -93,46 +123,317 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
     return () => window.clearInterval(id);
   }, [playbackMode, playbackDate, playbackMinute]);
 
-  // Subscribe to multiplexed WebSocket stream (1 single WS for all 1..16 tiles!)
+  // Subscribe to multiplexed WebSocket stream (supports BOTH 0x02 fMP4 MSE and 0x01 Turbo JPEG)
   useEffect(() => {
+    let disposed = false;
+
+    // Client-side exact telemetry counters
+    let bytesWindow = 0;
+    let jpegFramesWindow = 0;
+    let lastDecodedVideoFrames = 0;
+    let lastMetricTick = Date.now();
+
+    // MSE state scoped to this subscription
+    let mediaSource: MediaSource | null = null;
+    let mediaSourceUrl: string | null = null;
+    let sourceBuffer: SourceBuffer | null = null;
+    let mp4Queue: Uint8Array[] = [];
+    let currentMimeCodec = 'video/mp4; codecs="avc1.42E01E"';
+
+    const cleanupMse = () => {
+      mp4Queue = [];
+      sourceBuffer = null;
+      if (mediaSource) {
+        try {
+          if (mediaSource.readyState === 'open') {
+            mediaSource.endOfStream();
+          }
+        } catch {
+          // ignore
+        }
+        mediaSource = null;
+      }
+      if (mediaSourceUrl) {
+        URL.revokeObjectURL(mediaSourceUrl);
+        mediaSourceUrl = null;
+      }
+      if (videoRef.current) {
+        videoRef.current.removeAttribute('src');
+        videoRef.current.load();
+      }
+      setMseHasVideo(false);
+    };
+
+    const flushMp4Queue = () => {
+      if (disposed || !sourceBuffer || sourceBuffer.updating || mp4Queue.length === 0) return;
+      if (!mediaSource || mediaSource.readyState !== 'open') return;
+
+      const next = mp4Queue.shift();
+      if (!next) return;
+      try {
+        sourceBuffer.appendBuffer(next as unknown as BufferSource);
+      } catch (err) {
+        const name = (err as DOMException)?.name || '';
+        if (name === 'QuotaExceededError') {
+          // Evict old buffered video and retry next chunk
+          try {
+            const vid = videoRef.current;
+            if (vid && sourceBuffer.buffered.length > 0) {
+              const start = sourceBuffer.buffered.start(0);
+              const end = Math.max(start + 0.5, vid.currentTime - 1);
+              if (end > start && !sourceBuffer.updating) {
+                sourceBuffer.remove(start, end);
+              }
+            }
+          } catch {
+            // ignore
+          }
+        } else {
+          // Unrecoverable MSE buffer error -> request fresh stream
+          cleanupMse();
+          nvrStreamClient.restart(camera.id, effectiveQuality);
+        }
+      }
+    };
+
+    const initMsePipeline = (mimeCandidate: string, initChunk: Uint8Array) => {
+      cleanupMse();
+      if (typeof MediaSource === 'undefined') return;
+
+      const candidates = [
+        mimeCandidate,
+        'video/mp4; codecs="avc1.42E01E"',
+        'video/mp4; codecs="avc1.640028"',
+        'video/mp4; codecs="avc1.4D401F"',
+      ].filter(Boolean);
+
+      const chosenMime = candidates.find((m) => {
+        try {
+          return MediaSource.isTypeSupported(m);
+        } catch {
+          return false;
+        }
+      });
+
+      if (!chosenMime) return;
+      currentMimeCodec = chosenMime;
+
+      const ms = new MediaSource();
+      mediaSource = ms;
+      mediaSourceUrl = URL.createObjectURL(ms);
+      mp4Queue = [initChunk];
+
+      setRenderMode('mse');
+      if (objectUrlRef.current) {
+        URL.revokeObjectURL(objectUrlRef.current);
+        objectUrlRef.current = null;
+        setFrameUrl(null);
+      }
+
+      const attachToVideo = () => {
+        const vid = videoRef.current;
+        if (!vid || disposed || mediaSource !== ms) return;
+        vid.src = mediaSourceUrl!;
+        vid.muted = true;
+        vid.play().catch(() => {});
+      };
+
+      ms.addEventListener(
+        'sourceopen',
+        () => {
+          if (disposed || mediaSource !== ms) return;
+          try {
+            const sb = ms.addSourceBuffer(currentMimeCodec);
+            sb.mode = 'segments';
+            sourceBuffer = sb;
+            sb.addEventListener('updateend', () => {
+              if (disposed) return;
+              const vid = videoRef.current;
+              if (vid && vid.readyState >= 2 && vid.paused) {
+                vid.play().catch(() => {});
+              }
+              flushMp4Queue();
+            });
+            sb.addEventListener('error', () => {
+              if (!disposed) {
+                cleanupMse();
+              }
+            });
+            flushMp4Queue();
+          } catch {
+            cleanupMse();
+          }
+        },
+        { once: true }
+      );
+
+      // Attach on next microtask so <video> is mounted if mode just switched to 'mse'
+      window.setTimeout(attachToVideo, 0);
+    };
+
+    // 1-second telemetry & MSE live-edge maintenance ticker
+    const maintenanceInterval = window.setInterval(() => {
+      if (disposed) return;
+      const now = Date.now();
+      const elapsedSec = Math.max(0.25, (now - lastMetricTick) / 1000);
+      const clientKbps = Math.round((bytesWindow * 8) / (elapsedSec * 1000));
+      let measuredFps = 0;
+
+      const vid = videoRef.current;
+      if (vid && mediaSource && vid.readyState >= 2) {
+        // Measure exact real GPU-decoded video FPS
+        const q = typeof vid.getVideoPlaybackQuality === 'function' ? vid.getVideoPlaybackQuality() : null;
+        if (q) {
+          const deltaFrames = Math.max(0, q.totalVideoFrames - lastDecodedVideoFrames);
+          lastDecodedVideoFrames = q.totalVideoFrames;
+          measuredFps = Math.round((deltaFrames / elapsedSec) * 10) / 10;
+        }
+        if (vid.videoWidth > 0 && vid.videoHeight > 0) {
+          setResolution((prev) =>
+            prev.w === vid.videoWidth && prev.h === vid.videoHeight
+              ? prev
+              : { w: vid.videoWidth, h: vid.videoHeight }
+          );
+          setMseHasVideo(true);
+        }
+
+        // Keep latency tight (< 0.6s behind live edge) and evict old buffer to keep RAM flat
+        if (vid.buffered.length > 0) {
+          const bufStart = vid.buffered.start(0);
+          const bufEnd = vid.buffered.end(vid.buffered.length - 1);
+          const lag = bufEnd - vid.currentTime;
+          if (lag > 0.75) {
+            try {
+              vid.currentTime = Math.max(bufStart, bufEnd - 0.14);
+            } catch {
+              // ignore
+            }
+          }
+          if (sourceBuffer && !sourceBuffer.updating && vid.currentTime - bufStart > 12) {
+            try {
+              sourceBuffer.remove(bufStart, vid.currentTime - 4);
+            } catch {
+              // ignore
+            }
+          }
+        }
+        if (vid.paused) {
+          vid.play().catch(() => {});
+        }
+      } else if (jpegFramesWindow > 0) {
+        measuredFps = Math.round((jpegFramesWindow / elapsedSec) * 10) / 10;
+        const img = imgRef.current;
+        if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
+          setResolution((prev) =>
+            prev.w === img.naturalWidth && prev.h === img.naturalHeight
+              ? prev
+              : { w: img.naturalWidth, h: img.naturalHeight }
+          );
+        }
+      }
+
+      const effectiveKbps = clientKbps > 0 ? clientKbps : statusRef.current.bitrateKbps || 0;
+      const effectiveFps = measuredFps > 0 ? measuredFps : statusRef.current.fps || 0;
+
+      if (statusRef.current.state === 'live') {
+        setLiveBitrateKbps(effectiveKbps);
+        setLiveFps(effectiveFps);
+        nvrStreamClient.reportClientMetrics(camera.id, effectiveQuality, effectiveFps, effectiveKbps);
+      }
+
+      bytesWindow = 0;
+      jpegFramesWindow = 0;
+      lastMetricTick = now;
+    }, 1000);
+
     const unsubscribe = nvrStreamClient.subscribe(camera.id, effectiveQuality, {
-      onFrame: (jpegBlob) => {
+      onJpegFrame: (jpegBlob, byteLength) => {
+        if (disposed) return;
+        bytesWindow += byteLength;
+        jpegFramesWindow += 1;
+        if (mediaSource) {
+          cleanupMse();
+        }
+        setRenderMode('jpeg');
         const nextUrl = URL.createObjectURL(jpegBlob);
         const prevUrl = objectUrlRef.current;
         objectUrlRef.current = nextUrl;
         setFrameUrl(nextUrl);
         if (prevUrl) {
-          // Revoke previous frame after browser paints the new one
           window.setTimeout(() => URL.revokeObjectURL(prevUrl), 250);
         }
       },
+      onMp4Chunk: (chunk, isInit, byteLength) => {
+        if (disposed) return;
+        bytesWindow += byteLength;
+        if (isInit) {
+          const mime = statusRef.current.mimeCodec || 'video/mp4; codecs="avc1.42E01E"';
+          initMsePipeline(mime, chunk);
+          return;
+        }
+        if (!mediaSource) return;
+        // Keep queue bounded so hidden/throttled tabs never build up lag
+        if (mp4Queue.length > 10) {
+          mp4Queue.splice(0, mp4Queue.length - 4);
+        }
+        mp4Queue.push(chunk);
+        flushMp4Queue();
+      },
       onStatus: (status) => {
+        if (disposed) return;
         setStreamStatus(status);
+        if (status.width && status.height) {
+          setResolution((prev) =>
+            prev.w > 0 && prev.h > 0 ? prev : { w: status.width!, h: status.height! }
+          );
+        }
+        if (status.state !== 'live') {
+          setLiveFps(0);
+          setLiveBitrateKbps(0);
+        }
       },
     });
 
     return () => {
+      disposed = true;
+      window.clearInterval(maintenanceInterval);
       unsubscribe();
+      cleanupMse();
       if (objectUrlRef.current) {
         URL.revokeObjectURL(objectUrlRef.current);
         objectUrlRef.current = null;
       }
       setFrameUrl(null);
+      setRenderMode('none');
+      setLiveFps(0);
+      setLiveBitrateKbps(0);
     };
   }, [camera.id, effectiveQuality, camera.streamTransport]);
 
   useImperativeHandle(ref, () => ({
     captureSnapshot: () => {
-      const img = imgRef.current;
-      if (!img || !frameUrl || img.naturalWidth === 0) return null;
       try {
-        const canvas = document.createElement('canvas');
-        canvas.width = img.naturalWidth || 1280;
-        canvas.height = img.naturalHeight || 720;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return null;
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        return canvas.toDataURL('image/png');
+        const vid = videoRef.current;
+        if (renderMode === 'mse' && vid && vid.videoWidth > 0 && vid.videoHeight > 0) {
+          const canvas = document.createElement('canvas');
+          canvas.width = vid.videoWidth;
+          canvas.height = vid.videoHeight;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return null;
+          ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
+          return canvas.toDataURL('image/png');
+        }
+        const img = imgRef.current;
+        if (img && frameUrl && img.naturalWidth > 0) {
+          const canvas = document.createElement('canvas');
+          canvas.width = img.naturalWidth || 1280;
+          canvas.height = img.naturalHeight || 720;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return null;
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          return canvas.toDataURL('image/png');
+        }
+        return null;
       } catch {
         return null;
       }
@@ -143,9 +444,36 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
   const tx = -(camera.ptz.pan / 100) * ((zoom - 1) * 30);
   const ty = (camera.ptz.tilt / 100) * ((zoom - 1) * 30);
 
+  const hasLiveVisual = (renderMode === 'mse' && mseHasVideo) || (renderMode === 'jpeg' && Boolean(frameUrl));
+  const displayedFps = liveFps || streamStatus.fps || 0;
+  const displayedBitrate = formatBitrate(liveBitrateKbps || streamStatus.bitrateKbps || 0);
+  const resText = resolution.w > 0 && resolution.h > 0 ? `${resolution.w}×${resolution.h}` : '';
+
   return (
     <div className={`relative w-full h-full bg-[#090C11] overflow-hidden ${className}`}>
-      {frameUrl ? (
+      {/* Hardware-accelerated native H.264 / H.265 MSE Video Player */}
+      <video
+        ref={videoRef}
+        autoPlay
+        muted
+        playsInline
+        onLoadedData={() => {
+          const v = videoRef.current;
+          if (v && v.videoWidth > 0) {
+            setResolution({ w: v.videoWidth, h: v.videoHeight });
+            setMseHasVideo(true);
+          }
+        }}
+        style={{
+          transform: `scale(${zoom}) translate(${tx}%, ${ty}%)`,
+        }}
+        className={`w-full h-full object-cover transition-transform duration-150 ${
+          renderMode === 'mse' ? 'block' : 'hidden'
+        } ${camera.irNightMode ? 'grayscale contrast-125' : ''}`}
+      />
+
+      {/* Fallback Turbo ISAPI / JPEG Image Renderer */}
+      {renderMode === 'jpeg' && frameUrl && (
         <img
           ref={imgRef}
           src={frameUrl}
@@ -157,12 +485,15 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
             camera.irNightMode ? 'grayscale contrast-125' : ''
           }`}
         />
-      ) : (
-        <div className="w-full h-full flex flex-col items-center justify-center p-3 text-center bg-[#0D1118]">
-          {streamStatus.state === 'connecting' ? (
-            <Loader2 className="w-5 h-5 text-[#60A5FA] animate-spin mb-2" />
-          ) : (
+      )}
+
+      {/* Connecting / Error Overlay */}
+      {!hasLiveVisual && (
+        <div className="absolute inset-0 flex flex-col items-center justify-center p-3 text-center bg-[#0D1118]">
+          {streamStatus.state === 'error' ? (
             <VideoOff className="w-5 h-5 text-[#EF4444] mb-2" />
+          ) : (
+            <Loader2 className="w-5 h-5 text-[#60A5FA] animate-spin mb-2" />
           )}
 
           <p className="text-xs font-semibold text-[#E2E8F0] truncate max-w-full">{camera.name}</p>
@@ -224,31 +555,69 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
         </div>
       )}
 
-      {/* Crisp OSD Top & Bottom Scrims */}
+      {/* Always-Visible Crisp OSD Telemetry (FPS, Bitrate, Resolution, Protocol on EVERY grid & Fullscreen!) */}
       {showOsd && (
         <>
-          <div className="pointer-events-none absolute inset-x-0 top-0 px-3 py-1.5 bg-gradient-to-b from-black/85 via-black/40 to-transparent flex items-center justify-between gap-2 text-[11px]">
+          <div
+            className={`pointer-events-none absolute inset-x-0 top-0 bg-gradient-to-b from-black/85 via-black/45 to-transparent flex items-center justify-between gap-2 ${
+              compact ? 'px-2 py-1 text-[10px]' : 'px-3 py-1.5 text-[11px]'
+            }`}
+          >
             <span className="font-semibold text-white truncate">{camera.name}</span>
             <span className="font-mono tabular-nums text-[#E2E8F0] shrink-0">{clockText}</span>
           </div>
-          <div className="pointer-events-none absolute inset-x-0 bottom-0 px-3 py-1.5 bg-gradient-to-t from-black/85 via-black/40 to-transparent flex items-center justify-between gap-2 text-[10px] font-mono tabular-nums">
-            <span className="text-[#CBD5E1] truncate">
-              {camera.ip} · {formatTransportBadge(streamStatus.transport)}
-              {!compact
-                ? ` · ${effectiveQuality === 'sub' ? 'Доп. поток' : 'Основной'}${
-                    streamStatus.fps ? ` · ${streamStatus.fps} fps` : ''
-                  }`
-                : ''}
-            </span>
-            {playbackMode ? (
-              <span className="text-[#60A5FA] font-semibold shrink-0">АРХИВ {playbackSpeed}x</span>
-            ) : frameUrl ? (
-              <span className="text-[#16A34A] font-semibold shrink-0">LIVE</span>
-            ) : streamStatus.state === 'error' ? (
-              <span className="text-[#EF4444] font-semibold shrink-0">ERR</span>
-            ) : (
-              <span className="text-[#F59E0B] font-semibold shrink-0">SYNC</span>
-            )}
+
+          <div
+            className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/55 to-transparent flex items-center justify-between gap-1.5 font-mono tabular-nums ${
+              compact ? 'px-2 py-1 text-[9.5px]' : 'px-3 py-1.5 text-[10.5px]'
+            }`}
+          >
+            <div className="pointer-events-none flex items-center gap-1.5 min-w-0 truncate text-[#CBD5E1]">
+              <span className="text-[#93C5FD] font-semibold shrink-0">
+                {formatTransportBadge(streamStatus.transport, streamStatus.sourceCodec)}
+              </span>
+
+              {displayedFps > 0 && (
+                <span className={`font-bold shrink-0 ${fpsColorClass(displayedFps)}`}>
+                  {displayedFps} fps
+                </span>
+              )}
+
+              {displayedBitrate && (
+                <span className="text-[#E2E8F0] shrink-0">{displayedBitrate}</span>
+              )}
+
+              {!compact && resText && (
+                <span className="text-[#94A3B8] shrink-0">{resText}</span>
+              )}
+
+              {!compact && (
+                <span className="text-[#64748B] truncate">
+                  {effectiveQuality === 'sub' ? 'Доп.' : 'Осн.'}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              {streamStatus.fallbackReason && (
+                <span
+                  title={streamStatus.fallbackReason}
+                  className="inline-flex items-center text-[#FBBF24] cursor-help"
+                >
+                  <AlertTriangle className="w-3 h-3" />
+                </span>
+              )}
+
+              {playbackMode ? (
+                <span className="text-[#60A5FA] font-semibold">АРХИВ {playbackSpeed}x</span>
+              ) : hasLiveVisual ? (
+                <span className="text-[#4ADE80] font-semibold">LIVE</span>
+              ) : streamStatus.state === 'error' ? (
+                <span className="text-[#EF4444] font-semibold">ERR</span>
+              ) : (
+                <span className="text-[#F59E0B] font-semibold">SYNC</span>
+              )}
+            </div>
           </div>
         </>
       )}

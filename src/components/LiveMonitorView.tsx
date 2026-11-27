@@ -1,5 +1,7 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
+  AlertTriangle,
   Camera as CameraIcon,
   ChevronDown,
   ChevronLeft,
@@ -21,6 +23,7 @@ import {
   Plus,
   Radar,
   Radio,
+  RefreshCw,
   Search,
   Trash2,
   Volume2,
@@ -33,13 +36,16 @@ import {
   Scan,
 } from 'lucide-react';
 import type { Camera, GridLayoutId, ScreenWorkspace, StreamTransportMode } from '../types/nvr';
-import { CameraCanvasFeed, type CameraFeedHandle } from './CameraCanvasFeed';
+import { CameraCanvasFeed, formatBitrate, type CameraFeedHandle } from './CameraCanvasFeed';
 import { nvrAudio } from '../utils/audioSynth';
+import { nvrStreamClient, type AggregateStreamStats } from '../utils/streamClient';
 
 interface LiveMonitorViewProps {
   cameras: Camera[];
   screens: ScreenWorkspace[];
   activeScreenId: string;
+  isMonitorFullscreen?: boolean;
+  onToggleMonitorFullscreen?: (next?: boolean) => void;
   onSelectScreen: (id: string) => void;
   onUpdateScreens: (screens: ScreenWorkspace[]) => void;
   onUpdateCamera: (id: string, patch: Partial<Camera>) => void;
@@ -87,6 +93,8 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   cameras,
   screens,
   activeScreenId,
+  isMonitorFullscreen = false,
+  onToggleMonitorFullscreen,
   onSelectScreen,
   onUpdateScreens,
   onUpdateCamera,
@@ -106,8 +114,45 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   const [talkbackCameraId, setTalkbackCameraId] = useState<string | null>(null);
   const [dragCameraId, setDragCameraId] = useState<string | null>(null);
   const [newPresetName, setNewPresetName] = useState('');
+  const [fsOverlayVisible, setFsOverlayVisible] = useState(true);
+  const [aggStats, setAggStats] = useState<AggregateStreamStats>({
+    totalBitrateKbps: 0,
+    liveCount: 0,
+    totalSubscribed: 0,
+    avgFps: 0,
+    isapiFallbackCount: 0,
+    fallbackReason: null,
+    hevcTip: null,
+  });
 
   const feedRefs = useRef<Record<string, CameraFeedHandle | null>>({});
+  const fsHideTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return nvrStreamClient.subscribeAggregateStats(setAggStats);
+  }, []);
+
+  // Auto-hide floating fullscreen controls after 3s of mouse inactivity
+  useEffect(() => {
+    if (!isMonitorFullscreen) {
+      if (fsHideTimerRef.current) window.clearTimeout(fsHideTimerRef.current);
+      setFsOverlayVisible(true);
+      return;
+    }
+    const showBar = () => {
+      setFsOverlayVisible(true);
+      if (fsHideTimerRef.current) window.clearTimeout(fsHideTimerRef.current);
+      fsHideTimerRef.current = window.setTimeout(() => {
+        setFsOverlayVisible(false);
+      }, 3000);
+    };
+    showBar();
+    window.addEventListener('mousemove', showBar);
+    return () => {
+      window.removeEventListener('mousemove', showBar);
+      if (fsHideTimerRef.current) window.clearTimeout(fsHideTimerRef.current);
+    };
+  }, [isMonitorFullscreen]);
 
   const activeScreen = useMemo(
     () => screens.find((s) => s.id === activeScreenId) || screens[0],
@@ -299,9 +344,9 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
 
     return (
       <div
-        className={`grid gap-1.5 flex-1 min-h-0 ${
-          isSolo ? 'grid-cols-1 grid-rows-1' : getGridClasses(screen.layout)
-        }`}
+        className={`grid flex-1 min-h-0 ${
+          isMonitorFullscreen ? 'gap-0.5' : 'gap-1.5'
+        } ${isSolo ? 'grid-cols-1 grid-rows-1' : getGridClasses(screen.layout)}`}
       >
         {slotsToRender.map((camId, slotIdx) => {
           const cam = camId ? cameraMap.get(camId) || null : null;
@@ -506,9 +551,10 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   };
 
   return (
-    <div className="flex flex-1 min-h-0 overflow-hidden bg-[#0A0D12]">
-      {/* Left Sidebar (268px) — Camera Tree, Multi-Screen Selector, Active PTZ Controls */}
-      <aside className="w-[268px] shrink-0 bg-[#11161F] border-r border-[#222C3D] flex flex-col min-h-0">
+    <div className="relative flex flex-1 min-h-0 overflow-hidden bg-[#0A0D12]">
+      {/* Left Sidebar (268px) — hidden in Monitor Fullscreen */}
+      {!isMonitorFullscreen && (
+        <aside className="w-[268px] shrink-0 bg-[#11161F] border-r border-[#222C3D] flex flex-col min-h-0">
         {/* Multi-screen workspace selector */}
         <div className="p-3 border-b border-[#222C3D]">
           <div className="flex items-center justify-between mb-2">
@@ -872,19 +918,19 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
             </div>
           </div>
         )}
-      </aside>
+        </aside>
+      )}
 
       {/* Main Live Grid Viewport */}
-      <main className="flex-1 flex flex-col min-w-0 min-h-0">
-        {/* Grid & Screen Control Toolbar */}
-        <div className="h-12 shrink-0 bg-[#11161F] border-b border-[#222C3D] px-4 flex items-center justify-between gap-4 overflow-x-auto">
-          {/* Left: Flexible grid selector + step +/- */}
-          <div className="flex items-center gap-2 shrink-0">
-            <span className="text-xs text-[#94A3B8] flex items-center gap-1.5 whitespace-nowrap shrink-0">
-              <Grid2x2 className="w-3.5 h-3.5" />
-              Сетка:
-            </span>
-            <div className="flex items-center gap-0.5 p-0.5 bg-[#0A0D12] border border-[#222C3D] rounded-md">
+      <main className="relative flex-1 flex flex-col min-w-0 min-h-0">
+        {/* Auto-hiding Floating Control Bar in Monitor Fullscreen */}
+        {isMonitorFullscreen && (
+          <div
+            className={`fixed top-3 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#0D121A]/90 backdrop-blur-md border border-[#263246] shadow-2xl transition-opacity duration-200 ${
+              fsOverlayVisible ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+            }`}
+          >
+            <div className="flex items-center gap-0.5 p-0.5 bg-[#0A0D12] border border-[#222C3D] rounded">
               {LAYOUT_STEPS.map((layout) => {
                 const isActive = !soloCameraId && activeScreen.layout === layout;
                 return (
@@ -892,7 +938,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                     key={layout}
                     type="button"
                     onClick={() => handleSetLayout(layout)}
-                    className={`px-2.5 py-1 text-xs font-mono tabular-nums rounded transition-colors whitespace-nowrap shrink-0 ${
+                    className={`px-2 py-0.5 text-[11px] font-mono tabular-nums rounded transition-colors ${
                       isActive
                         ? 'bg-[#2563EB] text-white font-semibold'
                         : 'text-[#94A3B8] hover:text-white hover:bg-[#171E2B]'
@@ -904,80 +950,205 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
               })}
             </div>
 
-            <div className="flex items-center gap-1 ml-1">
-              <button
-                type="button"
-                title="Уменьшить число камер в сетке"
-                onClick={() => handleStepLayout(-1)}
-                className="p-1.5 bg-[#171E2B] hover:bg-[#222E42] border border-[#263246] rounded text-[#CBD5E1] hover:text-white"
-              >
-                <Minus className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                title="Нарастить число камер в сетке"
-                onClick={() => handleStepLayout(1)}
-                className="p-1.5 bg-[#171E2B] hover:bg-[#222E42] border border-[#263246] rounded text-[#CBD5E1] hover:text-white"
-              >
-                <Plus className="w-3.5 h-3.5" />
-              </button>
-            </div>
-
             {soloCameraId && (
               <button
                 type="button"
                 onClick={() => setSoloCameraId(null)}
-                className="ml-2 px-2.5 py-1 text-xs font-medium bg-[#1E3A8A]/40 border border-[#2563EB]/60 text-[#93C5FD] hover:text-white rounded whitespace-nowrap shrink-0"
+                className="px-2 py-1 text-[11px] font-medium bg-[#1E3A8A]/50 border border-[#2563EB]/60 text-[#93C5FD] hover:text-white rounded whitespace-nowrap"
               >
-                Вернуться к сетке ({activeScreen.layout})
+                Сетка ({activeScreen.layout})
               </button>
             )}
-          </div>
 
-          {/* Right: OSD, Motion zones, Multi-monitor detach */}
-          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => setShowOsd((v) => !v)}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
+              className={`px-2 py-1 text-[11px] font-medium rounded border transition-colors ${
                 showOsd
                   ? 'bg-[#171E2B] border-[#334155] text-white'
                   : 'bg-transparent border-[#222C3D] text-[#94A3B8] hover:text-white'
               }`}
             >
-              <Eye className="w-3.5 h-3.5" />
               OSD
             </button>
 
-            <button
-              type="button"
-              onClick={() => setShowMotionZones((v) => !v)}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
-                showMotionZones
-                  ? 'bg-[#1E3A8A]/40 border-[#2563EB] text-[#93C5FD]'
-                  : 'bg-transparent border-[#222C3D] text-[#94A3B8] hover:text-white'
-              }`}
-            >
-              <Scan className="w-3.5 h-3.5" />
-              Зоны движения
-            </button>
+            <div className="flex items-center gap-1.5 px-2 py-1 rounded bg-[#0A0D12] border border-[#1E2736] text-[11px] font-mono tabular-nums text-[#CBD5E1] whitespace-nowrap">
+              <Activity className="w-3 h-3 text-[#4ADE80]" />
+              <span>{formatBitrate(aggStats.totalBitrateKbps) || '0 Кбит/с'}</span>
+              {aggStats.avgFps > 0 && <span className="text-[#4ADE80]">· {aggStats.avgFps} fps</span>}
+              <span className="text-[#94A3B8]">
+                · {aggStats.liveCount}/{aggStats.totalSubscribed}
+              </span>
+            </div>
 
             <button
               type="button"
-              onClick={() => handleDetachToMonitor(secondaryScreen || activeScreen)}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
-                dualScreenMode
-                  ? 'bg-[#2563EB] border-[#2563EB] text-white'
-                  : 'bg-[#171E2B] border-[#263246] text-[#E2E8F0] hover:bg-[#1F2A3C]'
-              }`}
+              onClick={() => onToggleMonitorFullscreen?.(false)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded whitespace-nowrap"
             >
-              <Columns2 className="w-3.5 h-3.5" />
-              {dualScreenMode ? '2 экрана активны' : 'На 2-й монитор'}
+              <Minimize2 className="w-3.5 h-3.5" />
+              Выйти (Esc)
             </button>
           </div>
-        </div>
+        )}
 
-        {/* Video Grid Area (Single Screen, Dual-Monitor Split, or Clean Empty State) */}
+        {/* Regular Grid & Screen Control Toolbar (hidden in Fullscreen) */}
+        {!isMonitorFullscreen && (
+          <div className="h-12 shrink-0 bg-[#11161F] border-b border-[#222C3D] px-4 flex items-center justify-between gap-3 overflow-x-auto">
+            {/* Left: Flexible grid selector + step +/- */}
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="text-xs text-[#94A3B8] flex items-center gap-1.5 whitespace-nowrap shrink-0">
+                <Grid2x2 className="w-3.5 h-3.5" />
+                Сетка:
+              </span>
+              <div className="flex items-center gap-0.5 p-0.5 bg-[#0A0D12] border border-[#222C3D] rounded-md">
+                {LAYOUT_STEPS.map((layout) => {
+                  const isActive = !soloCameraId && activeScreen.layout === layout;
+                  return (
+                    <button
+                      key={layout}
+                      type="button"
+                      onClick={() => handleSetLayout(layout)}
+                      className={`px-2.5 py-1 text-xs font-mono tabular-nums rounded transition-colors whitespace-nowrap shrink-0 ${
+                        isActive
+                          ? 'bg-[#2563EB] text-white font-semibold'
+                          : 'text-[#94A3B8] hover:text-white hover:bg-[#171E2B]'
+                      }`}
+                    >
+                      {layout}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center gap-1 ml-1">
+                <button
+                  type="button"
+                  title="Уменьшить число камер в сетке"
+                  onClick={() => handleStepLayout(-1)}
+                  className="p-1.5 bg-[#171E2B] hover:bg-[#222E42] border border-[#263246] rounded text-[#CBD5E1] hover:text-white"
+                >
+                  <Minus className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  title="Нарастить число камер в сетке"
+                  onClick={() => handleStepLayout(1)}
+                  className="p-1.5 bg-[#171E2B] hover:bg-[#222E42] border border-[#263246] rounded text-[#CBD5E1] hover:text-white"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              {soloCameraId && (
+                <button
+                  type="button"
+                  onClick={() => setSoloCameraId(null)}
+                  className="ml-2 px-2.5 py-1 text-xs font-medium bg-[#1E3A8A]/40 border border-[#2563EB]/60 text-[#93C5FD] hover:text-white rounded whitespace-nowrap shrink-0"
+                >
+                  Вернуться к сетке ({activeScreen.layout})
+                </button>
+              )}
+            </div>
+
+            {/* Right: Live LAN Speed, OSD, Motion zones, Fullscreen, Multi-monitor detach */}
+            <div className="flex items-center gap-2 shrink-0">
+              {aggStats.totalSubscribed > 0 && (
+                <div
+                  title="Суммарная скорость приёма видеопотоков в локальной сети"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-[#0A0D12] border border-[#222C3D] rounded text-[11px] font-mono tabular-nums text-[#CBD5E1] whitespace-nowrap shrink-0"
+                >
+                  <Activity className="w-3.5 h-3.5 text-[#4ADE80]" />
+                  <span>{formatBitrate(aggStats.totalBitrateKbps) || '0 Кбит/с'}</span>
+                  {aggStats.avgFps > 0 && (
+                    <span className={aggStats.avgFps >= 15 ? 'text-[#4ADE80]' : 'text-[#FBBF24]'}>
+                      · {aggStats.avgFps} fps
+                    </span>
+                  )}
+                  <span className="text-[#64748B]">
+                    · {aggStats.liveCount}/{aggStats.totalSubscribed} LIVE
+                  </span>
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setShowOsd((v) => !v)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
+                  showOsd
+                    ? 'bg-[#171E2B] border-[#334155] text-white'
+                    : 'bg-transparent border-[#222C3D] text-[#94A3B8] hover:text-white'
+                }`}
+              >
+                <Eye className="w-3.5 h-3.5" />
+                OSD
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowMotionZones((v) => !v)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
+                  showMotionZones
+                    ? 'bg-[#1E3A8A]/40 border-[#2563EB] text-[#93C5FD]'
+                    : 'bg-transparent border-[#222C3D] text-[#94A3B8] hover:text-white'
+                }`}
+              >
+                <Scan className="w-3.5 h-3.5" />
+                Зоны
+              </button>
+
+              <button
+                type="button"
+                title="Развернуть видеостену на весь монитор (F11)"
+                onClick={() => onToggleMonitorFullscreen?.(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded border bg-[#2563EB] hover:bg-[#1D4ED8] border-[#2563EB] text-white transition-colors whitespace-nowrap shrink-0"
+              >
+                <Maximize2 className="w-3.5 h-3.5" />
+                На весь экран
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleDetachToMonitor(secondaryScreen || activeScreen)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
+                  dualScreenMode
+                    ? 'bg-[#1E3A8A]/50 border-[#2563EB] text-white'
+                    : 'bg-[#171E2B] border-[#263246] text-[#E2E8F0] hover:bg-[#1F2A3C]'
+                }`}
+              >
+                <Columns2 className="w-3.5 h-3.5" />
+                2-й монитор
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Actionable RTSP fallback / H.265 optimization bar */}
+        {!isMonitorFullscreen && (aggStats.fallbackReason || aggStats.hevcTip) && (
+          <div className="shrink-0 px-4 py-1.5 bg-[#1C1917] border-b border-[#78350F]/60 flex items-center justify-between gap-3 text-[11px]">
+            <div className="flex items-center gap-2 text-[#FDE68A] min-w-0">
+              <AlertTriangle className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
+              <span className="truncate">
+                {aggStats.fallbackReason
+                  ? `Резервный ISAPI :80 (${aggStats.isapiFallbackCount} кан.): ${aggStats.fallbackReason}`
+                  : aggStats.hevcTip}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                nvrStreamClient.retryRtspAll();
+                onNotify('Повторная попытка подключения всех камер по нативному RTSP…');
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#292524] hover:bg-[#44403C] border border-[#92400E] rounded text-[#FDE68A] font-medium whitespace-nowrap shrink-0 transition-colors"
+            >
+              <RefreshCw className="w-3 h-3" />
+              Повторить RTSP
+            </button>
+          </div>
+        )}
+
+        {/* Video Grid Area (Single Screen, Dual-Monitor Split, Fullscreen, or Empty State) */}
         {cameras.length === 0 ? (
           <div className="flex-1 min-h-0 p-6 flex items-center justify-center">
             <div className="max-w-lg w-full bg-[#11161F] border border-[#222C3D] rounded-lg p-8 text-center">
@@ -986,7 +1157,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                 Реальные камеры и DVR пока не подключены
               </h2>
               <p className="text-xs text-[#94A3B8] mt-2 leading-relaxed">
-                Запустите автопоиск по всем адаптерам Wi-Fi и LAN (<span className="font-mono text-[#CBD5E1]">1–254 + ONVIF WS-Discovery</span>), чтобы найти реальные IP-камеры и многоканальные DVR/NVR, или добавьте устройство вручную по IP-адресу.
+                Запустите автопоиск по всем адаптерам Wi-Fi и LAN (<span className="font-mono text-[#CBD5E1]">1–254 + Hikvision SADP + ONVIF</span>), чтобы найти реальные IP-камеры и многоканальные DVR/NVR, или добавьте устройство вручную по IP-адресу.
               </p>
               <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
                 <button
@@ -1009,9 +1180,13 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
             </div>
           </div>
         ) : (
-          <div className="flex-1 min-h-0 p-2 flex gap-2 overflow-hidden">
+          <div
+            className={`flex-1 min-h-0 flex overflow-hidden ${
+              isMonitorFullscreen ? 'p-0.5 gap-0.5' : 'p-2 gap-2'
+            }`}
+          >
             <div className="flex-1 min-w-0 flex flex-col min-h-0">
-              {dualScreenMode && (
+              {dualScreenMode && !isMonitorFullscreen && (
                 <div className="mb-1 flex items-center justify-between px-1 text-xs text-[#94A3B8]">
                   <span className="font-medium text-[#E2E8F0]">{activeScreen.name}</span>
                   <span className="font-mono tabular-nums">Монитор 1 · Сетка {activeScreen.layout}</span>
@@ -1020,7 +1195,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
               {renderGridForScreen(activeScreen, true)}
             </div>
 
-            {dualScreenMode && secondaryScreen && (
+            {dualScreenMode && secondaryScreen && !isMonitorFullscreen && (
               <div className="flex-1 min-w-0 flex flex-col min-h-0 border-l border-[#222C3D] pl-2">
                 <div className="mb-1 flex items-center justify-between px-1 text-xs text-[#94A3B8]">
                   <span className="font-medium text-[#E2E8F0] flex items-center gap-1.5">

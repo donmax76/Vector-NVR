@@ -52,6 +52,9 @@ export default function App() {
   const [archiveTarget, setArchiveTarget] = useState<{ cameraId: string; minute: number } | null>(null);
   const [openManualOnCamerasTab, setOpenManualOnCamerasTab] = useState(false);
 
+  // Monitor fullscreen state (synced with Electron OS fullscreen + Web Fullscreen API)
+  const [isMonitorFullscreen, setIsMonitorFullscreen] = useState(false);
+
   // Toast feedback
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -126,6 +129,76 @@ export default function App() {
       ch?.close();
     };
   }, [fetchBootstrap]);
+
+  const setMonitorFullscreen = useCallback(async (next: boolean) => {
+    setIsMonitorFullscreen(next);
+    const desktop = (
+      window as unknown as {
+        vektorDesktop?: {
+          isElectron?: boolean;
+          setFullscreen?: (flag: boolean) => Promise<boolean>;
+        };
+      }
+    ).vektorDesktop;
+
+    if (desktop?.isElectron && typeof desktop.setFullscreen === 'function') {
+      try {
+        await desktop.setFullscreen(next);
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
+    try {
+      if (next && !document.fullscreenElement) {
+        await document.documentElement.requestFullscreen();
+      } else if (!next && document.fullscreenElement) {
+        await document.exitFullscreen();
+      }
+    } catch {
+      // Browser preview iframe may restrict OS fullscreen; UI still switches to edge-to-edge full viewport!
+    }
+  }, []);
+
+  useEffect(() => {
+    if (detachedMonitorId) return;
+    const desktop = (
+      window as unknown as {
+        vektorDesktop?: {
+          onFullscreenChange?: (cb: (isFs: boolean) => void) => () => void;
+        };
+      }
+    ).vektorDesktop;
+
+    const unsubElectron = desktop?.onFullscreenChange?.((isFs) => {
+      setIsMonitorFullscreen(isFs);
+    });
+
+    const onDocFsChange = () => {
+      if (!document.fullscreenElement) {
+        setIsMonitorFullscreen(false);
+      }
+    };
+    document.addEventListener('fullscreenchange', onDocFsChange);
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'F11' && activeTab === 'live') {
+        e.preventDefault();
+        void setMonitorFullscreen(!isMonitorFullscreen);
+      } else if (e.key === 'Escape' && isMonitorFullscreen) {
+        e.preventDefault();
+        void setMonitorFullscreen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+
+    return () => {
+      unsubElectron?.();
+      document.removeEventListener('fullscreenchange', onDocFsChange);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [activeTab, detachedMonitorId, isMonitorFullscreen, setMonitorFullscreen]);
 
   const handleUpdateScreens = async (nextScreens: ScreenWorkspace[]) => {
     setScreens(nextScreens);
@@ -329,24 +402,31 @@ export default function App() {
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[#0A0D12] text-[#E6ECF5] overflow-hidden">
-      <TopBar
-        activeTab={activeTab}
-        onSelectTab={(tab) => {
-          setOpenManualOnCamerasTab(false);
-          setActiveTab(tab);
-        }}
-        onOpenScanner={() => {
-          setOpenManualOnCamerasTab(false);
-          setActiveTab('cameras');
-        }}
-        unacknowledgedCount={unacknowledgedCount}
-      />
+      {!isMonitorFullscreen && (
+        <TopBar
+          activeTab={activeTab}
+          onSelectTab={(tab) => {
+            setOpenManualOnCamerasTab(false);
+            setActiveTab(tab);
+          }}
+          onOpenScanner={() => {
+            setOpenManualOnCamerasTab(false);
+            setActiveTab('cameras');
+          }}
+          unacknowledgedCount={unacknowledgedCount}
+        />
+      )}
 
       {activeTab === 'live' && screens.length > 0 && (
         <LiveMonitorView
           cameras={cameras}
           screens={screens}
           activeScreenId={activeScreenId}
+          isMonitorFullscreen={isMonitorFullscreen}
+          onToggleMonitorFullscreen={(next) => {
+            const target = typeof next === 'boolean' ? next : !isMonitorFullscreen;
+            void setMonitorFullscreen(target);
+          }}
           onSelectScreen={setActiveScreenId}
           onUpdateScreens={handleUpdateScreens}
           onUpdateCamera={handleUpdateCamera}
@@ -354,10 +434,12 @@ export default function App() {
           onCaptureSnapshot={handleCaptureSnapshot}
           onMotionDetected={(cam) => handleLogMotion(cam, false)}
           onOpenScanner={() => {
+            void setMonitorFullscreen(false);
             setOpenManualOnCamerasTab(false);
             setActiveTab('cameras');
           }}
           onOpenManualAdd={() => {
+            void setMonitorFullscreen(false);
             setOpenManualOnCamerasTab(true);
             setActiveTab('cameras');
           }}

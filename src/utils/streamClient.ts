@@ -1,6 +1,12 @@
 import type { StreamQuality } from '../types/nvr';
 
-export type ActiveStreamTransport = 'rtsp_tcp' | 'rtsp_udp' | 'isapi_http' | 'none';
+export type ActiveStreamTransport =
+  | 'rtsp_h264'
+  | 'rtsp_h265'
+  | 'rtsp_transcode'
+  | 'rtsp_udp'
+  | 'isapi_http'
+  | 'none';
 
 export interface LiveStreamStatus {
   cameraId: string;
@@ -9,25 +15,142 @@ export interface LiveStreamStatus {
   transport: ActiveStreamTransport;
   detail: string;
   fps?: number;
+  bitrateKbps?: number;
+  width?: number;
+  height?: number;
+  sourceCodec?: string;
+  mimeCodec?: string;
+  fallbackReason?: string;
+}
+
+export interface AggregateStreamStats {
+  totalBitrateKbps: number;
+  liveCount: number;
+  totalSubscribed: number;
+  avgFps: number;
+  isapiFallbackCount: number;
+  fallbackReason: string | null;
+  hevcTip: string | null;
 }
 
 interface StreamListener {
-  onFrame: (jpegBlob: Blob) => void;
+  onJpegFrame: (jpegBlob: Blob, byteLength: number) => void;
+  onMp4Chunk: (chunk: Uint8Array, isInit: boolean, byteLength: number) => void;
   onStatus: (status: LiveStreamStatus) => void;
 }
 
 const textDecoder = new TextDecoder();
 
+export function detectHevcMseSupport(): boolean {
+  if (typeof window === 'undefined' || typeof MediaSource === 'undefined') return false;
+  try {
+    return (
+      MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L93.B0"') ||
+      MediaSource.isTypeSupported('video/mp4; codecs="hev1.1.6.L93.B0"')
+    );
+  } catch {
+    return false;
+  }
+}
+
 class NvrStreamClient {
   private ws: WebSocket | null = null;
   private reconnectTimer: number | null = null;
+  private statsTimer: number | null = null;
   private listenersByKey = new Map<string, Set<StreamListener>>();
   private lastStatusByKey = new Map<string, LiveStreamStatus>();
+  private clientMetricsByKey = new Map<string, { fps: number; bitrateKbps: number; updatedAt: number }>();
+  private aggregateListeners = new Set<(stats: AggregateStreamStats) => void>();
   private intentionallyClosed = false;
+  private hevcSupported: boolean | null = null;
+
+  private getHevcSupported(): boolean {
+    if (this.hevcSupported === null) {
+      this.hevcSupported = detectHevcMseSupport();
+    }
+    return this.hevcSupported;
+  }
 
   private getWsUrl(): string {
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     return `${proto}//${window.location.host}/ws/streams`;
+  }
+
+  private ensureStatsTimer() {
+    if (this.statsTimer !== null || typeof window === 'undefined') return;
+    this.statsTimer = window.setInterval(() => {
+      if (this.aggregateListeners.size === 0) return;
+      this.emitAggregateStats();
+    }, 1000);
+  }
+
+  private computeAggregateStats(): AggregateStreamStats {
+    let totalBitrateKbps = 0;
+    let liveCount = 0;
+    let fpsSum = 0;
+    let fpsCount = 0;
+    let isapiFallbackCount = 0;
+    let fallbackReason: string | null = null;
+    let hevcTip: string | null = null;
+
+    const now = Date.now();
+    for (const key of this.listenersByKey.keys()) {
+      const status = this.lastStatusByKey.get(key);
+      const clientM = this.clientMetricsByKey.get(key);
+      const freshClient = clientM && now - clientM.updatedAt < 4000 ? clientM : null;
+
+      if (status?.state === 'live') {
+        liveCount += 1;
+        const kbps = freshClient?.bitrateKbps || status.bitrateKbps || 0;
+        totalBitrateKbps += kbps;
+        const fps = freshClient?.fps || status.fps || 0;
+        if (fps > 0) {
+          fpsSum += fps;
+          fpsCount += 1;
+        }
+        if (status.transport === 'isapi_http') {
+          isapiFallbackCount += 1;
+          if (!fallbackReason && status.fallbackReason) {
+            fallbackReason = status.fallbackReason;
+          }
+        }
+        if (status.transport === 'rtsp_transcode' && status.fallbackReason && !hevcTip) {
+          hevcTip = status.fallbackReason;
+        }
+      }
+    }
+
+    return {
+      totalBitrateKbps: Math.round(totalBitrateKbps),
+      liveCount,
+      totalSubscribed: this.listenersByKey.size,
+      avgFps: fpsCount > 0 ? Math.round((fpsSum / fpsCount) * 10) / 10 : 0,
+      isapiFallbackCount,
+      fallbackReason,
+      hevcTip,
+    };
+  }
+
+  private emitAggregateStats() {
+    if (this.aggregateListeners.size === 0) return;
+    const stats = this.computeAggregateStats();
+    for (const cb of this.aggregateListeners) {
+      cb(stats);
+    }
+  }
+
+  reportClientMetrics(cameraId: string, quality: StreamQuality, fps: number, bitrateKbps: number) {
+    const key = `${cameraId}::${quality}`;
+    this.clientMetricsByKey.set(key, { fps, bitrateKbps, updatedAt: Date.now() });
+  }
+
+  subscribeAggregateStats(cb: (stats: AggregateStreamStats) => void): () => void {
+    this.aggregateListeners.add(cb);
+    this.ensureStatsTimer();
+    cb(this.computeAggregateStats());
+    return () => {
+      this.aggregateListeners.delete(cb);
+    };
   }
 
   private ensureSocket() {
@@ -43,10 +166,10 @@ class NvrStreamClient {
       this.ws = ws;
 
       ws.onopen = () => {
-        // Re-subscribe all currently visible camera tiles
+        const hevcSupported = this.getHevcSupported();
         for (const key of this.listenersByKey.keys()) {
           const [cameraId, quality] = key.split('::');
-          this.sendJson({ type: 'subscribe', cameraId, quality });
+          this.sendJson({ type: 'subscribe', cameraId, quality, hevcSupported });
         }
       };
 
@@ -69,9 +192,9 @@ class NvrStreamClient {
         }
 
         if (event.data instanceof ArrayBuffer) {
-          this.handleBinaryFrame(event.data);
+          this.handleBinaryPacket(event.data);
         } else if (event.data instanceof Blob) {
-          event.data.arrayBuffer().then((buf) => this.handleBinaryFrame(buf)).catch(() => {});
+          event.data.arrayBuffer().then((buf) => this.handleBinaryPacket(buf)).catch(() => {});
         }
       };
 
@@ -83,7 +206,7 @@ class NvrStreamClient {
       };
 
       ws.onerror = () => {
-        // close event will handle reconnect
+        // close event handles reconnect
       };
     } catch {
       this.scheduleReconnect();
@@ -97,31 +220,54 @@ class NvrStreamClient {
       if (this.listenersByKey.size > 0) {
         this.ensureSocket();
       }
-    }, 1500);
+    }, 1200);
   }
 
-  private handleBinaryFrame(buffer: ArrayBuffer) {
+  private handleBinaryPacket(buffer: ArrayBuffer) {
     if (buffer.byteLength < 6) return;
     const view = new DataView(buffer);
     const packetType = view.getUint8(0);
-    if (packetType !== 0x01) return;
 
-    const idLen = view.getUint16(1, false);
-    if (buffer.byteLength < 4 + idLen + 10) return;
+    if (packetType === 0x01) {
+      // JPEG frame
+      const idLen = view.getUint16(1, false);
+      if (buffer.byteLength < 4 + idLen + 10) return;
 
-    const idBytes = new Uint8Array(buffer, 3, idLen);
-    const cameraId = textDecoder.decode(idBytes);
-    const qualityByte = view.getUint8(3 + idLen);
-    const quality: StreamQuality = qualityByte === 1 ? 'main' : 'sub';
-    const key = `${cameraId}::${quality}`;
+      const cameraId = textDecoder.decode(new Uint8Array(buffer, 3, idLen));
+      const qualityByte = view.getUint8(3 + idLen);
+      const quality: StreamQuality = qualityByte === 1 ? 'main' : 'sub';
+      const key = `${cameraId}::${quality}`;
 
-    const set = this.listenersByKey.get(key);
-    if (!set || set.size === 0) return;
+      const set = this.listenersByKey.get(key);
+      if (!set || set.size === 0) return;
 
-    const jpegBytes = new Uint8Array(buffer, 4 + idLen);
-    const blob = new Blob([jpegBytes], { type: 'image/jpeg' });
-    for (const l of set) {
-      l.onFrame(blob);
+      const jpegBytes = new Uint8Array(buffer, 4 + idLen);
+      const blob = new Blob([jpegBytes], { type: 'image/jpeg' });
+      for (const l of set) {
+        l.onJpegFrame(blob, jpegBytes.byteLength);
+      }
+      return;
+    }
+
+    if (packetType === 0x02) {
+      // fMP4 chunk (init or media fragment)
+      const idLen = view.getUint16(1, false);
+      if (buffer.byteLength < 5 + idLen + 8) return;
+
+      const cameraId = textDecoder.decode(new Uint8Array(buffer, 3, idLen));
+      const qualityByte = view.getUint8(3 + idLen);
+      const isInit = view.getUint8(4 + idLen) === 1;
+      const quality: StreamQuality = qualityByte === 1 ? 'main' : 'sub';
+      const key = `${cameraId}::${quality}`;
+
+      const set = this.listenersByKey.get(key);
+      if (!set || set.size === 0) return;
+
+      // Copy slice cleanly so each MSE SourceBuffer append receives an owned Uint8Array
+      const payload = new Uint8Array(buffer.slice(5 + idLen));
+      for (const l of set) {
+        l.onMp4Chunk(payload, isInit, payload.byteLength);
+      }
     }
   }
 
@@ -164,7 +310,12 @@ class NvrStreamClient {
 
     this.ensureSocket();
     if (isNewKey) {
-      this.sendJson({ type: 'subscribe', cameraId, quality });
+      this.sendJson({
+        type: 'subscribe',
+        cameraId,
+        quality,
+        hevcSupported: this.getHevcSupported(),
+      });
     }
 
     return () => {
@@ -173,6 +324,7 @@ class NvrStreamClient {
       currentSet.delete(listener);
       if (currentSet.size === 0) {
         this.listenersByKey.delete(key);
+        this.clientMetricsByKey.delete(key);
         this.sendJson({ type: 'unsubscribe', cameraId, quality });
       }
     };
@@ -180,7 +332,17 @@ class NvrStreamClient {
 
   restart(cameraId: string, quality: StreamQuality) {
     this.ensureSocket();
-    this.sendJson({ type: 'restart', cameraId, quality });
+    this.sendJson({
+      type: 'restart',
+      cameraId,
+      quality,
+      hevcSupported: this.getHevcSupported(),
+    });
+  }
+
+  retryRtspAll() {
+    this.ensureSocket();
+    this.sendJson({ type: 'retry_rtsp' });
   }
 }
 

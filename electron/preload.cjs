@@ -7,4 +7,12 @@ contextBridge.exposeInMainWorld('vektorDesktop', {
   getDisplays: () => ipcRenderer.invoke('nvr:get-displays'),
   openMonitorWindow: (screenId, monitorIndex, title) =>
     ipcRenderer.invoke('nvr:open-monitor-window', { screenId, monitorIndex, title }),
+  setFullscreen: (enabled) => ipcRenderer.invoke('nvr:set-fullscreen', Boolean(enabled)),
+  getFullscreen: () => ipcRenderer.invoke('nvr:get-fullscreen'),
+  onFullscreenChange: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const handler = (_event, isFs) => callback(Boolean(isFs));
+    ipcRenderer.on('nvr:fullscreen-changed', handler);
+    return () => ipcRenderer.removeListener('nvr:fullscreen-changed', handler);
+  },
 });

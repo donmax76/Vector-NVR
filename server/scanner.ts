@@ -16,10 +16,12 @@ import { PROBE_RTSP_CANDIDATES, buildRtspUrl } from '../src/data/rtspProfiles.ts
 import {
   buildDigestAuthHeader,
   fetchHikvisionIsapiPicture,
+  inspectHikvisionStreamingChannels,
   isPrivateLanIpv4,
   isValidJpegBuffer,
   parseDigestChallenge,
   probeHikvisionIsapi,
+  probeOnvifHttpService,
 } from './digestAuth.ts';
 
 // Primary fast sweep ports for IP cameras and DVR/NVR recorders
@@ -1306,6 +1308,37 @@ export async function diagnoseTargetDevice(params: {
         }${isapi.channelCount ? ` · Каналов: ${isapi.channelCount}` : ''}`,
       });
 
+      const chProfiles = await inspectHikvisionStreamingChannels({
+        ip,
+        httpPort,
+        username,
+        password,
+        forceRefresh: true,
+      });
+      if (chProfiles.length > 0) {
+        const mainP = chProfiles.find((p) => p.channelNumber === 1 && p.quality === 'main');
+        const subP = chProfiles.find((p) => p.channelNumber === 1 && p.quality === 'sub');
+        const hasHevc = chProfiles.some((p) => p.codec === 'H.265');
+        const hasSmart = chProfiles.some((p) => p.smartCodec);
+        const parts: string[] = [];
+        if (mainP) {
+          parts.push(`Основной: ${mainP.codec} ${mainP.width}×${mainP.height} (${mainP.maxFrameRate || 25} fps)`);
+        }
+        if (subP) {
+          parts.push(`Доп.: ${subP.codec} ${subP.width}×${subP.height} (${subP.maxFrameRate || 25} fps)`);
+        }
+        steps.push({
+          id: 'isapi-codec',
+          label: 'Кодеки и параметры потоков DVR',
+          status: hasHevc || hasSmart ? 'warn' : 'ok',
+          detail:
+            parts.join(' · ') +
+            (hasHevc || hasSmart
+              ? ' — Для 0% нагрузки CPU в локальной сети рекомендуем переключить на H.264 в меню DVR (но Vektor NVR также поддерживает H.265 автоматически).'
+              : ' — Идеально для нативного аппаратного воспроизведения 25 FPS!'),
+        });
+      }
+
       const pic = await fetchHikvisionIsapiPicture({
         ip,
         httpPort,
@@ -1339,6 +1372,14 @@ export async function diagnoseTargetDevice(params: {
         detail: `Устройство не ответило по Hikvision ISAPI (${isapi.error || 'не Hikvision'}).`,
       });
     }
+
+    const onvifProbe = await probeOnvifHttpService(ip, httpPort);
+    steps.push({
+      id: 'onvif-http',
+      label: `ONVIF-сервис (порт ${httpPort})`,
+      status: onvifProbe.active ? 'ok' : 'info',
+      detail: onvifProbe.detail,
+    });
   }
 
   // Step 5: RTSP Digest DESCRIBE check
