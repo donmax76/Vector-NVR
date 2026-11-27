@@ -6,7 +6,9 @@ import {
   fetchHikvisionIsapiPicture,
   inspectHikvisionStreamingChannels,
   isPrivateLanIpv4,
+  resolveOnvifUriForChannel,
   type HikvisionStreamChannelProfile,
+  type OnvifProfileStream,
 } from './digestAuth.ts';
 import type { Camera, StreamQuality, StreamTransportMode } from '../src/types/nvr.ts';
 
@@ -20,6 +22,7 @@ export type ActiveTransport =
   | 'rtsp_h264'
   | 'rtsp_h265'
   | 'rtsp_transcode'
+  | 'rtsp_mjpeg'
   | 'rtsp_udp'
   | 'isapi_http'
   | 'none';
@@ -38,10 +41,11 @@ export interface StreamStatusPayload {
   sourceCodec?: string;
   mimeCodec?: string;
   fallbackReason?: string;
+  attempts?: string[];
 }
 
 interface TransportCandidate {
-  kind: 'fmp4_copy' | 'fmp4_transcode' | 'isapi_http';
+  kind: 'fmp4_copy' | 'fmp4_transcode' | 'rtsp_mjpeg' | 'isapi_http';
   rtspTransport?: 'tcp' | 'udp';
   url?: string;
   label: string;
@@ -107,18 +111,30 @@ function translateFfmpegError(stderrText: string): string {
         !l.startsWith('lib')
     );
   const tail = lines[lines.length - 1];
-  return tail ? tail.slice(0, 140) : 'Поток RTSP прерван';
+  return tail ? tail.slice(0, 160) : 'Поток RTSP прерван';
 }
 
-function buildLegacyHikvisionRtsp(cam: Camera, password: string, quality: StreamQuality): string {
+function buildHikvisionRtspUrl(
+  cam: Camera,
+  password: string,
+  quality: StreamQuality,
+  variant: 'standard' | 'isapi' | 'legacy'
+): string {
   const ch = cam.channelNumber || 1;
   const user = encodeURIComponent(cam.username || 'admin');
   const pass = password ? `:${encodeURIComponent(password)}` : '';
+  const port = cam.port || 554;
+  if (variant === 'standard') {
+    return `rtsp://${user}${pass}@${cam.ip}:${port}/Streaming/Channels/${ch}0${quality === 'sub' ? '2' : '1'}`;
+  }
+  if (variant === 'isapi') {
+    return `rtsp://${user}${pass}@${cam.ip}:${port}/ISAPI/Streaming/channels/${ch}0${quality === 'sub' ? '2' : '1'}`;
+  }
   const streamTag = quality === 'sub' ? 'sub' : 'main';
-  return `rtsp://${user}${pass}@${cam.ip}:${cam.port || 554}/h264/ch${ch}/${streamTag}/av_stream`;
+  return `rtsp://${user}${pass}@${cam.ip}:${port}/h264/ch${ch}/${streamTag}/av_stream`;
 }
 
-// Packet 0x01: JPEG frame
+// Packet 0x01: JPEG frame (used by both RTSP-MJPEG Tier 3 and ISAPI :80 Tier 4)
 function encodeJpegPacket(cameraId: string, quality: StreamQuality, jpeg: Buffer): Buffer {
   const idBuf = Buffer.from(cameraId, 'utf8');
   const header = Buffer.allocUnsafe(4 + idBuf.length);
@@ -152,7 +168,6 @@ function parseMp4InitMetadata(initBuf: Buffer): ParsedMp4Meta {
   let width = 0;
   let height = 0;
 
-  // Locate avcC box for exact H.264 profile/level
   const avcIdx = initBuf.indexOf(Buffer.from('avcC', 'ascii'));
   if (avcIdx >= 4 && avcIdx + 8 < initBuf.length) {
     const profile = initBuf[avcIdx + 5];
@@ -162,7 +177,6 @@ function parseMp4InitMetadata(initBuf: Buffer): ParsedMp4Meta {
     sourceCodec = 'H.264';
     isHevc = false;
   } else {
-    // Check for HEVC / H.265 (hvcC / hvc1 / hev1)
     const hvcIdx = initBuf.indexOf(Buffer.from('hvcC', 'ascii'));
     if (hvcIdx >= 4) {
       isHevc = true;
@@ -172,7 +186,6 @@ function parseMp4InitMetadata(initBuf: Buffer): ParsedMp4Meta {
     }
   }
 
-  // Extract width/height from avc1/hvc1/hev1 VisualSampleEntry (bytes +24..+28 after box type)
   for (const tag of ['avc1', 'hvc1', 'hev1']) {
     const idx = initBuf.indexOf(Buffer.from(tag, 'ascii'));
     if (idx >= 4 && idx + 32 <= initBuf.length) {
@@ -189,7 +202,7 @@ function parseMp4InitMetadata(initBuf: Buffer): ParsedMp4Meta {
   return { mimeCodec, isHevc, sourceCodec, width, height };
 }
 
-// Host-level RTSP failure cache so channels 2..8 on the same DVR don't each burn timeouts
+// Host-level RTSP failure cache (only populated after ALL RTSP tiers including RTSP-MJPEG fail)
 interface HostRtspFailure {
   reason: string;
   at: number;
@@ -220,6 +233,7 @@ class StreamWorker {
   private mp4InitSegment: Buffer | null = null;
   private mp4Meta: ParsedMp4Meta | null = null;
   private detectedProfile: HikvisionStreamChannelProfile | null = null;
+  private onvifStream: OnvifProfileStream | null = null;
 
   private bytesInWindow = 0;
   private framesInWindow = 0;
@@ -227,7 +241,8 @@ class StreamWorker {
   private measuredFps = 0;
   private measuredBitrateKbps = 0;
   private activeTransport: ActiveTransport = 'none';
-  private lastRtspError = '';
+  private primaryRtspError = '';
+  private attemptLog: string[] = [];
   private currentCandidate: TransportCandidate | null = null;
 
   constructor(
@@ -268,14 +283,11 @@ class StreamWorker {
     const wasEmpty = this.subscribers.size === 0;
     this.subscribers.set(ws, { hevcSupported });
 
-    // Send latest status immediately
     this.sendJson(ws, this.lastStatus);
 
-    // If native fMP4 is already running, immediately send cached init segment to the new viewer
     if (this.mp4InitSegment && ws.readyState === WebSocket.OPEN) {
-      // If stream is HEVC native and the new viewer cannot decode HEVC, switch to H.264 transcode
       if (this.mp4Meta?.isHevc && !hevcSupported) {
-        this.restart();
+        this.restart(false);
         return;
       }
       ws.send(encodeMp4Packet(this.cameraId, this.quality, true, this.mp4InitSegment));
@@ -312,7 +324,8 @@ class StreamWorker {
     this.mp4Meta = null;
     this.lastJpegFrame = null;
     this.candidateIndex = 0;
-    this.lastRtspError = '';
+    this.primaryRtspError = '';
+    this.attemptLog = [];
     if (this.subscribers.size > 0) {
       this.stopped = false;
       void this.startFromBeginning();
@@ -344,11 +357,11 @@ class StreamWorker {
       const now = Date.now();
       const elapsedSec = Math.max(0.25, (now - this.windowStart) / 1000);
       this.measuredBitrateKbps = Math.round((this.bytesInWindow * 8) / (elapsedSec * 1000));
-      if (this.activeTransport === 'isapi_http') {
+      if (this.activeTransport === 'isapi_http' || this.activeTransport === 'rtsp_mjpeg') {
         this.measuredFps = Math.max(0, Math.round((this.framesInWindow / elapsedSec) * 10) / 10);
       } else if (this.framesInWindow > 0) {
-        // fMP4 fragments per second gives a rough fallback estimate; client overrides with exact decoded FPS
-        this.measuredFps = this.detectedProfile?.maxFrameRate || Math.min(25, Math.max(15, this.framesInWindow * 2));
+        // With frag_every_frame, framesInWindow ≈ real video FPS!
+        this.measuredFps = Math.min(30, Math.max(1, Math.round((this.framesInWindow / elapsedSec) * 10) / 10));
       }
       this.bytesInWindow = 0;
       this.framesInWindow = 0;
@@ -382,6 +395,9 @@ class StreamWorker {
     fallbackReason?: string
   ) {
     this.activeTransport = transport;
+    const width = this.mp4Meta?.width || this.detectedProfile?.width || this.onvifStream?.width || undefined;
+    const height = this.mp4Meta?.height || this.detectedProfile?.height || this.onvifStream?.height || undefined;
+
     this.lastStatus = {
       type: 'status',
       cameraId: this.cameraId,
@@ -391,18 +407,21 @@ class StreamWorker {
       detail,
       fps: this.measuredFps || this.detectedProfile?.maxFrameRate || undefined,
       bitrateKbps: this.measuredBitrateKbps || undefined,
-      width: this.mp4Meta?.width || this.detectedProfile?.width || undefined,
-      height: this.mp4Meta?.height || this.detectedProfile?.height || undefined,
+      width,
+      height,
       sourceCodec:
         this.mp4Meta?.sourceCodec && this.mp4Meta.sourceCodec !== 'UNKNOWN'
           ? this.mp4Meta.sourceCodec
-          : this.detectedProfile?.codec !== 'UNKNOWN'
-          ? this.detectedProfile?.codec
-          : transport === 'isapi_http'
+          : this.detectedProfile?.codec && this.detectedProfile.codec !== 'UNKNOWN'
+          ? this.detectedProfile.codec
+          : this.onvifStream?.codec && this.onvifStream.codec !== 'UNKNOWN'
+          ? this.onvifStream.codec
+          : transport === 'isapi_http' || transport === 'rtsp_mjpeg'
           ? 'MJPEG'
           : undefined,
       mimeCodec: this.mp4Meta?.mimeCodec,
       fallbackReason: fallbackReason ?? this.lastStatus.fallbackReason,
+      attempts: this.attemptLog.length > 0 ? this.attemptLog.slice(-6) : undefined,
     };
 
     const encoded = JSON.stringify(this.lastStatus);
@@ -441,7 +460,6 @@ class StreamWorker {
     const packet = encodeMp4Packet(this.cameraId, this.quality, isInit, chunk);
     for (const ws of this.subscribers.keys()) {
       if (ws.readyState !== WebSocket.OPEN) continue;
-      // Never drop init segments; only drop media fragments under extreme backpressure
       if (!isInit && ws.bufferedAmount > 2 * 1024 * 1024) continue;
       try {
         ws.send(packet);
@@ -481,15 +499,17 @@ class StreamWorker {
   private buildCandidates(
     cam: Camera,
     profile: HikvisionStreamChannelProfile | null,
+    onvif: OnvifProfileStream | null,
     skipRtspDueToCache: boolean
   ): TransportCandidate[] {
     const mode: StreamTransportMode = cam.streamTransport || 'auto';
-    const primaryUrl = nvrStore.getSecretRtspUrl(cam.id, this.quality) || '';
+    const savedUrl = nvrStore.getSecretRtspUrl(cam.id, this.quality) || '';
     const password = nvrStore.getCameraPassword(cam.id) || '';
     const isHikvisionLike =
       cam.brandId === 'hikvision' ||
       cam.brandLabel.toLowerCase().includes('hik') ||
       cam.brandLabel.toLowerCase().includes('hiwatch') ||
+      Boolean(profile) ||
       cam.deviceKind === 'dvr';
 
     const list: TransportCandidate[] = [];
@@ -499,85 +519,116 @@ class StreamWorker {
       return list;
     }
 
-    // If this DVR IP just failed RTSP recently in auto mode, jump directly to Turbo ISAPI :80!
     if (mode === 'auto' && skipRtspDueToCache && isHikvisionLike && isPrivateLanIpv4(cam.ip)) {
       list.push({ kind: 'isapi_http', label: `HTTP ISAPI (порт ${cam.httpPort || 80})` });
       return list;
     }
 
+    // Build deduplicated ordered list of real RTSP URLs:
+    // 1) ONVIF GetStreamUri (exact canonical URI from DVR!)
+    // 2) Standard Hikvision /Streaming/Channels/{ch}0{2|1} (even if saved under universal_auto!)
+    // 3) Saved primary URL
+    // 4) Alternate /ISAPI/Streaming/channels/{ch}0{2|1}
+    const orderedUrls: Array<{ url: string; tag: string }> = [];
+    const seenUrls = new Set<string>();
+    const pushUrl = (url: string | undefined, tag: string) => {
+      if (!url || seenUrls.has(url) || !isSafePrivateStreamUrl(url)) return;
+      seenUrls.add(url);
+      orderedUrls.push({ url, tag });
+    };
+
+    if (onvif?.rtspUri) {
+      pushUrl(onvif.rtspUri, 'ONVIF RTSP');
+    }
+    if (isHikvisionLike && isPrivateLanIpv4(cam.ip)) {
+      pushUrl(buildHikvisionRtspUrl(cam, password, this.quality, 'standard'), 'RTSP /Channels');
+    }
+    pushUrl(savedUrl, 'RTSP');
+    if (isHikvisionLike && isPrivateLanIpv4(cam.ip)) {
+      pushUrl(buildHikvisionRtspUrl(cam, password, this.quality, 'isapi'), 'RTSP /ISAPI');
+    }
+
     const hevcOk = this.allSubscribersSupportHevc();
-    const isKnownHevc = profile?.codec === 'H.265';
+    const detectedCodec = profile?.codec !== 'UNKNOWN' ? profile?.codec : onvif?.codec;
+    const isKnownHevc = detectedCodec === 'H.265';
     const isSmartCodec = Boolean(profile?.smartCodec);
 
-    const addRtspPipelines = (url: string, rtspTransport: 'tcp' | 'udp', tag: string) => {
-      if (!url || !isSafePrivateStreamUrl(url)) return;
-      // If we already know the DVR is outputting H.265(+) and client GPU lacks HEVC MSE,
-      // jump straight to ultra-low-latency H.265 -> H.264 transcode without wasting time on copy!
+    const bestUrl = orderedUrls[0];
+    const secondUrl = orderedUrls[1];
+
+    const addPipelinesForUrl = (entry: { url: string; tag: string }, rtspTransport: 'tcp' | 'udp') => {
       if ((isKnownHevc && !hevcOk) || isSmartCodec) {
+        // Known H.265 on non-HEVC GPU -> go directly to low-latency H.265->H.264 fMP4
         list.push({
           kind: 'fmp4_transcode',
           rtspTransport,
-          url,
-          label: `${tag} (H.265→H.264)`,
+          url: entry.url,
+          label: `${entry.tag} (H.265→H.264)`,
         });
       } else {
         list.push({
           kind: 'fmp4_copy',
           rtspTransport,
-          url,
-          label: isKnownHevc ? `${tag} H.265` : `${tag} H.264`,
+          url: entry.url,
+          label: isKnownHevc ? `${entry.tag} H.265` : `${entry.tag} H.264`,
         });
-        // Fallback transcode if copy fails (e.g. quirky SPS/PPS or SmartCodec)
         list.push({
           kind: 'fmp4_transcode',
           rtspTransport,
-          url,
-          label: `${tag} (H.264 авто)`,
+          url: entry.url,
+          label: `${entry.tag} (H.264 авто)`,
         });
       }
+      // Tier 3: Direct FFmpeg RTSP -> HD MJPEG (15-20 FPS over port 554, bypassing MSE!)
+      list.push({
+        kind: 'rtsp_mjpeg',
+        rtspTransport,
+        url: entry.url,
+        label: `${entry.tag} HD MJPEG`,
+      });
     };
 
     if (mode === 'rtsp_udp') {
-      addRtspPipelines(primaryUrl, 'udp', 'RTSP UDP');
+      if (bestUrl) addPipelinesForUrl(bestUrl, 'udp');
       return list;
     }
 
     if (mode === 'rtsp_tcp') {
-      addRtspPipelines(primaryUrl, 'tcp', 'RTSP TCP');
-      if (isHikvisionLike && isPrivateLanIpv4(cam.ip)) {
-        const legacy = buildLegacyHikvisionRtsp(cam, password, this.quality);
-        if (legacy !== primaryUrl) {
-          addRtspPipelines(legacy, 'tcp', 'RTSP Legacy');
-        }
+      if (bestUrl) addPipelinesForUrl(bestUrl, 'tcp');
+      if (secondUrl) {
+        list.push({
+          kind: isKnownHevc && !hevcOk ? 'fmp4_transcode' : 'fmp4_copy',
+          rtspTransport: 'tcp',
+          url: secondUrl.url,
+          label: secondUrl.tag,
+        });
       }
       return list;
     }
 
-    // 'auto' fast strategy:
-    // 1) Primary RTSP TCP (native H.264 copy or H.265->H.264)
-    // 2) Legacy Hikvision RTSP TCP copy (fast check)
-    // 3) Turbo HTTP ISAPI :80 (Keep-Alive + Digest cache)
-    addRtspPipelines(primaryUrl, 'tcp', 'RTSP');
+    // 'auto' resilient 4-tier strategy
+    if (bestUrl) {
+      addPipelinesForUrl(bestUrl, 'tcp');
+    }
+    if (secondUrl) {
+      list.push({
+        kind: isKnownHevc && !hevcOk ? 'fmp4_transcode' : 'fmp4_copy',
+        rtspTransport: 'tcp',
+        url: secondUrl.url,
+        label: secondUrl.tag,
+      });
+    }
 
     if (isHikvisionLike && isPrivateLanIpv4(cam.ip)) {
-      const legacy = buildLegacyHikvisionRtsp(cam, password, this.quality);
-      if (legacy !== primaryUrl && isSafePrivateStreamUrl(legacy)) {
-        list.push({
-          kind: isKnownHevc && !hevcOk ? 'fmp4_transcode' : 'fmp4_copy',
-          rtspTransport: 'tcp',
-          url: legacy,
-          label: 'RTSP Legacy',
-        });
-      }
       list.push({
         kind: 'isapi_http',
         label: `HTTP ISAPI (порт ${cam.httpPort || 80})`,
       });
-    } else if (primaryUrl && isSafePrivateStreamUrl(primaryUrl)) {
+    } else if (bestUrl) {
       list.push({
         kind: 'fmp4_copy',
         rtspTransport: 'udp',
-        url: primaryUrl,
+        url: bestUrl.url,
         label: 'RTSP UDP',
       });
     }
@@ -598,46 +649,46 @@ class StreamWorker {
 
     this.mp4InitSegment = null;
     this.mp4Meta = null;
-    this.lastRtspError = '';
-
-    // Fast cached ISAPI channel codec introspection (H.264 vs H.265, width, height, FPS)
-    const isHikvisionLike =
-      cam.brandId === 'hikvision' ||
-      cam.brandLabel.toLowerCase().includes('hik') ||
-      cam.brandLabel.toLowerCase().includes('hiwatch') ||
-      cam.deviceKind === 'dvr';
-
+    this.primaryRtspError = '';
+    this.attemptLog = [];
     this.detectedProfile = null;
-    if (isHikvisionLike) {
-      try {
-        const password = nvrStore.getCameraPassword(cam.id) || '';
-        const profiles = await inspectHikvisionStreamingChannels({
-          ip: cam.ip,
-          httpPort: cam.httpPort || 80,
-          username: cam.username || 'admin',
-          password,
-        });
-        const ch = cam.channelNumber || 1;
-        this.detectedProfile =
-          profiles.find((p) => p.channelNumber === ch && p.quality === this.quality) ||
-          profiles.find((p) => p.channelNumber === ch) ||
-          null;
-      } catch {
-        // non-fatal
-      }
-    }
+    this.onvifStream = null;
+
+    const password = nvrStore.getCameraPassword(cam.id) || '';
+    const ch = cam.channelNumber || 1;
+    const httpPort = cam.httpPort || 80;
+    const username = cam.username || 'admin';
+
+    // Parallel fast cached inspection: Hikvision ISAPI channel codecs + ONVIF GetStreamUri
+    const [profilesRes, onvifRes] = await Promise.all([
+      inspectHikvisionStreamingChannels({ ip: cam.ip, httpPort, username, password }).catch(() => []),
+      resolveOnvifUriForChannel({
+        ip: cam.ip,
+        httpPort,
+        username,
+        password,
+        channelNumber: ch,
+        quality: this.quality,
+      }).catch(() => null),
+    ]);
 
     if (this.stopped || this.subscribers.size === 0) return;
+
+    this.detectedProfile =
+      profilesRes.find((p) => p.channelNumber === ch && p.quality === this.quality) ||
+      profilesRes.find((p) => p.channelNumber === ch) ||
+      null;
+    this.onvifStream = onvifRes;
 
     const cachedFail = hostRtspFailureCache.get(cam.ip);
     const skipRtsp = Boolean(
       cachedFail && Date.now() - cachedFail.at < HOST_CACHE_TTL_MS && (cam.streamTransport || 'auto') === 'auto'
     );
     if (skipRtsp && cachedFail) {
-      this.lastRtspError = cachedFail.reason;
+      this.primaryRtspError = cachedFail.reason;
     }
 
-    this.candidates = this.buildCandidates(cam, this.detectedProfile, skipRtsp);
+    this.candidates = this.buildCandidates(cam, this.detectedProfile, this.onvifStream, skipRtsp);
     this.candidateIndex = 0;
 
     if (this.candidates.length === 0) {
@@ -653,27 +704,32 @@ class StreamWorker {
     this.stopCurrentRunner();
 
     if (this.currentCandidate && this.currentCandidate.kind !== 'isapi_http') {
-      this.lastRtspError = reason;
+      const entry = `${this.currentCandidate.label}: ${reason}`;
+      this.attemptLog.push(entry);
+      // Keep the FIRST substantive RTSP error (from primary /Streaming/Channels or ONVIF), not overwritten by later fallbacks
+      if (!this.primaryRtspError) {
+        this.primaryRtspError = entry;
+      }
     }
 
     const nextIdx = this.candidateIndex + 1;
     if (nextIdx < this.candidates.length) {
       const nextCand = this.candidates[nextIdx];
-      // If we are about to fall back from RTSP to ISAPI :80, remember on this host IP for 60s
-      if (nextCand.kind === 'isapi_http' && this.lastRtspError) {
-        hostRtspFailureCache.set(cam.ip, { reason: this.lastRtspError, at: Date.now() });
+      if (nextCand.kind === 'isapi_http' && this.primaryRtspError) {
+        hostRtspFailureCache.set(cam.ip, { reason: this.primaryRtspError, at: Date.now() });
       }
       this.candidateIndex = nextIdx;
       this.runCandidate(cam, nextIdx);
       return;
     }
 
-    this.broadcastStatus('error', 'none', reason, this.lastRtspError || undefined);
+    const finalMsg = this.primaryRtspError || reason;
+    this.broadcastStatus('error', 'none', finalMsg, finalMsg);
     this.retryTimer = setTimeout(() => {
       if (!this.stopped && this.subscribers.size > 0) {
         void this.startFromBeginning();
       }
-    }, 5000);
+    }, 6000);
   }
 
   private runCandidate(cam: Camera, idx: number) {
@@ -685,6 +741,8 @@ class StreamWorker {
     const tentativeTransport: ActiveTransport =
       candidate.kind === 'isapi_http'
         ? 'isapi_http'
+        : candidate.kind === 'rtsp_mjpeg'
+        ? 'rtsp_mjpeg'
         : candidate.kind === 'fmp4_transcode'
         ? 'rtsp_transcode'
         : candidate.rtspTransport === 'udp'
@@ -695,7 +753,7 @@ class StreamWorker {
       'connecting',
       tentativeTransport,
       `Подключение (${candidate.label})…`,
-      candidate.kind === 'isapi_http' ? this.lastRtspError || undefined : undefined
+      candidate.kind === 'isapi_http' ? this.primaryRtspError || undefined : undefined
     );
 
     if (candidate.kind === 'isapi_http') {
@@ -717,6 +775,11 @@ class StreamWorker {
       return;
     }
 
+    if (candidate.kind === 'rtsp_mjpeg') {
+      this.runFfmpegRtspMjpeg(cam, candidate, ffInfo.bin);
+      return;
+    }
+
     this.runFfmpegFmp4(cam, candidate, ffInfo.bin);
   }
 
@@ -724,12 +787,16 @@ class StreamWorker {
     const rtspTransport = candidate.rtspTransport || 'tcp';
     const isTranscode = candidate.kind === 'fmp4_transcode';
 
+    // CRITICAL: frag_every_frame + flush_packets 1 flushes EVERY video frame immediately (<0.3s)
+    // without ever waiting 4-8 seconds for the 2nd Hikvision H.265/H.265+ keyframe!
+    const movFlags = 'empty_moov+default_base_moof+frag_every_frame+omit_tfhd_offset';
+
     let args: string[];
     if (isTranscode) {
       const targetScale = this.quality === 'main' ? 'scale=1280:-2' : 'scale=768:-2';
-      const bitrate = this.quality === 'main' ? '2200k' : '900k';
-      const maxrate = this.quality === 'main' ? '2800k' : '1200k';
-      const bufsize = this.quality === 'main' ? '1200k' : '600k';
+      const bitrate = this.quality === 'main' ? '2400k' : '950k';
+      const maxrate = this.quality === 'main' ? '3200k' : '1300k';
+      const bufsize = this.quality === 'main' ? '1200k' : '650k';
       args = [
         '-hide_banner',
         '-loglevel',
@@ -737,9 +804,9 @@ class StreamWorker {
         '-rtsp_transport',
         rtspTransport,
         '-analyzeduration',
-        '800000',
+        '1500000',
         '-probesize',
-        '800000',
+        '1500000',
         '-fflags',
         '+nobuffer+genpts+discardcorrupt',
         '-flags',
@@ -771,14 +838,15 @@ class StreamWorker {
         maxrate,
         '-bufsize',
         bufsize,
+        '-flush_packets',
+        '1',
         '-f',
         'mp4',
         '-movflags',
-        'frag_keyframe+empty_moov+default_base_moof+omit_tfhd_offset',
+        movFlags,
         'pipe:1',
       ];
     } else {
-      // Zero-transcode native H.264 / H.265 remux to fragmented MP4 (<1% CPU, up to 25 FPS!)
       args = [
         '-hide_banner',
         '-loglevel',
@@ -786,9 +854,9 @@ class StreamWorker {
         '-rtsp_transport',
         rtspTransport,
         '-analyzeduration',
-        '600000',
+        '1200000',
         '-probesize',
-        '600000',
+        '1200000',
         '-fflags',
         '+nobuffer+genpts+discardcorrupt',
         '-flags',
@@ -798,10 +866,12 @@ class StreamWorker {
         '-an',
         '-c:v',
         'copy',
+        '-flush_packets',
+        '1',
         '-f',
         'mp4',
         '-movflags',
-        'frag_keyframe+empty_moov+default_base_moof+omit_tfhd_offset',
+        movFlags,
         'pipe:1',
       ];
     }
@@ -819,12 +889,13 @@ class StreamWorker {
     });
     this.ff = proc;
 
-    const timeoutMs = isTranscode ? 5200 : 4200;
+    // Generous 10s startup window so long-GOP H.265/H.265+ streams never abort prematurely
+    const timeoutMs = 10000;
     this.firstFrameTimer = setTimeout(() => {
       if (!gotFirstFragment && this.ff === proc && !this.stopped) {
         const msg = stderrBuf.trim()
           ? translateFfmpegError(stderrBuf)
-          : `Нет RTSP-кадров за ${Math.round(timeoutMs / 1000)} сек (${candidate.label})`;
+          : `Нет RTSP-кадров за 10 сек (${candidate.label})`;
         this.advanceOrRetry(cam, msg);
       }
     }, timeoutMs);
@@ -839,32 +910,28 @@ class StreamWorker {
       if (this.ff !== proc || this.stopped) return;
       acc = acc.length === 0 ? chunk : Buffer.concat([acc, chunk]);
 
-      // Safety cap on buffer growth
       if (acc.length > 6 * 1024 * 1024) {
         acc = Buffer.alloc(0);
         pendingMoof = null;
         return;
       }
 
-      // Parse complete ISO BMFF (MP4) boxes
       while (acc.length >= 8) {
         let boxSize = acc.readUInt32BE(0);
         const boxType = acc.subarray(4, 8).toString('ascii');
 
         if (boxSize === 1) {
-          // 64-bit extended box size
           if (acc.length < 16) break;
           const hi = acc.readUInt32BE(8);
           const lo = acc.readUInt32BE(12);
           boxSize = hi * 0x100000000 + lo;
         }
         if (boxSize < 8 || boxSize > 16 * 1024 * 1024) {
-          // Stream desynced
           acc = Buffer.alloc(0);
           break;
         }
         if (acc.length < boxSize) {
-          break; // wait for rest of box
+          break;
         }
 
         const box = Buffer.from(acc.subarray(0, boxSize));
@@ -879,12 +946,10 @@ class StreamWorker {
               this.mp4Meta = meta;
               this.mp4InitSegment = initSeg;
 
-              // If native copy discovered H.265/HEVC and the client GPU does NOT support HEVC MSE,
-              // immediately advance to our H.265 -> H.264 ultrafast transcode candidate!
               if (!isTranscode && meta.isHevc && !this.allSubscribersSupportHevc()) {
                 this.advanceOrRetry(
                   cam,
-                  'Камера передаёт H.265 (HEVC), видеокарта ноутбука без аппаратного HEVC — переход на H.264'
+                  'Поток в H.265 (HEVC), видеокарта без аппаратного HEVC — переход на H.264'
                 );
                 return;
               }
@@ -899,13 +964,11 @@ class StreamWorker {
                 : 'rtsp_h264';
 
               const tipReason =
-                isTranscode && this.detectedProfile?.codec === 'H.265'
-                  ? 'Канал DVR работает в H.265 — переключите на H.264 в меню DVR для 0% нагрузки на CPU'
+                isTranscode && (this.detectedProfile?.codec === 'H.265' || this.onvifStream?.codec === 'H.265')
+                  ? 'Канал DVR работает в H.265 — переключение на H.264 в меню DVR дополнительно снизит нагрузку CPU'
                   : undefined;
 
-              // Clear any stale host RTSP failure cache since RTSP succeeded!
               hostRtspFailureCache.delete(cam.ip);
-
               this.broadcastStatus('live', activeMode, candidate.label, tipReason);
               this.broadcastMp4Chunk(initSeg, true);
             }
@@ -944,6 +1007,116 @@ class StreamWorker {
     });
   }
 
+  // Tier 3: Direct RTSP (port 554) -> high-FPS HD MJPEG over WebSocket (bypasses MSE if bitstream is quirky)
+  private runFfmpegRtspMjpeg(cam: Camera, candidate: TransportCandidate, ffmpegBin: string) {
+    const rtspTransport = candidate.rtspTransport || 'tcp';
+    const targetFps = this.quality === 'main' ? '20' : '15';
+    const scaleFilter = this.quality === 'main' ? 'fps=20,scale=1280:-2' : 'fps=15,scale=768:-2';
+    const jpegQ = this.quality === 'main' ? '4' : '6';
+
+    const args = [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-rtsp_transport',
+      rtspTransport,
+      '-analyzeduration',
+      '1500000',
+      '-probesize',
+      '1500000',
+      '-fflags',
+      '+nobuffer+discardcorrupt',
+      '-flags',
+      'low_delay',
+      '-i',
+      candidate.url!,
+      '-an',
+      '-vf',
+      scaleFilter,
+      '-q:v',
+      jpegQ,
+      '-flush_packets',
+      '1',
+      '-f',
+      'image2pipe',
+      '-vcodec',
+      'mjpeg',
+      'pipe:1',
+    ];
+
+    let gotFirstFrame = false;
+    let stderrBuf = '';
+    let acc: Buffer = Buffer.alloc(0);
+
+    const proc = spawn(ffmpegBin, args, {
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    this.ff = proc;
+
+    this.firstFrameTimer = setTimeout(() => {
+      if (!gotFirstFrame && this.ff === proc && !this.stopped) {
+        const msg = stderrBuf.trim()
+          ? translateFfmpegError(stderrBuf)
+          : `Нет RTSP-кадров за 9 сек (${candidate.label})`;
+        this.advanceOrRetry(cam, msg);
+      }
+    }, 9000);
+
+    proc.stderr?.on('data', (chunk: Buffer) => {
+      if (stderrBuf.length < 4096) stderrBuf += chunk.toString('utf8');
+    });
+
+    proc.stdout?.on('data', (chunk: Buffer) => {
+      if (this.ff !== proc || this.stopped) return;
+      acc = acc.length === 0 ? chunk : Buffer.concat([acc, chunk]);
+      if (acc.length > 2 * 1024 * 1024) {
+        acc = acc.subarray(acc.length - 512 * 1024);
+      }
+
+      while (true) {
+        const start = acc.indexOf(Buffer.from([0xff, 0xd8]));
+        if (start === -1) {
+          acc = Buffer.alloc(0);
+          break;
+        }
+        const end = acc.indexOf(Buffer.from([0xff, 0xd9]), start + 2);
+        if (end === -1) {
+          if (start > 0) acc = acc.subarray(start);
+          break;
+        }
+        const frame = acc.subarray(start, end + 2);
+        acc = acc.subarray(end + 2);
+
+        if (frame.length > 256) {
+          if (!gotFirstFrame) {
+            gotFirstFrame = true;
+            if (this.firstFrameTimer) {
+              clearTimeout(this.firstFrameTimer);
+              this.firstFrameTimer = null;
+            }
+            hostRtspFailureCache.delete(cam.ip);
+            this.broadcastStatus('live', 'rtsp_mjpeg', `${candidate.label} (${targetFps} fps)`);
+          }
+          this.broadcastJpegFrame(frame);
+        }
+      }
+    });
+
+    proc.on('error', (err) => {
+      if (this.ff !== proc || this.stopped) return;
+      this.advanceOrRetry(cam, `Ошибка FFmpeg: ${err.message}`);
+    });
+
+    proc.on('close', (code) => {
+      if (this.ff !== proc || this.stopped) return;
+      const reason = stderrBuf.trim()
+        ? translateFfmpegError(stderrBuf)
+        : `Поток ${candidate.label} закрылся (код ${code ?? 0})`;
+      this.advanceOrRetry(cam, reason);
+    });
+  }
+
   private runTurboIsapiPoller(cam: Camera, label: string) {
     const password = nvrStore.getCameraPassword(cam.id) || '';
     const ch = cam.channelNumber || 1;
@@ -951,8 +1124,6 @@ class StreamWorker {
     let consecutiveFails = 0;
     let liveAnnounced = false;
 
-    // Adaptive minimal yield: runs back-to-back over HTTP Keep-Alive + cached Digest nonce!
-    // Pushes local LAN Hikvision ISAPI from 4 FPS up to 8-15 FPS!
     const minGapMs = this.quality === 'main' ? 18 : 35;
 
     const tick = async () => {
@@ -974,10 +1145,10 @@ class StreamWorker {
         if (!liveAnnounced) {
           liveAnnounced = true;
           const fallbackHint =
-            this.lastRtspError ||
+            this.primaryRtspError ||
             (cam.streamTransport === 'isapi_http'
               ? undefined
-              : 'RTSP не ответил — активен ускоренный резервный HTTP ISAPI :80');
+              : 'RTSP не ответил — активен резервный HTTP ISAPI :80');
           this.broadcastStatus('live', 'isapi_http', label, fallbackHint);
         }
         this.broadcastJpegFrame(res.buffer);
@@ -1046,7 +1217,7 @@ export class NvrStreamHub {
             }
           }
         } catch {
-          // ignore malformed client messages
+          // ignore malformed messages
         }
       });
 

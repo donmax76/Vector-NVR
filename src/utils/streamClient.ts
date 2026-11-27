@@ -4,6 +4,7 @@ export type ActiveStreamTransport =
   | 'rtsp_h264'
   | 'rtsp_h265'
   | 'rtsp_transcode'
+  | 'rtsp_mjpeg'
   | 'rtsp_udp'
   | 'isapi_http'
   | 'none';
@@ -21,6 +22,7 @@ export interface LiveStreamStatus {
   sourceCodec?: string;
   mimeCodec?: string;
   fallbackReason?: string;
+  attempts?: string[];
 }
 
 export interface AggregateStreamStats {

@@ -49,6 +49,8 @@ function formatTransportBadge(transport: LiveStreamStatus['transport'], sourceCo
       return 'RTSP H.265';
     case 'rtsp_transcode':
       return sourceCodec === 'H.265' ? 'H.265→264' : 'RTSP H.264*';
+    case 'rtsp_mjpeg':
+      return 'RTSP HD';
     case 'rtsp_udp':
       return 'RTSP UDP';
     case 'isapi_http':

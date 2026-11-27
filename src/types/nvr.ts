@@ -123,6 +123,7 @@ export interface DeviceDiagnosticReport {
   detectedChannels: number;
   recommendedTransport: StreamTransportMode;
   recommendedRtspPath?: string;
+  onvifStreamUris?: string[];
   isapiPictureOk: boolean;
   rtspDescribeOk: boolean;
   ffmpegFrameOk: boolean;

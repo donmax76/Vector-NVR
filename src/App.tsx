@@ -430,6 +430,10 @@ export default function App() {
           onSelectScreen={setActiveScreenId}
           onUpdateScreens={handleUpdateScreens}
           onUpdateCamera={handleUpdateCamera}
+          onCamerasUpdated={(nextCameras) => {
+            setCameras(nextCameras);
+            broadcastSync();
+          }}
           onPtzCommand={handlePtzCommand}
           onCaptureSnapshot={handleCaptureSnapshot}
           onMotionDetected={(cam) => handleLogMotion(cam, false)}

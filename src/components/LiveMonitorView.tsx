@@ -3,6 +3,7 @@ import {
   Activity,
   AlertTriangle,
   Camera as CameraIcon,
+  CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -13,6 +14,8 @@ import {
   Eye,
   Grid2x2,
   Home,
+  Info,
+  Loader2,
   Maximize2,
   Mic,
   MicOff,
@@ -30,12 +33,20 @@ import {
   VolumeX,
   Wifi,
   Network,
+  Wrench,
+  XCircle,
   ZoomIn,
   ZoomOut,
   X,
   Scan,
 } from 'lucide-react';
-import type { Camera, GridLayoutId, ScreenWorkspace, StreamTransportMode } from '../types/nvr';
+import type {
+  Camera,
+  DeviceDiagnosticReport,
+  GridLayoutId,
+  ScreenWorkspace,
+  StreamTransportMode,
+} from '../types/nvr';
 import { CameraCanvasFeed, formatBitrate, type CameraFeedHandle } from './CameraCanvasFeed';
 import { nvrAudio } from '../utils/audioSynth';
 import { nvrStreamClient, type AggregateStreamStats } from '../utils/streamClient';
@@ -49,6 +60,7 @@ interface LiveMonitorViewProps {
   onSelectScreen: (id: string) => void;
   onUpdateScreens: (screens: ScreenWorkspace[]) => void;
   onUpdateCamera: (id: string, patch: Partial<Camera>) => void;
+  onCamerasUpdated?: (nextCameras: Camera[]) => void;
   onPtzCommand: (id: string, ptzPatch: Partial<Camera['ptz']>) => void;
   onCaptureSnapshot: (camera: Camera, dataUrl: string) => void;
   onMotionDetected: (camera: Camera) => void;
@@ -98,6 +110,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   onSelectScreen,
   onUpdateScreens,
   onUpdateCamera,
+  onCamerasUpdated,
   onPtzCommand,
   onCaptureSnapshot,
   onMotionDetected,
@@ -115,6 +128,13 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   const [dragCameraId, setDragCameraId] = useState<string | null>(null);
   const [newPresetName, setNewPresetName] = useState('');
   const [fsOverlayVisible, setFsOverlayVisible] = useState(true);
+  const [bulkQualityBusy, setBulkQualityBusy] = useState(false);
+  const [diagOpen, setDiagOpen] = useState(false);
+  const [diagLoading, setDiagLoading] = useState(false);
+  const [diagApplying, setDiagApplying] = useState(false);
+  const [diagTargetCamera, setDiagTargetCamera] = useState<Camera | null>(null);
+  const [diagReport, setDiagReport] = useState<DeviceDiagnosticReport | null>(null);
+  const [diagError, setDiagError] = useState<string | null>(null);
   const [aggStats, setAggStats] = useState<AggregateStreamStats>({
     totalBitrateKbps: 0,
     liveCount: 0,
@@ -184,6 +204,90 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
 
   const activeCameraId = soloCameraId || activeScreen?.slots[selectedSlotIdx] || cameras[0]?.id || null;
   const activeCamera = activeCameraId ? cameraMap.get(activeCameraId) || null : null;
+
+  const allMainMode = useMemo(() => {
+    if (cameras.length === 0) return false;
+    const mainCount = cameras.filter((c) => c.streamQuality === 'main').length;
+    return mainCount >= Math.ceil(cameras.length / 2);
+  }, [cameras]);
+
+  const handleBulkQualityToggle = async () => {
+    if (cameras.length === 0 || bulkQualityBusy) return;
+    const nextQuality: 'main' | 'sub' = allMainMode ? 'sub' : 'main';
+    setBulkQualityBusy(true);
+    try {
+      const res = await fetch('/api/cameras/bulk-quality', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ streamQuality: nextQuality }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (Array.isArray(data.cameras)) {
+        onCamerasUpdated?.(data.cameras);
+      }
+      onNotify(
+        nextQuality === 'main'
+          ? 'Все камеры переключены на Основной поток (HD)'
+          : 'Все камеры переключены на Дополнительный поток (SD)'
+      );
+    } catch {
+      onNotify('Не удалось переключить качество потоков');
+    } finally {
+      setBulkQualityBusy(false);
+    }
+  };
+
+  const runCameraDiagnostic = async (target: Camera) => {
+    setDiagTargetCamera(target);
+    setDiagOpen(true);
+    setDiagLoading(true);
+    setDiagError(null);
+    setDiagReport(null);
+    try {
+      const res = await fetch(`/api/cameras/${encodeURIComponent(target.id)}/diagnose`, {
+        method: 'POST',
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data?.error || `HTTP ${res.status}`);
+      }
+      setDiagReport(data as DeviceDiagnosticReport);
+    } catch (err) {
+      setDiagError(`Ошибка диагностики: ${String(err)}`);
+    } finally {
+      setDiagLoading(false);
+    }
+  };
+
+  const handleApplyDiagnosticRtsp = async () => {
+    if (!diagTargetCamera || !diagReport || diagApplying) return;
+    setDiagApplying(true);
+    try {
+      const res = await fetch(`/api/cameras/${encodeURIComponent(diagTargetCamera.id)}/apply-rtsp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          brandId: diagReport.detectedBrandId,
+          streamTransport: diagReport.recommendedTransport,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+      if (Array.isArray(data.cameras)) {
+        onCamerasUpdated?.(data.cameras);
+      }
+      nvrStreamClient.retryRtspAll();
+      setDiagOpen(false);
+      onNotify(
+        `Обновлены RTSP-настройки (${data.updatedCount || 1} кан. на ${diagTargetCamera.ip}) и перезапущены потоки`
+      );
+    } catch (err) {
+      onNotify(`Не удалось применить настройки RTSP: ${String(err)}`);
+    } finally {
+      setDiagApplying(false);
+    }
+  };
 
   const updateActiveScreen = (updater: (scr: ScreenWorkspace) => ScreenWorkspace) => {
     const next = screens.map((s) => (s.id === activeScreen.id ? updater(s) : s));
@@ -1071,6 +1175,42 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                 </div>
               )}
 
+              {cameras.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    disabled={bulkQualityBusy}
+                    title={
+                      allMainMode
+                        ? 'Сейчас включён Основной поток (HD) — нажать для переключения всех камер на SD'
+                        : 'Сейчас включён Доп. поток (SD) — нажать для переключения всех камер на Основной HD'
+                    }
+                    onClick={handleBulkQualityToggle}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-mono font-semibold rounded border transition-colors whitespace-nowrap shrink-0 ${
+                      allMainMode
+                        ? 'bg-[#1E3A8A]/45 border-[#2563EB] text-[#93C5FD] hover:text-white'
+                        : 'bg-[#171E2B] border-[#263246] text-[#CBD5E1] hover:text-white'
+                    }`}
+                  >
+                    {bulkQualityBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : null}
+                    {allMainMode ? 'Все: HD' : 'Все: SD'}
+                  </button>
+
+                  <button
+                    type="button"
+                    title="Проверить ONVIF, ISAPI, RTSP-порт 554 и кодеки регистратора (пароль уже сохранён)"
+                    onClick={() => {
+                      const target = activeCamera || cameras[0];
+                      if (target) void runCameraDiagnostic(target);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border bg-[#171E2B] border-[#263246] text-[#CBD5E1] hover:text-white hover:bg-[#1F2A3C] transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Wrench className="w-3.5 h-3.5 text-[#60A5FA]" />
+                    Диагностика RTSP
+                  </button>
+                </>
+              )}
+
               <button
                 type="button"
                 onClick={() => setShowOsd((v) => !v)}
@@ -1134,17 +1274,32 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                   : aggStats.hevcTip}
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                nvrStreamClient.retryRtspAll();
-                onNotify('Повторная попытка подключения всех камер по нативному RTSP…');
-              }}
-              className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#292524] hover:bg-[#44403C] border border-[#92400E] rounded text-[#FDE68A] font-medium whitespace-nowrap shrink-0 transition-colors"
-            >
-              <RefreshCw className="w-3 h-3" />
-              Повторить RTSP
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {cameras.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = activeCamera || cameras[0];
+                    if (target) void runCameraDiagnostic(target);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#1E3A8A]/60 hover:bg-[#1D4ED8] border border-[#3B82F6]/60 rounded text-[#DBEAFE] font-medium whitespace-nowrap shrink-0 transition-colors"
+                >
+                  <Wrench className="w-3 h-3" />
+                  Диагностика RTSP
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  nvrStreamClient.retryRtspAll();
+                  onNotify('Повторная попытка подключения всех камер по нативному RTSP…');
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#292524] hover:bg-[#44403C] border border-[#92400E] rounded text-[#FDE68A] font-medium whitespace-nowrap shrink-0 transition-colors"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Повторить RTSP
+              </button>
+            </div>
           </div>
         )}
 
@@ -1210,6 +1365,167 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
           </div>
         )}
       </main>
+
+      {/* In-Monitor 1-Click RTSP / ONVIF Diagnostic Modal */}
+      {diagOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setDiagOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-2xl max-h-[86vh] flex flex-col bg-[#11161F] border border-[#263246] rounded-lg shadow-2xl overflow-hidden"
+          >
+            {/* Header */}
+            <div className="px-5 py-3.5 border-b border-[#222C3D] flex items-center justify-between gap-3 bg-[#0D121A]">
+              <div className="min-w-0">
+                <h2 className="text-sm font-semibold text-white flex items-center gap-2">
+                  <Wrench className="w-4 h-4 text-[#60A5FA] shrink-0" />
+                  Диагностика RTSP / ONVIF —{' '}
+                  <span className="font-mono text-[#93C5FD]">{diagTargetCamera?.ip || ''}</span>
+                </h2>
+                <p className="text-[11px] text-[#94A3B8] mt-0.5 truncate">
+                  {diagTargetCamera?.name} · проверка ONVIF GetStreamUri, ISAPI кодеков, RTSP Digest :554 и декодирования FFmpeg
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDiagOpen(false)}
+                className="p-1.5 text-[#94A3B8] hover:text-white hover:bg-[#1E293B] rounded transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Body */}
+            <div className="flex-1 overflow-y-auto p-5 space-y-4">
+              {diagLoading && (
+                <div className="py-10 flex flex-col items-center justify-center text-center gap-3">
+                  <Loader2 className="w-7 h-7 animate-spin text-[#2563EB]" />
+                  <div>
+                    <p className="text-xs font-medium text-white">
+                      Выполняется проверка {diagTargetCamera?.ip} (до 10 секунд)…
+                    </p>
+                    <p className="text-[11px] text-[#94A3B8] mt-1">
+                      Опрос портов, ONVIF SOAP GetStreamUri, ISAPI-каналов и захват RTSP-кадра через FFmpeg
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {!diagLoading && diagError && (
+                <div className="p-4 bg-[#2A1215] border border-[#7F1D1D] rounded-md text-xs text-[#FCA5A5]">
+                  {diagError}
+                </div>
+              )}
+
+              {!diagLoading && diagReport && (
+                <>
+                  {/* Summary Box */}
+                  <div
+                    className={`p-3.5 rounded-md border text-xs leading-relaxed ${
+                      diagReport.ffmpegFrameOk
+                        ? 'bg-[#052E16]/50 border-[#166534] text-[#BBF7D0]'
+                        : diagReport.streamEncryptionSuspected
+                        ? 'bg-[#451A03]/50 border-[#B45309] text-[#FDE68A]'
+                        : 'bg-[#171E2B] border-[#263246] text-[#E2E8F0]'
+                    }`}
+                  >
+                    <div className="font-semibold mb-1">
+                      {diagReport.detectedModel} · {diagReport.detectedChannels} кан. · Рекомендуемый транспорт:{' '}
+                      <span className="font-mono">{diagReport.recommendedTransport}</span>
+                    </div>
+                    <p>{diagReport.summary}</p>
+                  </div>
+
+                  {/* ONVIF discovered URIs */}
+                  {diagReport.onvifStreamUris && diagReport.onvifStreamUris.length > 0 && (
+                    <div className="p-3 bg-[#0A0D12] border border-[#222C3D] rounded-md">
+                      <p className="text-[11px] font-semibold text-[#93C5FD] mb-1.5">
+                        Найденные RTSP-пути через ONVIF GetStreamUri:
+                      </p>
+                      <div className="space-y-1 font-mono text-[11px] text-[#CBD5E1]">
+                        {diagReport.onvifStreamUris.map((uri, idx) => (
+                          <div key={idx} className="truncate">
+                            {uri}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Step-by-step table */}
+                  <div className="space-y-2">
+                    {diagReport.steps.map((step) => (
+                      <div
+                        key={step.id}
+                        className="p-3 bg-[#0D121A] border border-[#1E2736] rounded-md flex items-start gap-2.5"
+                      >
+                        {step.status === 'ok' && (
+                          <CheckCircle2 className="w-4 h-4 text-[#4ADE80] shrink-0 mt-0.5" />
+                        )}
+                        {step.status === 'warn' && (
+                          <AlertTriangle className="w-4 h-4 text-[#F59E0B] shrink-0 mt-0.5" />
+                        )}
+                        {step.status === 'error' && (
+                          <XCircle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
+                        )}
+                        {step.status === 'info' && (
+                          <Info className="w-4 h-4 text-[#60A5FA] shrink-0 mt-0.5" />
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-semibold text-[#F1F5F9]">{step.label}</div>
+                          <div className="text-[11px] text-[#94A3B8] mt-0.5 break-words">{step.detail}</div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+
+            {/* Footer Actions */}
+            <div className="px-5 py-3 border-t border-[#222C3D] bg-[#0D121A] flex items-center justify-between gap-3">
+              <button
+                type="button"
+                disabled={diagLoading || !diagTargetCamera}
+                onClick={() => {
+                  if (diagTargetCamera) void runCameraDiagnostic(diagTargetCamera);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#171E2B] hover:bg-[#222E42] border border-[#263246] rounded text-[#E2E8F0] disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${diagLoading ? 'animate-spin' : ''}`} />
+                Повторить тест
+              </button>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setDiagOpen(false)}
+                  className="px-3 py-1.5 text-xs font-medium text-[#94A3B8] hover:text-white"
+                >
+                  Закрыть
+                </button>
+                {diagReport && (
+                  <button
+                    type="button"
+                    disabled={diagApplying}
+                    onClick={handleApplyDiagnosticRtsp}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded disabled:opacity-50"
+                  >
+                    {diagApplying ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    )}
+                    Применить и перезапустить RTSP
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

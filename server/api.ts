@@ -278,6 +278,122 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
     }
   });
 
+  // 1-click diagnostics for an already-connected camera/DVR using its stored server-side password
+  app.post('/api/cameras/:id/diagnose', async (req, res) => {
+    try {
+      const cam = nvrStore.getCameraById(req.params.id);
+      if (!cam) {
+        res.status(404).json({ error: 'Камера или регистратор не найдены.' });
+        return;
+      }
+      const password = nvrStore.getCameraPassword(cam.id) || '';
+      const ff = resolveFfmpegBinary();
+      const report = await diagnoseTargetDevice({
+        ip: cam.ip,
+        port: cam.port || 554,
+        httpPort: cam.httpPort || 80,
+        username: cam.username || 'admin',
+        password,
+        brandId: cam.brandId,
+        ffmpegBin: ff.bin,
+        ffmpegAvailable: ff.available,
+      });
+      res.json(report);
+    } catch (err) {
+      res.status(500).json({ error: 'Ошибка диагностики камеры', details: String(err) });
+    }
+  });
+
+  // Apply discovered brand/RTSP settings to all channels sharing the same DVR IP and restart RTSP immediately
+  app.post('/api/cameras/:id/apply-rtsp', (req, res) => {
+    const cam = nvrStore.getCameraById(req.params.id);
+    if (!cam) {
+      res.status(404).json({ error: 'Камера не найдена.' });
+      return;
+    }
+    const brandId = typeof req.body?.brandId === 'string' ? req.body.brandId : cam.brandId || 'hikvision';
+    const transport = normalizeTransport(req.body?.streamTransport || 'auto');
+    const profile = getBrandProfile(brandId);
+    const allCams = nvrStore.getPublicState().cameras;
+    const sameHost = allCams.filter((c) => c.ip === cam.ip);
+
+    for (const target of sameHost) {
+      const pwd = nvrStore.getCameraPassword(target.id) || '';
+      const ch = target.channelNumber || 1;
+      const maskedMain = buildChannelRtspUrl({
+        ip: target.ip,
+        port: target.port,
+        brandId: profile.id,
+        channelNumber: ch,
+        streamType: 'main',
+        username: target.username,
+        password: pwd,
+        maskPassword: true,
+      });
+      const maskedSub = buildChannelRtspUrl({
+        ip: target.ip,
+        port: target.port,
+        brandId: profile.id,
+        channelNumber: ch,
+        streamType: 'sub',
+        username: target.username,
+        password: pwd,
+        maskPassword: true,
+      });
+      const secretMain = buildChannelRtspUrl({
+        ip: target.ip,
+        port: target.port,
+        brandId: profile.id,
+        channelNumber: ch,
+        streamType: 'main',
+        username: target.username,
+        password: pwd,
+        maskPassword: false,
+      });
+      const secretSub = buildChannelRtspUrl({
+        ip: target.ip,
+        port: target.port,
+        brandId: profile.id,
+        channelNumber: ch,
+        streamType: 'sub',
+        username: target.username,
+        password: pwd,
+        maskPassword: false,
+      });
+      nvrStore.updateCamera(
+        target.id,
+        {
+          brandId: profile.id,
+          brandLabel: profile.name.split(' /')[0],
+          streamTransport: transport,
+          rtspMainUrl: maskedMain,
+          rtspSubUrl: maskedSub,
+        },
+        undefined,
+        { main: secretMain, sub: secretSub }
+      );
+    }
+
+    streamHub.retryAllRtsp();
+    res.json({
+      updatedCount: sameHost.length,
+      cameras: nvrStore.getPublicState().cameras,
+    });
+  });
+
+  // Bulk Main HD / Sub SD switch across all cameras
+  app.post('/api/cameras/bulk-quality', (req, res) => {
+    const quality = req.body?.streamQuality === 'main' ? 'main' : 'sub';
+    const allCams = nvrStore.getPublicState().cameras;
+    for (const c of allCams) {
+      nvrStore.updateCamera(c.id, { streamQuality: quality });
+    }
+    res.json({
+      streamQuality: quality,
+      cameras: nvrStore.getPublicState().cameras,
+    });
+  });
+
   app.post('/api/cameras/probe', async (req, res) => {
     const ip = String(req.body?.ip || '').trim();
     const port = Number(req.body?.port || 554);

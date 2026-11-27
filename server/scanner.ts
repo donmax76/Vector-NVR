@@ -16,6 +16,7 @@ import { PROBE_RTSP_CANDIDATES, buildRtspUrl } from '../src/data/rtspProfiles.ts
 import {
   buildDigestAuthHeader,
   fetchHikvisionIsapiPicture,
+  fetchOnvifStreamUris,
   inspectHikvisionStreamingChannels,
   isPrivateLanIpv4,
   isValidJpegBuffer,
@@ -1144,6 +1145,8 @@ function testFfmpegSingleFrame(
         '-an',
         '-frames:v',
         '1',
+        '-flush_packets',
+        '1',
         '-f',
         'image2pipe',
         '-vcodec',
@@ -1382,19 +1385,81 @@ export async function diagnoseTargetDevice(params: {
     });
   }
 
+  // Step 4b: ONVIF Media GetProfiles + GetStreamUri (returns exact canonical RTSP URIs from DVR!)
+  let onvifStreamUris: string[] = [];
+  let onvifFirstRtspUri: string | undefined;
+  if (openPorts.includes(httpPort)) {
+    const onvifMedia = await fetchOnvifStreamUris({
+      ip,
+      httpPort,
+      username,
+      password,
+      maxChannels: 4,
+      forceRefresh: true,
+    });
+    if (onvifMedia.streams.length > 0) {
+      onvifStreamUris = onvifMedia.streams.slice(0, 6).map((s) => s.maskedUri);
+      const preferred =
+        onvifMedia.streams.find((s) => s.channelNumber === 1 && s.quality === 'sub') ||
+        onvifMedia.streams[0];
+      onvifFirstRtspUri = preferred?.rtspUri;
+      steps.push({
+        id: 'onvif-uris',
+        label: 'ONVIF GetStreamUri (реальные RTSP-ссылки)',
+        status: 'ok',
+        detail: `Получено ${onvifMedia.streams.length} профилей (${preferred.codec} ${preferred.width}×${preferred.height}) · Пример: ${preferred.maskedUri}`,
+      });
+    } else if (onvifMedia.error) {
+      steps.push({
+        id: 'onvif-uris',
+        label: 'ONVIF GetStreamUri',
+        status: 'info',
+        detail: onvifMedia.error,
+      });
+    }
+  }
+
   // Step 5: RTSP Digest DESCRIBE check
   let rtspDescribeOk = false;
   let recommendedRtspPath: string | undefined;
   let rtspAuthError = false;
 
   if (openPorts.includes(rtspPort)) {
-    const rtspPathsToTry =
-      detectedBrandId === 'hikvision'
-        ? ['/Streaming/Channels/102', '/Streaming/Channels/101', '/h264/ch1/sub/av_stream', '/h264/ch1/main/av_stream']
-        : ['/Streaming/Channels/102', '/cam/realmonitor?channel=1&subtype=1', '/live/ch00_1', '/stream1'];
+    const onvifPath = (() => {
+      if (!onvifFirstRtspUri) return null;
+      try {
+        const u = new URL(onvifFirstRtspUri);
+        return u.pathname + u.search;
+      } catch {
+        return null;
+      }
+    })();
+
+    const rtspPathsToTry = Array.from(
+      new Set(
+        [
+          onvifPath,
+          ...(detectedBrandId === 'hikvision'
+            ? [
+                '/Streaming/Channels/102',
+                '/Streaming/Channels/101',
+                '/ISAPI/Streaming/channels/102',
+                '/h264/ch1/sub/av_stream',
+                '/h264/ch1/main/av_stream',
+              ]
+            : [
+                '/Streaming/Channels/102',
+                '/Streaming/Channels/101',
+                '/cam/realmonitor?channel=1&subtype=1',
+                '/live/ch00_1',
+                '/stream1',
+              ]),
+        ].filter((x): x is string => Boolean(x))
+      )
+    );
 
     for (const p of rtspPathsToTry) {
-      const r = await sendRtspDescribe(ip, rtspPort, `rtsp://${ip}:${rtspPort}${p}`, username, password, 1500);
+      const r = await sendRtspDescribe(ip, rtspPort, `rtsp://${ip}:${rtspPort}${p}`, username, password, 2000);
       if (r.ok) {
         rtspDescribeOk = true;
         recommendedRtspPath = p;
@@ -1424,13 +1489,14 @@ export async function diagnoseTargetDevice(params: {
     }
   }
 
-  // Step 6: Real 1-frame FFmpeg decode test (catches Stream Encryption!)
+  // Step 6: Real 1-frame FFmpeg decode test (9s window for long-GOP H.265/H.265+)
   let ffmpegFrameOk = false;
   let streamEncryptionSuspected = false;
 
   if (rtspDescribeOk && recommendedRtspPath && params.ffmpegAvailable && params.ffmpegBin) {
-    const testUrl = buildRtspUrl(ip, rtspPort, recommendedRtspPath, username, password, false);
-    const ffRes = await testFfmpegSingleFrame(params.ffmpegBin, testUrl, 5500);
+    const testUrl =
+      onvifFirstRtspUri || buildRtspUrl(ip, rtspPort, recommendedRtspPath, username, password, false);
+    const ffRes = await testFfmpegSingleFrame(params.ffmpegBin, testUrl, 9000);
     ffmpegFrameOk = ffRes.ok;
     const lowerErr = ffRes.stderr.toLowerCase();
     if (
@@ -1445,13 +1511,13 @@ export async function diagnoseTargetDevice(params: {
 
     steps.push({
       id: 'ffmpeg-test',
-      label: 'Декодирование видеокадра (FFmpeg)',
+      label: 'Декодирование видеокадра (FFmpeg по RTSP)',
       status: ffRes.ok ? 'ok' : 'warn',
       detail: ffRes.ok
-        ? `Живой кадр успешно декодирован (${Math.round(ffRes.bytes / 1024)} КБ)!`
+        ? `Живой кадр по RTSP успешно декодирован (${Math.round(ffRes.bytes / 1024)} КБ)! Можно смотреть на 25 FPS.`
         : streamEncryptionSuspected
-        ? `RTSP открылся, но кадр не декодирован — вероятно включён Stream Encryption на HVR (${ffRes.stderr.slice(0, 100) || 'таймаут кадра'}).`
-        : `FFmpeg ошибка: ${ffRes.stderr.slice(0, 140) || 'нет кадра за 5 сек'}`,
+        ? `RTSP открылся (200 OK), но видеокадр не декодируется (${ffRes.stderr.slice(0, 120) || 'таймаут 9 сек'}). Вероятно, прошивка DVR шифрует локальный RTSP при включённом Stream Encryption.`
+        : `FFmpeg ошибка: ${ffRes.stderr.slice(0, 160) || 'нет кадра за 9 сек'}`,
     });
   }
 
@@ -1460,12 +1526,12 @@ export async function diagnoseTargetDevice(params: {
 
   if (ffmpegFrameOk) {
     recommendedTransport = 'auto';
-    summary = `Готово к работе! RTSP и FFmpeg подтверждены (${detectedModel}, ${detectedChannels} кан.).`;
+    summary = `RTSP и FFmpeg работают отлично (${detectedModel}, ${detectedChannels} кан.)! Нажмите «Применить», чтобы перевести все каналы на быстрый RTSP 25 FPS.`;
   } else if (isapiPictureOk) {
-    recommendedTransport = 'isapi_http';
+    recommendedTransport = 'auto';
     summary = streamEncryptionSuspected
-      ? `Порт 80 HTTP ISAPI отдаёт живые кадры! RTSP заблокирован/зашифрован (снимите Stream Encryption на HVR) — рекомендуем режим «HTTP ISAPI (порт 80)» или «Авто».`
-      : `Живые кадры успешно получены по HTTP ISAPI (порт ${httpPort})! Можно сразу подключать ${detectedChannels} кан.`;
+      ? `Порт 80 ISAPI отдаёт кадры, но RTSP-видео не декодируется (вероятно, прошивка DVR шифрует поток из-за Stream Encryption). Примечание: отключение Stream Encryption в меню DVR не отключает просмотр с телефона через Hik-Connect — приложение продолжит работать по паролю аккаунта.`
+      : `Живые кадры получены по HTTP ISAPI (порт ${httpPort}). Проверьте статус RTSP выше.`;
   } else if (rtspDescribeOk) {
     recommendedTransport = 'auto';
     summary = `RTSP (порт ${rtspPort}) отвечает 200 OK. Подключите устройство в режиме «Авто».`;
@@ -1486,6 +1552,7 @@ export async function diagnoseTargetDevice(params: {
     detectedChannels,
     recommendedTransport,
     recommendedRtspPath,
+    onvifStreamUris: onvifStreamUris.length > 0 ? onvifStreamUris : undefined,
     isapiPictureOk,
     rtspDescribeOk,
     ffmpegFrameOk,
