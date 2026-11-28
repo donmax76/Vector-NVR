@@ -2,6 +2,7 @@ import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } f
 import { AlertTriangle, Loader2, RefreshCw, VideoOff, Zap } from 'lucide-react';
 import type { Camera, StreamQuality, StreamTransportMode } from '../types/nvr';
 import { nvrStreamClient, type LiveStreamStatus } from '../utils/streamClient';
+import { clientLog } from '../utils/clientLogger';
 
 export type VideoFitMode = 'auto16x9' | 'contain' | 'cover';
 
@@ -160,6 +161,9 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
     let mp4Queue: Array<{ data: Uint8Array; isKeyframe: boolean }> = [];
     let currentMimeCodec = 'video/mp4; codecs="avc1.42E01E"';
     let lastResyncAt = 0;
+    let zeroFpsStreak = 0;
+    let stallLoggedForCycle = false;
+    const camTag = `${camera.name} (${effectiveQuality})`;
 
     const cleanupMse = () => {
       mp4Queue = [];
@@ -186,13 +190,15 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
     };
 
     // Local MSE recovery: NEVER kills the server RTSP stream; simply replays cached [init + latest IDR GOP]
-    const triggerLocalResync = () => {
+    const triggerLocalResync = (reason: string) => {
       if (disposed) return;
       const now = Date.now();
-      if (now - lastResyncAt < 650) return;
+      if (now - lastResyncAt < 1200) return;
       lastResyncAt = now;
+      zeroFpsStreak = 0;
+      stallLoggedForCycle = false;
       cleanupMse();
-      nvrStreamClient.resync(camera.id, effectiveQuality);
+      nvrStreamClient.resync(camera.id, effectiveQuality, `${camTag}: ${reason}`);
     };
 
     const flushMp4Queue = () => {
@@ -205,7 +211,12 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
         sourceBuffer.appendBuffer(next.data as unknown as BufferSource);
       } catch (err) {
         const name = (err as DOMException)?.name || '';
+        const msg = (err as DOMException)?.message || String(err);
         if (name === 'QuotaExceededError') {
+          clientLog('WARN', 'PLAYER', 'MSE QuotaExceededError — очистка старого буфера', {
+            camera: camTag,
+            detail: msg,
+          });
           // Evict old buffered video and retry next chunk
           mp4Queue.unshift(next);
           try {
@@ -221,8 +232,12 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
             // ignore
           }
         } else {
+          clientLog('ERROR', 'PLAYER', `Ошибка appendBuffer (${name || 'DOMException'})`, {
+            camera: camTag,
+            detail: `${msg} | mime=${currentMimeCodec} | chunk=${next.data.byteLength}B`,
+          });
           // Local MSE decode/buffer hiccup -> resync cleanly from server GOP cache without killing RTSP!
-          triggerLocalResync();
+          triggerLocalResync(`appendBuffer:${name || 'error'}`);
         }
       }
     };
@@ -250,13 +265,21 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
         }
       });
 
-      if (!chosenMime) return;
+      if (!chosenMime) {
+        clientLog('ERROR', 'PLAYER', `Браузер не поддерживает MIME-тип видеопотока: ${mimeCandidate}`, {
+          camera: camTag,
+          detail: `Проверенные варианты: ${candidates.join(', ')}`,
+        });
+        return;
+      }
       currentMimeCodec = chosenMime;
 
       const ms = new MediaSource();
       mediaSource = ms;
       mediaSourceUrl = URL.createObjectURL(ms);
       mp4Queue = [{ data: initChunk, isKeyframe: true }];
+      zeroFpsStreak = 0;
+      stallLoggedForCycle = false;
 
       setRenderMode('mse');
       if (objectUrlRef.current) {
@@ -291,12 +314,20 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
             });
             sb.addEventListener('error', () => {
               if (!disposed) {
-                triggerLocalResync();
+                clientLog('ERROR', 'PLAYER', 'Событие error на MSE SourceBuffer', {
+                  camera: camTag,
+                  detail: `mime=${currentMimeCodec}`,
+                });
+                triggerLocalResync('sourcebuffer_error');
               }
             });
             flushMp4Queue();
-          } catch {
-            triggerLocalResync();
+          } catch (err) {
+            clientLog('ERROR', 'PLAYER', `Ошибка addSourceBuffer(${currentMimeCodec})`, {
+              camera: camTag,
+              detail: String(err),
+            });
+            triggerLocalResync('add_sourcebuffer_error');
           }
         },
         { once: true }
@@ -398,6 +429,34 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
         setLiveBitrateKbps(effectiveKbps);
         setLiveFps(effectiveFps);
         nvrStreamClient.reportClientMetrics(camera.id, effectiveQuality, effectiveFps, effectiveKbps);
+
+        // Detect sustained 0 FPS live stall in MSE player while window is visible
+        if (mediaSource && !document.hidden) {
+          if (measuredFps > 0) {
+            zeroFpsStreak = 0;
+            stallLoggedForCycle = false;
+          } else {
+            zeroFpsStreak += 1;
+            if (zeroFpsStreak >= 5 && !stallLoggedForCycle) {
+              stallLoggedForCycle = true;
+              const v = videoRef.current;
+              const bufInfo =
+                v && v.buffered.length > 0
+                  ? `${v.buffered.start(0).toFixed(2)}..${v.buffered.end(v.buffered.length - 1).toFixed(2)}`
+                  : 'empty';
+              clientLog('WARN', 'PLAYER', 'Видеоплеер завис на 0 fps более 5с (живой поток) — локальный resync', {
+                camera: camTag,
+                detail: `readyState=${v?.readyState ?? -1} paused=${v?.paused ?? true} curTime=${
+                  v?.currentTime?.toFixed(2) ?? '0'
+                } buf=${bufInfo} rx=${clientKbps}kbps queue=${mp4Queue.length}`,
+              });
+              triggerLocalResync('fps_stall_5s');
+            }
+          }
+        }
+      } else {
+        zeroFpsStreak = 0;
+        stallLoggedForCycle = false;
       }
 
       bytesWindow = 0;
@@ -446,7 +505,10 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
           if (lastKeyIdx > 0) {
             mp4Queue.splice(0, lastKeyIdx);
           } else if (mp4Queue.length > 32) {
-            triggerLocalResync();
+            clientLog('WARN', 'PLAYER', `Переполнение очереди fMP4 (${mp4Queue.length} чанков без IDR) — resync`, {
+              camera: camTag,
+            });
+            triggerLocalResync('queue_overflow');
             return;
           }
         }
@@ -548,6 +610,14 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
             setResolution({ w: v.videoWidth, h: v.videoHeight });
             setMseHasVideo(true);
           }
+        }}
+        onError={() => {
+          const v = videoRef.current;
+          const err = v?.error;
+          clientLog('ERROR', 'PLAYER', `Ошибка HTML5 <video> (code=${err?.code ?? 'unknown'})`, {
+            camera: `${camera.name} (${effectiveQuality})`,
+            detail: err?.message || `readyState=${v?.readyState ?? -1} networkState=${v?.networkState ?? -1}`,
+          });
         }}
         style={{
           transform: `scale(${zoom}) translate(${tx}%, ${ty}%)`,

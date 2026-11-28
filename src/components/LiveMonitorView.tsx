@@ -13,6 +13,7 @@ import {
   Crosshair,
   Eye,
   EyeOff,
+  FileText,
   Grid2x2,
   Home,
   Info,
@@ -51,6 +52,7 @@ import type {
   StreamTransportMode,
 } from '../types/nvr';
 import { CameraCanvasFeed, formatBitrate, type CameraFeedHandle, type VideoFitMode } from './CameraCanvasFeed';
+import { DiagnosticLogModal } from './DiagnosticLogModal';
 import { nvrAudio } from '../utils/audioSynth';
 import { nvrStreamClient, type AggregateStreamStats } from '../utils/streamClient';
 
@@ -142,6 +144,8 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   const [dragCameraId, setDragCameraId] = useState<string | null>(null);
   const [newPresetName, setNewPresetName] = useState('');
   const [fsOverlayVisible, setFsOverlayVisible] = useState(true);
+  const [logModalOpen, setLogModalOpen] = useState(false);
+  const [logErrorCount, setLogErrorCount] = useState(0);
   const [diagOpen, setDiagOpen] = useState(false);
   const [diagLoading, setDiagLoading] = useState(false);
   const [diagApplying, setDiagApplying] = useState(false);
@@ -179,6 +183,28 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   useEffect(() => {
     return nvrStreamClient.subscribeAggregateStats(setAggStats);
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    const syncLogErrorCount = async () => {
+      try {
+        const res = await fetch('/api/logs?limit=50');
+        if (!res.ok) return;
+        const json = (await res.json()) as { errorCount?: number };
+        if (active && typeof json.errorCount === 'number') {
+          setLogErrorCount(json.errorCount);
+        }
+      } catch {
+        // silent
+      }
+    };
+    void syncLogErrorCount();
+    const timer = window.setInterval(() => void syncLogErrorCount(), 8000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [aggStats.errorCount, logModalOpen]);
 
   // Auto-hide floating fullscreen controls after 3s of mouse inactivity
   useEffect(() => {
@@ -1455,6 +1481,23 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
 
               <button
                 type="button"
+                title="Открыть единый диагностический лог-файл (RTSP, FFmpeg и видеоплеер) — скачать или скопировать"
+                onClick={() => setLogModalOpen(true)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
+                  logErrorCount > 0
+                    ? 'bg-[#2A1215] border-[#991B1B] text-[#FECACA] hover:bg-[#3B171B]'
+                    : 'bg-[#171E2B] border-[#263246] text-[#CBD5E1] hover:text-white hover:bg-[#1F2A3C]'
+                }`}
+              >
+                <FileText className={`w-3.5 h-3.5 ${logErrorCount > 0 ? 'text-[#F87171]' : 'text-[#94A3B8]'}`} />
+                Лог
+                {logErrorCount > 0 && (
+                  <span className="font-mono text-[10px] font-bold text-[#FCA5A5]">{logErrorCount}</span>
+                )}
+              </button>
+
+              <button
+                type="button"
                 title="Пропорции кадра в ячейках: 16:9 Авто (без обрезки для 960×1080) / Вписать / Обрезать"
                 onClick={() =>
                   setVideoFitMode((m) => (m === 'auto16x9' ? 'contain' : m === 'contain' ? 'cover' : 'auto16x9'))
@@ -1562,6 +1605,14 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                   Диагностика RTSP
                 </button>
               )}
+              <button
+                type="button"
+                onClick={() => setLogModalOpen(true)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#2A1215] hover:bg-[#3B171B] border border-[#991B1B] rounded text-[#FECACA] font-medium whitespace-nowrap shrink-0 transition-colors"
+              >
+                <FileText className="w-3 h-3" />
+                Лог-файл
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -1952,17 +2003,30 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
 
             {/* Footer Actions */}
             <div className="px-5 py-3 border-t border-[#222C3D] bg-[#0D121A] flex items-center justify-between gap-3">
-              <button
-                type="button"
-                disabled={diagLoading || !diagTargetCamera}
-                onClick={() => {
-                  if (diagTargetCamera) void runCameraDiagnostic(diagTargetCamera);
-                }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#171E2B] hover:bg-[#222E42] border border-[#263246] rounded text-[#E2E8F0] disabled:opacity-50"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${diagLoading ? 'animate-spin' : ''}`} />
-                Повторить тест
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={diagLoading || !diagTargetCamera}
+                  onClick={() => {
+                    if (diagTargetCamera) void runCameraDiagnostic(diagTargetCamera);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#171E2B] hover:bg-[#222E42] border border-[#263246] rounded text-[#E2E8F0] disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${diagLoading ? 'animate-spin' : ''}`} />
+                  Повторить тест
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDiagOpen(false);
+                    setLogModalOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#171E2B] hover:bg-[#222E42] border border-[#263246] rounded text-[#CBD5E1] hover:text-white"
+                >
+                  <FileText className="w-3.5 h-3.5 text-[#60A5FA]" />
+                  Открыть лог-файл
+                </button>
+              </div>
 
               <div className="flex items-center gap-2">
                 <button
@@ -1992,6 +2056,12 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
           </div>
         </div>
       )}
+
+      <DiagnosticLogModal
+        open={logModalOpen}
+        onClose={() => setLogModalOpen(false)}
+        onNotify={onNotify}
+      />
     </div>
   );
 };

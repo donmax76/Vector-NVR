@@ -1,4 +1,5 @@
 import type { StreamQuality } from '../types/nvr';
+import { clientLog } from './clientLogger';
 
 export type ActiveStreamTransport =
   | 'rtsp_h264'
@@ -68,6 +69,30 @@ class NvrStreamClient {
   private getHevcSupported(): boolean {
     if (this.hevcSupported === null) {
       this.hevcSupported = detectHevcMseSupport();
+      if (typeof MediaSource !== 'undefined') {
+        const avc = (() => {
+          try {
+            return MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01E"');
+          } catch {
+            return false;
+          }
+        })();
+        const hvc1 = (() => {
+          try {
+            return MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L93.B0"');
+          } catch {
+            return false;
+          }
+        })();
+        clientLog(
+          avc ? 'INFO' : 'ERROR',
+          'PLAYER',
+          `MSE поддержка кодеков: H.264(avc1)=${avc}, HEVC(hev1)=${this.hevcSupported}, HEVC(hvc1)=${hvc1}`,
+          { detail: `UA=${typeof navigator !== 'undefined' ? navigator.userAgent : 'unknown'}` }
+        );
+      } else {
+        clientLog('ERROR', 'PLAYER', 'MediaSource (MSE) недоступен в этом браузере/окне');
+      }
     }
     return this.hevcSupported;
   }
@@ -176,6 +201,7 @@ class NvrStreamClient {
 
       ws.onopen = () => {
         const hevcSupported = this.getHevcSupported();
+        clientLog('INFO', 'WS', `WebSocket потоков подключён (подписок: ${this.listenersByKey.size})`);
         for (const key of this.listenersByKey.keys()) {
           const [cameraId, quality] = key.split('::');
           this.sendJson({ type: 'subscribe', cameraId, quality, hevcSupported });
@@ -207,17 +233,24 @@ class NvrStreamClient {
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         if (this.ws === ws) this.ws = null;
         if (!this.intentionallyClosed && this.listenersByKey.size > 0) {
+          clientLog(
+            'WARN',
+            'WS',
+            `WebSocket потоков закрыт (code=${ev.code}, clean=${ev.wasClean}) — переподключение через 1.2с`,
+            { detail: ev.reason || undefined }
+          );
           this.scheduleReconnect();
         }
       };
 
       ws.onerror = () => {
-        // close event handles reconnect
+        clientLog('ERROR', 'WS', 'Ошибка соединения WebSocket /ws/streams');
       };
-    } catch {
+    } catch (err) {
+      clientLog('ERROR', 'WS', `Не удалось создать WebSocket /ws/streams: ${String(err)}`);
       this.scheduleReconnect();
     }
   }
@@ -350,7 +383,10 @@ class NvrStreamClient {
   }
 
   // Non-destructive local MSE recovery: asks server to resend [init + latest IDR GOP] without killing RTSP!
-  resync(cameraId: string, quality: StreamQuality) {
+  resync(cameraId: string, quality: StreamQuality, reason?: string) {
+    clientLog('WARN', 'PLAYER', `Локальный resync MSE (${quality})${reason ? `: ${reason}` : ''}`, {
+      camera: cameraId,
+    });
     this.ensureSocket();
     this.sendJson({
       type: 'resync',
@@ -361,6 +397,7 @@ class NvrStreamClient {
   }
 
   restart(cameraId: string, quality: StreamQuality) {
+    clientLog('INFO', 'WS', `Ручной перезапуск потока (${quality})`, { camera: cameraId });
     this.ensureSocket();
     this.sendJson({
       type: 'restart',
@@ -371,6 +408,7 @@ class NvrStreamClient {
   }
 
   retryRtspAll() {
+    clientLog('INFO', 'WS', 'Запрошен повторный запуск RTSP для всех камер');
     this.ensureSocket();
     this.sendJson({ type: 'retry_rtsp' });
   }

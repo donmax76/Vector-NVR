@@ -10,6 +10,7 @@ import {
   maskCredentialsInText,
 } from './digestAuth.ts';
 import { findDeviceIpByMacViaSadp } from './scanner.ts';
+import { nvrLog } from './logger.ts';
 import { buildChannelRtspUrl, buildRtspUrl, getBrandProfile } from '../src/data/rtspProfiles.ts';
 import type { Camera, StreamQuality, StreamTransportMode } from '../src/types/nvr.ts';
 
@@ -450,6 +451,7 @@ class StreamWorker {
   private retryTimer: NodeJS.Timeout | null = null;
   private staggerTimer: NodeJS.Timeout | null = null;
   private firstFrameTimer: NodeJS.Timeout | null = null;
+  private stallTimer: NodeJS.Timeout | null = null;
   private statsTimer: NodeJS.Timeout | null = null;
   private coalesceTimer: NodeJS.Timeout | null = null;
 
@@ -842,6 +844,10 @@ class StreamWorker {
       clearTimeout(this.firstFrameTimer);
       this.firstFrameTimer = null;
     }
+    if (this.stallTimer) {
+      clearTimeout(this.stallTimer);
+      this.stallTimer = null;
+    }
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
@@ -913,6 +919,8 @@ class StreamWorker {
     });
 
     // 2) Alternate RTSP URL passthrough (only in TCP/Auto when distinct)
+    // NOTE: Never add an automatic H.265->H.264 transcode fallback for RTSP errors!
+    // Transcode is spawned dynamically ONLY if an actual hvcC (H.265) init header is received without GPU HEVC.
     if (secondUrl && rtspTransport === 'tcp') {
       list.push({
         kind: 'fmp4_copy',
@@ -921,14 +929,6 @@ class StreamWorker {
         label: `${secondUrl.tag} (TCP)`,
       });
     }
-
-    // 3) Last-resort native-resolution H.264 transcode ONLY if stream is H.265 without GPU HEVC
-    list.push({
-      kind: 'fmp4_transcode',
-      rtspTransport,
-      url: bestUrl.url,
-      label: `${bestUrl.tag} (H.265→H.264)`,
-    });
 
     return list;
   }
@@ -951,9 +951,12 @@ class StreamWorker {
     this.primaryRtspError = '';
     this.attemptLog = [];
 
+    const camTag = `${cam.name} [${this.quality}]`;
+
     // Anti-Lockout check: if this host recently returned 401/lock, pause immediately instead of hammering 8 channels!
     const existingLock = getHostAuthLock(cam.ip);
     if (existingLock) {
+      nvrLog.warn('RTSP', `Запуск приостановлен (Anti-Lockout): ${existingLock.reason}`, { camera: camTag });
       this.broadcastStatus('error', 'none', existingLock.reason, existingLock.reason);
       return;
     }
@@ -965,12 +968,17 @@ class StreamWorker {
     this.candidateIndex = 0;
 
     if (this.candidates.length === 0) {
+      nvrLog.error('RTSP', 'Нет корректного URL потока для подключения', { camera: camTag });
       this.broadcastStatus('error', 'none', 'Нет корректного URL потока для подключения');
       return;
     }
 
     const firstCandidate = this.candidates[0];
     const delayMs = firstCandidate.kind === 'isapi_http' ? 0 : reserveHostStartDelayMs(cam.ip);
+
+    nvrLog.info('RTSP', `Старт потока (${cam.ip}:${cam.port}, mode=${cam.streamTransport || 'auto'}, candidates=${this.candidates.length}, stagger=${delayMs}ms)`, {
+      camera: camTag,
+    });
 
     if (delayMs > 0) {
       this.broadcastStatus(
@@ -998,6 +1006,7 @@ class StreamWorker {
     if (this.stopped) return;
     this.stopCurrentRunner();
 
+    const camTag = `${cam.name} [${this.quality}]`;
     const safeReason = maskCredentialsInText(reason);
     const isAuthFailure =
       Boolean(authLockMeta?.locked) || /401|unauthorized|заблокирован|неверный логин/i.test(safeReason);
@@ -1010,6 +1019,10 @@ class StreamWorker {
       }
     }
 
+    nvrLog.warn('RTSP', `Кандидат ${this.currentCandidate?.label || '?'} завершён: ${safeReason}`, {
+      camera: camTag,
+    });
+
     // Immediate Anti-Lockout pause on 401 or DVR lockout (never spam all 8 channels with bad credentials!)
     if (isAuthFailure) {
       const pauseReason = authLockMeta?.locked
@@ -1020,20 +1033,27 @@ class StreamWorker {
         at: Date.now(),
         unlockAt: authLockMeta?.unlockTimeSec ? Date.now() + authLockMeta.unlockTimeSec * 1000 : undefined,
       });
+      nvrLog.error('RTSP', `Anti-Lockout активирован для ${cam.ip}: ${pauseReason}`, { camera: camTag });
       this.broadcastStatus('error', 'none', pauseReason, pauseReason);
       return;
     }
 
-    // If copy stream turned out to be H.265 on a GPU without HEVC support, jump straight to fmp4_transcode
-    if (authLockMeta?.jumpToTranscode) {
-      const transcodeIdx = this.candidates.findIndex(
-        (c, i) => i > this.candidateIndex && c.kind === 'fmp4_transcode'
-      );
-      if (transcodeIdx !== -1) {
-        this.candidateIndex = transcodeIdx;
-        this.runCandidate(cam, transcodeIdx);
-        return;
-      }
+    // ONLY when an actual H.265 (hvcC) header arrived on a GPU without HEVC support, spawn a dynamic transcode candidate
+    if (authLockMeta?.jumpToTranscode && this.currentCandidate?.url) {
+      const dynamicCandidate: TransportCandidate = {
+        kind: 'fmp4_transcode',
+        rtspTransport: this.currentCandidate.rtspTransport || 'tcp',
+        url: this.currentCandidate.url,
+        label: `${this.currentCandidate.label} (H.265→H.264)`,
+      };
+      this.candidates.push(dynamicCandidate);
+      const transcodeIdx = this.candidates.length - 1;
+      nvrLog.info('RTSP', `Обнаружен реальный H.265 без аппаратного HEVC — запуск конвертации H.265→H.264`, {
+        camera: camTag,
+      });
+      this.candidateIndex = transcodeIdx;
+      this.runCandidate(cam, transcodeIdx);
+      return;
     }
 
     const nextIdx = this.candidateIndex + 1;
@@ -1044,11 +1064,13 @@ class StreamWorker {
     }
 
     const finalMsg = maskCredentialsInText(this.primaryRtspError || safeReason);
+    nvrLog.error('RTSP', `Все кандидаты исчерпаны: ${finalMsg}`, { camera: camTag });
 
     // If host is unreachable (e.g. DHCP changed DVR IP) and we know its MAC, attempt SADP auto-healing!
     if (cam.macAddress && /таймаут|отклонил подключение|нет маршрута|timeout|EHOSTUNREACH|ECONNREFUSED/i.test(finalMsg)) {
       void tryAutoHealHostIpByMac(cam).then((healed) => {
         if (healed && !this.stopped && this.subscribers.size > 0) {
+          nvrLog.info('RTSP', `SADP автовосстановление обновило IP для MAC ${cam.macAddress}`, { camera: camTag });
           this.restart(true);
         }
       });
@@ -1110,22 +1132,21 @@ class StreamWorker {
   private runFfmpegFmp4(cam: Camera, candidate: TransportCandidate, ffmpegBin: string) {
     const rtspTransport = candidate.rtspTransport || 'tcp';
     const isTranscode = candidate.kind === 'fmp4_transcode';
+    const camTag = `${cam.name} [${this.quality}]`;
+    const startedAt = Date.now();
 
-    // CRITICAL: frag_every_frame + flush_packets 1 flushes EVERY video frame immediately (<0.3s)
-    // without ever waiting 4-8 seconds for the 2nd Hikvision H.265/H.265+ keyframe!
+    // CRITICAL: Do NOT pass version-specific -rw_timeout / -stimeout flags that break FFmpeg 5/6/7/8!
+    // Connection and live stalls are supervised cleanly by firstFrameTimer (11s) and stallTimer (15s).
     const movFlags = 'empty_moov+default_base_moof+frag_every_frame+omit_tfhd_offset';
 
     let args: string[];
     if (isTranscode) {
-      // Preserve exact native DVR resolution (NO scale=768 downscaling!) while converting H.265 -> H.264
       args = [
         '-hide_banner',
         '-loglevel',
         'error',
         '-rtsp_transport',
         rtspTransport,
-        '-rw_timeout',
-        '12000000',
         '-analyzeduration',
         '4000000',
         '-probesize',
@@ -1170,15 +1191,13 @@ class StreamWorker {
         'pipe:1',
       ];
     } else {
-      // Zero-CPU direct passthrough (-c:v copy) with 4s/4MB probe covering Hikvision 2s-4s GOP cleanly + 12s rw_timeout
+      // Zero-CPU direct passthrough (-c:v copy) with 4s/4MB probe covering Hikvision 2s-4s GOP cleanly
       args = [
         '-hide_banner',
         '-loglevel',
         'error',
         '-rtsp_transport',
         rtspTransport,
-        '-rw_timeout',
-        '12000000',
         '-analyzeduration',
         '4000000',
         '-probesize',
@@ -1204,6 +1223,11 @@ class StreamWorker {
       ];
     }
 
+    nvrLog.info('FFMPEG', `Spawn (${candidate.label})`, {
+      camera: camTag,
+      detail: `${ffmpegBin} ${args.join(' ')}`,
+    });
+
     let gotFirstFragment = false;
     let stderrBuf = '';
     let acc: Buffer = Buffer.alloc(0);
@@ -1217,24 +1241,50 @@ class StreamWorker {
     });
     this.ff = proc;
 
-    const timeoutMs = 11000;
+    const resetStallWatchdog = () => {
+      if (this.stallTimer) clearTimeout(this.stallTimer);
+      this.stallTimer = setTimeout(() => {
+        if (this.ff === proc && !this.stopped) {
+          const msg = `Поток завис (нет данных от FFmpeg 15 сек, ${candidate.label})`;
+          nvrLog.error('FFMPEG', msg, {
+            camera: camTag,
+            detail: stderrBuf.trim() || undefined,
+          });
+          this.advanceOrRetry(cam, msg);
+        }
+      }, 15_000);
+    };
+
+    const timeoutMs = 11_000;
     this.firstFrameTimer = setTimeout(() => {
       if (!gotFirstFragment && this.ff === proc && !this.stopped) {
         const msg = stderrBuf.trim()
           ? translateFfmpegError(stderrBuf)
           : `Нет RTSP-кадров за ${Math.round(timeoutMs / 1000)} сек (${candidate.label})`;
+        nvrLog.error('FFMPEG', `Таймаут первого кадра (${timeoutMs}ms): ${msg}`, {
+          camera: camTag,
+          detail: stderrBuf.trim() || 'stderr пуст (порт 554 не прислал видеопоток)',
+        });
         this.advanceOrRetry(cam, msg);
       }
     }, timeoutMs);
 
     proc.stderr?.on('data', (chunk: Buffer) => {
-      if (stderrBuf.length < 4096) {
-        stderrBuf += chunk.toString('utf8');
+      const text = chunk.toString('utf8');
+      if (stderrBuf.length < 8192) {
+        stderrBuf += text;
+      }
+      const trimmed = text.trim();
+      if (trimmed) {
+        nvrLog.warn('FFMPEG', `stderr: ${trimmed}`, { camera: camTag });
       }
     });
 
     proc.stdout?.on('data', (chunk: Buffer) => {
       if (this.ff !== proc || this.stopped) return;
+      if (gotFirstFragment) {
+        resetStallWatchdog();
+      }
       acc = acc.length === 0 ? chunk : Buffer.concat([acc, chunk]);
 
       if (acc.length > 6 * 1024 * 1024) {
@@ -1273,10 +1323,16 @@ class StreamWorker {
               this.mp4Meta = meta;
               this.mp4InitSegment = initSeg;
 
+              nvrLog.info(
+                'FFMPEG',
+                `Получен заголовок moov за ${Date.now() - startedAt}ms: codec=${meta.sourceCodec} ${meta.width}x${meta.height}`,
+                { camera: camTag, detail: `mime=${meta.mimeCodec} | isHevc=${meta.isHevc}` }
+              );
+
               if (!isTranscode && meta.isHevc && !this.allSubscribersSupportHevc()) {
                 this.advanceOrRetry(
                   cam,
-                  'Поток в H.265 (HEVC), видеокарта без аппаратного HEVC — переход на H.264',
+                  'Поток реально в H.265 (HEVC), видеокарта без аппаратного HEVC — переход на H.264',
                   { jumpToTranscode: true }
                 );
                 return;
@@ -1292,7 +1348,7 @@ class StreamWorker {
                 : 'rtsp_h264';
 
               const tipReason = isTranscode
-                ? 'Канал DVR работает в H.265 — переключение на H.264 в меню DVR дополнительно снизит нагрузку CPU'
+                ? 'Канал DVR реально передаёт H.265 — переключение доп. потока на H.264 в меню DVR снизит нагрузку CPU'
                 : undefined;
 
               this.broadcastStatus('live', activeMode, candidate.label, tipReason);
@@ -1315,6 +1371,10 @@ class StreamWorker {
                 clearTimeout(this.firstFrameTimer);
                 this.firstFrameTimer = null;
               }
+              resetStallWatchdog();
+              nvrLog.info('RTSP', `LIVE! Первый видеокадр получен за ${Date.now() - startedAt}ms (${candidate.label})`, {
+                camera: camTag,
+              });
             }
             this.enqueueMp4Fragment(frag, isKey);
           }
@@ -1324,14 +1384,19 @@ class StreamWorker {
 
     proc.on('error', (err) => {
       if (this.ff !== proc || this.stopped) return;
+      nvrLog.error('FFMPEG', `Ошибка процесса FFmpeg: ${err.message}`, { camera: camTag });
       this.advanceOrRetry(cam, `Ошибка запуска FFmpeg: ${err.message}`);
     });
 
-    proc.on('close', (code) => {
+    proc.on('close', (code, signal) => {
       if (this.ff !== proc || this.stopped) return;
       const reason = stderrBuf.trim()
         ? translateFfmpegError(stderrBuf)
-        : `Поток ${candidate.label} закрылся (код ${code ?? 0})`;
+        : `Поток ${candidate.label} закрылся (код ${code ?? 'null'}, сигнал ${signal ?? 'none'})`;
+      nvrLog.error('FFMPEG', `Процесс завершился (code=${code ?? 'null'}, signal=${signal ?? 'none'}): ${reason}`, {
+        camera: camTag,
+        detail: stderrBuf.trim() || undefined,
+      });
       this.advanceOrRetry(cam, reason);
     });
   }

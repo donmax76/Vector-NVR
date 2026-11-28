@@ -21,6 +21,7 @@ import {
 } from './digestAuth.ts';
 import { nvrStore, SNAPSHOTS_DIR } from './store.ts';
 import { NvrStreamHub } from './streamHub.ts';
+import { LOG_FILE_PATH, nvrLog, type LogLevel, type LogSource } from './logger.ts';
 import { buildChannelRtspUrl, buildRtspUrl, getBrandProfile } from '../src/data/rtspProfiles.ts';
 import type { Camera, ScheduleMatrix, ScreenWorkspace, StreamTransportMode } from '../src/types/nvr.ts';
 
@@ -68,6 +69,20 @@ export function resolveFfmpegBinary(): { bin: string; available: boolean; bundle
   }
 
   return { bin: 'ffmpeg', available: false, bundled: false };
+}
+
+let cachedFfmpegVersion: string | null = null;
+function getFfmpegVersionLine(bin: string, available: boolean): string {
+  if (!available) return 'FFmpeg не найден';
+  if (cachedFfmpegVersion) return cachedFfmpegVersion;
+  try {
+    const res = spawnSync(bin, ['-version'], { encoding: 'utf8', timeout: 2000, shell: false });
+    const first = (res.stdout || res.stderr || '').split(/\r?\n/)[0]?.trim();
+    cachedFfmpegVersion = first || 'unknown';
+    return cachedFfmpegVersion;
+  } catch (err) {
+    return `error: ${String(err)}`;
+  }
 }
 
 function isSafeStreamUrl(raw: string): boolean {
@@ -218,6 +233,20 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
   const streamHub = new NvrStreamHub(resolveFfmpegBinary);
   app.use(express.json({ limit: '8mb' }));
 
+  const startupFf = resolveFfmpegBinary();
+  const startupFfVer = getFfmpegVersionLine(startupFf.bin, startupFf.available);
+  nvrLog.info(
+    'SERVER',
+    `Vektor NVR v${APP_VERSION} запущен (${process.platform}, Node ${process.version}, Electron=${Boolean(
+      process.versions.electron || process.env.VEKTOR_ELECTRON === '1'
+    )})`,
+    {
+      detail: `FFmpeg: ${startupFf.bin} (available=${startupFf.available}, bundled=${startupFf.bundled}) | ${startupFfVer} | cameras=${
+        nvrStore.getPublicState().cameras.length
+      }`,
+    }
+  );
+
   app.get('/api/health', (_req, res) => {
     const ff = resolveFfmpegBinary();
     res.json({
@@ -320,8 +349,25 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
         }
       }
 
+      nvrLog.log(
+        report.ffmpegFrameOk ? 'INFO' : 'WARN',
+        'DIAG',
+        `Диагностика ${cam.ip}: ${report.detectedModel} (${report.detectedChannels} кан.), RTSP OK=${report.ffmpegFrameOk}, транспорт=${report.recommendedTransport}`,
+        {
+          camera: cam.name,
+          detail: [
+            report.sdpSummary ? `SDP: ${report.sdpSummary}` : '',
+            report.rawFfmpegError ? `FFmpeg: ${report.rawFfmpegError}` : '',
+            report.summary,
+          ]
+            .filter(Boolean)
+            .join(' | '),
+        }
+      );
+
       res.json(report);
     } catch (err) {
+      nvrLog.error('DIAG', `Ошибка диагностики камеры ${req.params.id}: ${String(err)}`);
       res.status(500).json({ error: 'Ошибка диагностики камеры', details: String(err) });
     }
   });
@@ -1296,6 +1342,81 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
   app.put('/api/settings', (req, res) => {
     const updated = nvrStore.updateSettings(req.body || {});
     res.json({ settings: updated });
+  });
+
+  const buildLogExportPayload = () => {
+    const ff = resolveFfmpegBinary();
+    const ffVer = getFfmpegVersionLine(ff.bin, ff.available);
+    const cams = nvrStore.getPublicState().cameras;
+    return {
+      ff,
+      ffVer,
+      text: nvrLog.buildExportText({
+        appVersion: APP_VERSION,
+        platform: process.platform,
+        nodeVersion: process.version,
+        isElectron: Boolean(process.versions.electron || process.env.VEKTOR_ELECTRON === '1'),
+        ffmpegBin: ff.bin,
+        ffmpegAvailable: ff.available,
+        ffmpegVersion: ffVer,
+        camerasSummary: cams.map((c) => ({
+          name: c.name,
+          ip: c.ip,
+          port: c.port,
+          channel: c.channelNumber,
+          quality: c.streamQuality,
+          transport: c.streamTransport || 'auto',
+          brand: c.brandId,
+        })),
+      }),
+    };
+  };
+
+  app.get('/api/logs', (req, res) => {
+    const limit = Math.min(1500, Math.max(50, Number(req.query.limit) || 400));
+    const { ffVer, text } = buildLogExportPayload();
+    const entries = nvrLog.getEntries(limit);
+    res.json({
+      logFilePath: LOG_FILE_PATH,
+      sizeBytes: nvrLog.getFileSizeBytes(),
+      totalEntries: entries.length,
+      errorCount: nvrLog.getErrorCount(),
+      ffmpegVersion: ffVer,
+      entries,
+      text,
+    });
+  });
+
+  app.get('/api/logs/download', (_req, res) => {
+    const { text } = buildLogExportPayload();
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="vektor-nvr-${stamp}.log"`);
+    res.send(text);
+  });
+
+  app.post('/api/logs/client', (req, res) => {
+    const list = Array.isArray(req.body?.entries) ? req.body.entries : [];
+    const validLevels = new Set<LogLevel>(['INFO', 'WARN', 'ERROR']);
+    const validSources = new Set<LogSource>(['SERVER', 'RTSP', 'FFMPEG', 'PLAYER', 'WS', 'DIAG']);
+    let accepted = 0;
+    for (const raw of list.slice(0, 60)) {
+      if (!raw || typeof raw.message !== 'string' || !raw.message.trim()) continue;
+      const level: LogLevel = validLevels.has(raw.level) ? raw.level : 'INFO';
+      const source: LogSource = validSources.has(raw.source) ? raw.source : 'PLAYER';
+      nvrLog.log(level, source, raw.message, {
+        camera: typeof raw.camera === 'string' ? raw.camera : undefined,
+        detail: typeof raw.detail === 'string' ? raw.detail : undefined,
+        ts: typeof raw.ts === 'string' ? raw.ts : undefined,
+      });
+      accepted += 1;
+    }
+    res.json({ ok: true, accepted });
+  });
+
+  app.delete('/api/logs', (_req, res) => {
+    nvrLog.clear();
+    res.json({ ok: true });
   });
 
   return streamHub;

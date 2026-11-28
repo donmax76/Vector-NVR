@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, screen } = require('electron');
+const { app, BrowserWindow, ipcMain, screen, shell } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const net = require('node:net');
@@ -223,6 +223,22 @@ ipcMain.handle('nvr:get-fullscreen', (event) => {
   const win = BrowserWindow.fromWebContents(event.sender) || mainWindow;
   if (!win || win.isDestroyed()) return false;
   return win.isFullScreen();
+});
+
+ipcMain.handle('nvr:open-log-folder', () => {
+  const dataDir = path.join(app.getPath('userData'), 'nvr-data');
+  const logFile = path.join(dataDir, 'vektor-nvr.log');
+  try {
+    fs.mkdirSync(dataDir, { recursive: true });
+    if (fs.existsSync(logFile)) {
+      shell.showItemInFolder(logFile);
+    } else {
+      void shell.openPath(dataDir);
+    }
+    return { ok: true, path: logFile };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
 });
 
 ipcMain.handle('nvr:get-displays', () => {
