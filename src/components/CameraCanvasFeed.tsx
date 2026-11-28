@@ -6,6 +6,32 @@ import { clientLog } from '../utils/clientLogger';
 
 export type VideoFitMode = 'auto16x9' | 'contain' | 'cover';
 
+function toHex2(n: number): string {
+  return (n & 0xff).toString(16).padStart(2, '0').toUpperCase();
+}
+
+/**
+ * Reads exact avcC / hvcC codec string directly from an fMP4 init segment so MSE
+ * never suffers a race condition against async React status state.
+ */
+function extractMimeFromMp4Init(buf: Uint8Array): string | null {
+  const len = buf.length;
+  for (let i = 4; i + 8 < len; i++) {
+    // 'avcC' = 0x61 0x76 0x63 0x43
+    if (buf[i] === 0x61 && buf[i + 1] === 0x76 && buf[i + 2] === 0x63 && buf[i + 3] === 0x43) {
+      const profile = buf[i + 5];
+      const compat = buf[i + 6];
+      const level = buf[i + 7];
+      return `video/mp4; codecs="avc1.${toHex2(profile)}${toHex2(compat)}${toHex2(level)}"`;
+    }
+    // 'hvcC' = 0x68 0x76 0x63 0x43
+    if (buf[i] === 0x68 && buf[i + 1] === 0x76 && buf[i + 2] === 0x63 && buf[i + 3] === 0x43) {
+      return 'video/mp4; codecs="hev1.1.6.L93.B0"';
+    }
+  }
+  return null;
+}
+
 export function isAnamorphicDvrFrame(w: number, h: number): boolean {
   if (w <= 0 || h <= 0) return false;
   // Hikvision 1080p Lite (960x1080), 720p Lite / WD1 / 960H / D1 (960x576, 704x576, 704x480)
@@ -160,6 +186,7 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
     let sourceBuffer: SourceBuffer | null = null;
     let mp4Queue: Array<{ data: Uint8Array; isKeyframe: boolean }> = [];
     let currentMimeCodec = 'video/mp4; codecs="avc1.42E01E"';
+    let latestMimeCodec = '';
     let lastResyncAt = 0;
     let zeroFpsStreak = 0;
     let stallLoggedForCycle = false;
@@ -193,12 +220,44 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
     const triggerLocalResync = (reason: string) => {
       if (disposed) return;
       const now = Date.now();
-      if (now - lastResyncAt < 1200) return;
+      if (now - lastResyncAt < 1500) return;
       lastResyncAt = now;
       zeroFpsStreak = 0;
       stallLoggedForCycle = false;
       cleanupMse();
       nvrStreamClient.resync(camera.id, effectiveQuality, `${camTag}: ${reason}`);
+    };
+
+    // CRITICAL: Must run regardless of readyState! When joining/resyncing a live stream whose
+    // fMP4 tfdt starts at e.g. 140.00s, <video> starts at currentTime=0.00 and stays stuck at
+    // readyState=1 (HAVE_METADATA) FOREVER unless currentTime is moved inside [lastStart, lastEnd].
+    const seekToLiveEdgeIfNeeded = (forceImmediate = false) => {
+      const vid = videoRef.current;
+      if (!vid || !mediaSource || vid.buffered.length === 0) return;
+      const rangeCount = vid.buffered.length;
+      const lastStart = vid.buffered.start(rangeCount - 1);
+      const lastEnd = vid.buffered.end(rangeCount - 1);
+      if (!Number.isFinite(lastStart) || !Number.isFinite(lastEnd) || lastEnd <= 0) return;
+
+      const cur = vid.currentTime;
+      const beforeLatestRange = cur < lastStart - 0.02;
+      const stuckAtMetadata = vid.readyState < 2 && lastEnd > lastStart;
+      const lag = lastEnd - cur;
+      const tooFarBehind = !document.hidden && lag > 0.85;
+
+      if (forceImmediate || beforeLatestRange || stuckAtMetadata || tooFarBehind) {
+        const target = Math.min(lastEnd, Math.max(lastStart + 0.01, lastEnd - 0.14));
+        if (Math.abs(target - cur) > 0.03) {
+          try {
+            vid.currentTime = target;
+          } catch {
+            // ignore seek error before metadata
+          }
+        }
+      }
+      if (vid.paused && !document.hidden) {
+        vid.play().catch(() => {});
+      }
     };
 
     const flushMp4Queue = () => {
@@ -306,10 +365,8 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
             sourceBuffer = sb;
             sb.addEventListener('updateend', () => {
               if (disposed) return;
-              const vid = videoRef.current;
-              if (vid && vid.readyState >= 2 && vid.paused && !document.hidden) {
-                vid.play().catch(() => {});
-              }
+              // Immediately jump currentTime into the live buffered range on the very first chunk!
+              seekToLiveEdgeIfNeeded(false);
               flushMp4Queue();
             });
             sb.addEventListener('error', () => {
@@ -337,26 +394,9 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
       window.setTimeout(attachToVideo, 0);
     };
 
-    const snapToLiveEdge = () => {
-      const vid = videoRef.current;
-      if (!vid || !mediaSource || vid.buffered.length === 0) return;
-      const bufStart = vid.buffered.start(0);
-      const bufEnd = vid.buffered.end(vid.buffered.length - 1);
-      if (bufEnd - vid.currentTime > 0.65) {
-        try {
-          vid.currentTime = Math.max(bufStart, bufEnd - 0.14);
-        } catch {
-          // ignore
-        }
-      }
-      if (vid.paused && !document.hidden) {
-        vid.play().catch(() => {});
-      }
-    };
-
     const onVisibilityChange = () => {
       if (!disposed && document.visibilityState === 'visible') {
-        snapToLiveEdge();
+        seekToLiveEdgeIfNeeded(true);
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -370,45 +410,38 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
       let measuredFps = 0;
 
       const vid = videoRef.current;
-      if (vid && mediaSource && vid.readyState >= 2) {
-        // Measure exact real GPU-decoded video FPS
-        const q = typeof vid.getVideoPlaybackQuality === 'function' ? vid.getVideoPlaybackQuality() : null;
-        if (q) {
-          const deltaFrames = Math.max(0, q.totalVideoFrames - lastDecodedVideoFrames);
-          lastDecodedVideoFrames = q.totalVideoFrames;
-          measuredFps = Math.round((deltaFrames / elapsedSec) * 10) / 10;
-        }
-        if (vid.videoWidth > 0 && vid.videoHeight > 0) {
-          setResolution((prev) =>
-            prev.w === vid.videoWidth && prev.h === vid.videoHeight
-              ? prev
-              : { w: vid.videoWidth, h: vid.videoHeight }
-          );
-          setMseHasVideo(true);
-        }
+      if (vid && mediaSource) {
+        // ALWAYS keep currentTime inside the live buffered range even if readyState === 1!
+        seekToLiveEdgeIfNeeded(false);
 
-        // Keep latency tight (< 0.65s behind live edge) when visible and evict old buffer to keep RAM flat
-        if (vid.buffered.length > 0) {
-          const bufStart = vid.buffered.start(0);
-          const bufEnd = vid.buffered.end(vid.buffered.length - 1);
-          const lag = bufEnd - vid.currentTime;
-          if (!document.hidden && lag > 0.65) {
-            try {
-              vid.currentTime = Math.max(bufStart, bufEnd - 0.14);
-            } catch {
-              // ignore
+        if (vid.readyState >= 2) {
+          // Measure exact real GPU-decoded video FPS
+          const q = typeof vid.getVideoPlaybackQuality === 'function' ? vid.getVideoPlaybackQuality() : null;
+          if (q) {
+            const deltaFrames = Math.max(0, q.totalVideoFrames - lastDecodedVideoFrames);
+            lastDecodedVideoFrames = q.totalVideoFrames;
+            measuredFps = Math.round((deltaFrames / elapsedSec) * 10) / 10;
+          }
+          if (vid.videoWidth > 0 && vid.videoHeight > 0) {
+            setResolution((prev) =>
+              prev.w === vid.videoWidth && prev.h === vid.videoHeight
+                ? prev
+                : { w: vid.videoWidth, h: vid.videoHeight }
+            );
+            setMseHasVideo(true);
+          }
+
+          // Conservatively evict old buffered frames (>12s behind playback head) to keep RAM flat without disturbing active GOP
+          if (sourceBuffer && !sourceBuffer.updating && vid.buffered.length > 0) {
+            const bufStart = vid.buffered.start(0);
+            if (vid.currentTime - bufStart > 12) {
+              try {
+                sourceBuffer.remove(bufStart, vid.currentTime - 5);
+              } catch {
+                // ignore
+              }
             }
           }
-          if (sourceBuffer && !sourceBuffer.updating && vid.currentTime - bufStart > 8) {
-            try {
-              sourceBuffer.remove(bufStart, vid.currentTime - 3);
-            } catch {
-              // ignore
-            }
-          }
-        }
-        if (vid.paused && !document.hidden) {
-          vid.play().catch(() => {});
         }
       } else if (jpegFramesWindow > 0) {
         measuredFps = Math.round((jpegFramesWindow / elapsedSec) * 10) / 10;
@@ -437,20 +470,23 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
             stallLoggedForCycle = false;
           } else {
             zeroFpsStreak += 1;
-            if (zeroFpsStreak >= 5 && !stallLoggedForCycle) {
+            if (zeroFpsStreak === 2) {
+              // Gentle non-destructive live-edge nudge first (fixes micro-gaps without resetting MediaSource)
+              seekToLiveEdgeIfNeeded(true);
+            } else if (zeroFpsStreak >= 6 && !stallLoggedForCycle) {
               stallLoggedForCycle = true;
               const v = videoRef.current;
               const bufInfo =
                 v && v.buffered.length > 0
-                  ? `${v.buffered.start(0).toFixed(2)}..${v.buffered.end(v.buffered.length - 1).toFixed(2)}`
+                  ? `${v.buffered.start(0).toFixed(2)}..${v.buffered.end(v.buffered.length - 1).toFixed(2)} (ranges=${v.buffered.length})`
                   : 'empty';
-              clientLog('WARN', 'PLAYER', 'Видеоплеер завис на 0 fps более 5с (живой поток) — локальный resync', {
+              clientLog('WARN', 'PLAYER', 'Видеоплеер завис на 0 fps более 6с (живой поток) — локальный resync', {
                 camera: camTag,
                 detail: `readyState=${v?.readyState ?? -1} paused=${v?.paused ?? true} curTime=${
                   v?.currentTime?.toFixed(2) ?? '0'
                 } buf=${bufInfo} rx=${clientKbps}kbps queue=${mp4Queue.length}`,
               });
-              triggerLocalResync('fps_stall_5s');
+              triggerLocalResync('fps_stall_6s');
             }
           }
         }
@@ -485,8 +521,12 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
         if (disposed) return;
         bytesWindow += byteLength;
         if (isInit) {
-          const mime = statusRef.current.mimeCodec || 'video/mp4; codecs="avc1.42E01E"';
-          initMsePipeline(mime, chunk);
+          const detectedMime =
+            extractMimeFromMp4Init(chunk) ||
+            latestMimeCodec ||
+            statusRef.current.mimeCodec ||
+            'video/mp4; codecs="avc1.42E01E"';
+          initMsePipeline(detectedMime, chunk);
           return;
         }
         if (!mediaSource) return;
@@ -517,6 +557,9 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
       },
       onStatus: (status) => {
         if (disposed) return;
+        if (status.mimeCodec) {
+          latestMimeCodec = status.mimeCodec;
+        }
         setStreamStatus(status);
         if (status.width && status.height) {
           setResolution((prev) =>

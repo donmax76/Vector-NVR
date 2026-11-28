@@ -76,7 +76,7 @@ function getFfmpegVersionLine(bin: string, available: boolean): string {
   if (!available) return 'FFmpeg не найден';
   if (cachedFfmpegVersion) return cachedFfmpegVersion;
   try {
-    const res = spawnSync(bin, ['-version'], { encoding: 'utf8', timeout: 2000, shell: false });
+    const res = spawnSync(bin, ['-version'], { encoding: 'utf8', timeout: 5000, shell: false });
     const first = (res.stdout || res.stderr || '').split(/\r?\n/)[0]?.trim();
     cachedFfmpegVersion = first || 'unknown';
     return cachedFfmpegVersion;

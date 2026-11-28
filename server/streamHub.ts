@@ -240,6 +240,39 @@ export function isMoofKeyframe(moofBox: Buffer): boolean {
   return !isNonSync;
 }
 
+/**
+ * Inspects length-prefixed AVCC (H.264) / HVCC (H.265) NAL units inside an `mdat` box
+ * to reliably identify genuine IDR keyframes even when FFmpeg omits `tfhd`/`trun` flags.
+ */
+export function isMdatKeyframe(mdatBox: Buffer, isHevc: boolean): boolean | null {
+  if (mdatBox.length < 13 || mdatBox.subarray(4, 8).toString('ascii') !== 'mdat') {
+    return null;
+  }
+  const boxSize32 = mdatBox.readUInt32BE(0);
+  let pos = boxSize32 === 1 ? 16 : 8;
+  let inspected = 0;
+
+  while (pos + 5 <= mdatBox.length && inspected < 12) {
+    const nalLen = mdatBox.readUInt32BE(pos);
+    if (nalLen === 0 || pos + 4 + nalLen > mdatBox.length) {
+      return null;
+    }
+    const header = mdatBox[pos + 4];
+    if (isHevc) {
+      const nalType = (header >>> 1) & 0x3f;
+      if (nalType >= 16 && nalType <= 21) return true; // BLA / IDR / CRA IRAP keyframe
+      if (nalType <= 9) return false; // non-IRAP VCL slice
+    } else {
+      const nalType = header & 0x1f;
+      if (nalType === 5) return true; // H.264 IDR slice
+      if (nalType === 1) return false; // H.264 non-IDR slice
+    }
+    pos += 4 + nalLen;
+    inspected += 1;
+  }
+  return null;
+}
+
 function toHex2(n: number): string {
   return (n & 0xff).toString(16).padStart(2, '0').toUpperCase();
 }
@@ -525,6 +558,13 @@ class StreamWorker {
   private sendCachedGopToSubscriber(ws: WebSocket, sub: SubscriberMeta) {
     if (ws.readyState !== WebSocket.OPEN) return;
     if (this.mp4InitSegment) {
+      // Flush any queued delta batch to OTHER subscribers BEFORE sending this subscriber's GOP snapshot,
+      // otherwise this subscriber would receive duplicate overlapping fragments 180ms later!
+      sub.needsKeyframe = true;
+      if (this.pendingBatch.length > 0 && !this.pendingBatchIsKey) {
+        this.flushPendingBatch();
+      }
+
       ws.send(encodeMp4Packet(this.cameraId, this.quality, 1, this.mp4InitSegment));
       if (this.gopFragments.length > 0) {
         const gopBlob =
@@ -777,8 +817,8 @@ class StreamWorker {
     this.bytesInWindow += frag.length;
     this.framesInWindow += 1;
 
-    // Update server-side GOP cache (always anchored at latest IDR keyframe)
-    if (isKeyframe || this.gopFragments.length === 0) {
+    // Update server-side GOP cache (ONLY anchored at genuine IDR keyframes so resync/join always decodes cleanly!)
+    if (isKeyframe) {
       // Flush previous GOP delta frames before starting a fresh keyframe batch
       if (this.pendingBatch.length > 0) {
         this.flushPendingBatch();
@@ -793,7 +833,7 @@ class StreamWorker {
       return;
     }
 
-    if (this.gopBytes + frag.length <= MAX_GOP_CACHE_BYTES) {
+    if (this.gopFragments.length > 0 && this.gopBytes + frag.length <= MAX_GOP_CACHE_BYTES) {
       this.gopFragments.push(frag);
       this.gopBytes += frag.length;
     }
@@ -1363,7 +1403,15 @@ class StreamWorker {
             const frag = moofBox ? Buffer.concat([moofBox, box]) : box;
             pendingMoof = null;
 
-            const isKey = !gotFirstFragment || (moofBox ? isMoofKeyframe(moofBox) : false);
+            const isHevc = Boolean(this.mp4Meta?.isHevc);
+            const mdatKey = isMdatKeyframe(box, isHevc);
+            const moofKey = moofBox ? isMoofKeyframe(moofBox) : false;
+            const isKey = mdatKey !== null ? mdatKey : moofKey;
+
+            // Drop leading mid-GOP P-frames before the very first genuine IDR so browsers never choke on non-decodable frames
+            if (!gotFirstFragment && !isKey && Date.now() - startedAt < 8500) {
+              continue;
+            }
 
             if (!gotFirstFragment) {
               gotFirstFragment = true;
@@ -1372,11 +1420,13 @@ class StreamWorker {
                 this.firstFrameTimer = null;
               }
               resetStallWatchdog();
-              nvrLog.info('RTSP', `LIVE! Первый видеокадр получен за ${Date.now() - startedAt}ms (${candidate.label})`, {
-                camera: camTag,
-              });
+              nvrLog.info(
+                'RTSP',
+                `LIVE! Первый IDR-кадр получен за ${Date.now() - startedAt}ms (${candidate.label})`,
+                { camera: camTag }
+              );
             }
-            this.enqueueMp4Fragment(frag, isKey);
+            this.enqueueMp4Fragment(frag, isKey || this.gopFragments.length === 0);
           }
         }
       }
