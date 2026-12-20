@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld('vektorDesktop', {
   setFullscreen: (enabled) => ipcRenderer.invoke('nvr:set-fullscreen', Boolean(enabled)),
   getFullscreen: () => ipcRenderer.invoke('nvr:get-fullscreen'),
   openLogFolder: () => ipcRenderer.invoke('nvr:open-log-folder'),
+  openArchiveFolder: () => ipcRenderer.invoke('nvr:open-archive-folder'),
   onFullscreenChange: (callback) => {
     if (typeof callback !== 'function') return () => {};
     const handler = (_event, isFs) => callback(Boolean(isFs));

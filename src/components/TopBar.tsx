@@ -25,7 +25,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   unacknowledgedCount,
 }) => {
   return (
-    <header className="h-14 shrink-0 bg-[#11161F] border-b border-[#222C3D] px-6 flex items-center justify-between gap-8">
+    <header className="h-14 shrink-0 bg-[#0F141D] border-b border-[#1F2A3C] px-6 flex items-center justify-between gap-8">
       {/* Zone 1: Single text element wordmark */}
       <button
         type="button"
@@ -36,7 +36,7 @@ export const TopBar: React.FC<TopBarProps> = ({
       </button>
 
       {/* Zone 2: 5 clean single-line text navigation links */}
-      <nav aria-label="Основная навигация" className="flex items-center gap-6 overflow-x-auto">
+      <nav aria-label="Основная навигация" className="flex items-center gap-7 overflow-x-auto">
         {NAV_ITEMS.map((item) => {
           const isActive = activeTab === item.id;
           return (
@@ -45,7 +45,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               type="button"
               onClick={() => onSelectTab(item.id)}
               className={`relative py-4 text-sm font-medium whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:text-white ${
-                isActive ? 'text-white' : 'text-[#94A3B8] hover:text-[#E2E8F0]'
+                isActive ? 'text-white' : 'text-[#8B9BB4] hover:text-[#E2E8F0]'
               }`}
             >
               <span>{item.label}</span>

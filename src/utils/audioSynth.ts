@@ -1,13 +1,15 @@
-// Lightweight Web Audio API synthesizer for camera ambient sound, talkback tone, and motion alarm chimes
+// Lightweight Web Audio API cues for real motion alarm chimes and talkback confirmation.
+// Ambient fake noise generation has been removed — live camera audio is only emitted from real streams.
 
 class NvrAudioEngine {
   private ctx: AudioContext | null = null;
-  private ambientNodes = new Map<string, { gain: GainNode; stop: () => void }>();
 
   private ensureContext(): AudioContext | null {
     if (typeof window === 'undefined') return null;
     if (!this.ctx) {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) return null;
       this.ctx = new AudioCtx();
     }
@@ -17,68 +19,9 @@ class NvrAudioEngine {
     return this.ctx;
   }
 
-  setCameraAudio(cameraId: string, unmuted: boolean, volumePercent: number) {
-    const existing = this.ambientNodes.get(cameraId);
-    if (!unmuted || volumePercent <= 0) {
-      if (existing) {
-        existing.stop();
-        this.ambientNodes.delete(cameraId);
-      }
-      return;
-    }
-
-    const ctx = this.ensureContext();
-    if (!ctx) return;
-
-    const targetGain = Math.max(0.002, Math.min(0.04, (volumePercent / 100) * 0.035));
-
-    if (existing) {
-      existing.gain.gain.setTargetAtTime(targetGain, ctx.currentTime, 0.08);
-      return;
-    }
-
-    // Generate soft filtered room/outdoor microphone ambience
-    const bufferSize = ctx.sampleRate * 2;
-    const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    let lastOut = 0;
-    for (let i = 0; i < bufferSize; i++) {
-      const white = Math.random() * 2 - 1;
-      data[i] = (lastOut + 0.02 * white) / 1.02;
-      lastOut = data[i];
-      data[i] *= 1.8;
-    }
-
-    const noise = ctx.createBufferSource();
-    noise.buffer = buffer;
-    noise.loop = true;
-
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'bandpass';
-    filter.frequency.value = 320;
-    filter.Q.value = 0.8;
-
-    const gain = ctx.createGain();
-    gain.gain.value = targetGain;
-
-    noise.connect(filter);
-    filter.connect(gain);
-    gain.connect(ctx.destination);
-    noise.start();
-
-    this.ambientNodes.set(cameraId, {
-      gain,
-      stop: () => {
-        try {
-          noise.stop();
-          noise.disconnect();
-          filter.disconnect();
-          gain.disconnect();
-        } catch {
-          // ignore
-        }
-      },
-    });
+  // Preserved for API compatibility; never plays synthetic static noise.
+  setCameraAudio(_cameraId: string, _unmuted: boolean, _volumePercent: number) {
+    // Real audio streams are controlled directly via the media element.
   }
 
   playAlarmChime() {
@@ -116,10 +59,7 @@ class NvrAudioEngine {
   }
 
   stopAll() {
-    for (const node of this.ambientNodes.values()) {
-      node.stop();
-    }
-    this.ambientNodes.clear();
+    // No continuous synthetic oscillators active
   }
 }
 

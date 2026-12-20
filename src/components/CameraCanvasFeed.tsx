@@ -129,6 +129,7 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
     playbackDate,
     playbackMinute,
     playbackSpeed = 1,
+    onMotionDetected,
     onSwitchTransport,
     className = '',
   },
@@ -156,9 +157,14 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
     detail: 'Подключение к устройству…',
   });
   const [clockText, setClockText] = useState(() => formatClock(playbackMode, playbackDate, playbackMinute));
+  const [motionFlash, setMotionFlash] = useState(false);
 
   const statusRef = useRef<LiveStreamStatus>(streamStatus);
   statusRef.current = streamStatus;
+  const cameraRef = useRef<Camera>(camera);
+  cameraRef.current = camera;
+  const onMotionRef = useRef(onMotionDetected);
+  onMotionRef.current = onMotionDetected;
 
   // Live clock
   useEffect(() => {
@@ -210,8 +216,13 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
         mediaSourceUrl = null;
       }
       if (videoRef.current) {
+        try {
+          videoRef.current.pause();
+        } catch {
+          // ignore
+        }
+        // Do NOT call videoRef.current.load() after removing src — Chromium fires false MEDIA_ERR_SRC_NOT_SUPPORTED (code 4)!
         videoRef.current.removeAttribute('src');
-        videoRef.current.load();
       }
       setMseHasVideo(false);
     };
@@ -591,41 +602,144 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
     };
   }, [camera.id, effectiveQuality, camera.streamTransport]);
 
-  useImperativeHandle(ref, () => ({
-    captureSnapshot: () => {
-      try {
-        const vid = videoRef.current;
-        if (renderMode === 'mse' && vid && vid.videoWidth > 0 && vid.videoHeight > 0) {
-          const canvas = document.createElement('canvas');
-          canvas.width = vid.videoWidth;
-          canvas.height = vid.videoHeight;
-          const ctx = canvas.getContext('2d');
-          if (!ctx) return null;
-          ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
-          return canvas.toDataURL('image/png');
-        }
-        const img = imgRef.current;
-        if (img && frameUrl && img.naturalWidth > 0) {
-          const canvas = document.createElement('canvas');
-          canvas.width = img.naturalWidth || 1280;
-          canvas.height = img.naturalHeight || 720;
-          const ctx = canvas.getContext('2d');
-          if (!ctx) return null;
-          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-          return canvas.toDataURL('image/png');
-        }
-        return null;
-      } catch {
-        return null;
+  const captureCurrentFrame = (): string | null => {
+    try {
+      const vid = videoRef.current;
+      if (renderMode === 'mse' && vid && vid.videoWidth > 0 && vid.videoHeight > 0) {
+        const canvas = document.createElement('canvas');
+        canvas.width = vid.videoWidth;
+        canvas.height = vid.videoHeight;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return null;
+        ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
+        return canvas.toDataURL('image/png');
       }
-    },
+      const img = imgRef.current;
+      if (img && frameUrl && img.naturalWidth > 0) {
+        const canvas = document.createElement('canvas');
+        canvas.width = img.naturalWidth || 1280;
+        canvas.height = img.naturalHeight || 720;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return null;
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        return canvas.toDataURL('image/png');
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
+  useImperativeHandle(ref, () => ({
+    captureSnapshot: captureCurrentFrame,
   }));
+
+  const hasLiveVisual = (renderMode === 'mse' && mseHasVideo) || (renderMode === 'jpeg' && Boolean(frameUrl));
+
+  // Real lightweight 64x48 offscreen canvas motion detector mapped to the camera's 8x6 zone grid
+  useEffect(() => {
+    if (playbackMode || !hasLiveVisual || !camera.motion.enabled || !onMotionRef.current) {
+      return;
+    }
+
+    const W = 64;
+    const H = 48;
+    const probeCanvas = document.createElement('canvas');
+    probeCanvas.width = W;
+    probeCanvas.height = H;
+    const probeCtx = probeCanvas.getContext('2d', { willReadFrequently: true });
+    if (!probeCtx) return;
+
+    let prevLuma: Uint8Array | null = null;
+    let consecutiveHits = 0;
+    let lastTriggerAt = 0;
+    let flashTimeout: number | null = null;
+
+    const timer = window.setInterval(() => {
+      if (document.hidden || !onMotionRef.current) return;
+      const cam = cameraRef.current;
+      if (!cam.motion.enabled) return;
+
+      const sourceEl: HTMLVideoElement | HTMLImageElement | null =
+        renderMode === 'mse' ? videoRef.current : imgRef.current;
+      if (!sourceEl) return;
+      if (sourceEl instanceof HTMLVideoElement && (sourceEl.readyState < 2 || sourceEl.videoWidth === 0)) {
+        return;
+      }
+      if (sourceEl instanceof HTMLImageElement && sourceEl.naturalWidth === 0) {
+        return;
+      }
+
+      try {
+        probeCtx.drawImage(sourceEl, 0, 0, W, H);
+        const data = probeCtx.getImageData(0, 0, W, H).data;
+        const curLuma = new Uint8Array(W * H);
+        for (let i = 0, p = 0; i < curLuma.length; i++, p += 4) {
+          curLuma[i] = (data[p] * 77 + data[p + 1] * 150 + data[p + 2] * 29) >> 8;
+        }
+
+        if (!prevLuma) {
+          prevLuma = curLuma;
+          return;
+        }
+
+        // Sensitivity 10..100 -> pixel delta threshold 38..10
+        const sens = Math.max(10, Math.min(100, cam.motion.sensitivity || 65));
+        const pixelDiffThreshold = Math.round(42 - (sens / 100) * 30);
+        const zones = cam.motion.zones;
+        let activePixels = 0;
+        let changedPixels = 0;
+
+        for (let y = 0; y < H; y++) {
+          const row = y >> 3; // 0..5
+          for (let x = 0; x < W; x++) {
+            const col = x >> 3; // 0..7
+            const zoneIdx = row * 8 + col;
+            if (!zones[zoneIdx]) continue;
+            activePixels += 1;
+            const idx = y * W + x;
+            if (Math.abs(curLuma[idx] - prevLuma[idx]) >= pixelDiffThreshold) {
+              changedPixels += 1;
+            }
+          }
+        }
+
+        prevLuma = curLuma;
+        if (activePixels === 0) return;
+
+        const changedRatio = changedPixels / activePixels;
+        const minChangedRatio = Math.max(0.015, 0.095 - (sens / 100) * 0.075);
+
+        if (changedRatio >= minChangedRatio) {
+          consecutiveHits += 1;
+          const now = Date.now();
+          if (consecutiveHits >= 2 && now - lastTriggerAt >= 15_000) {
+            lastTriggerAt = now;
+            consecutiveHits = 0;
+            setMotionFlash(true);
+            if (flashTimeout) window.clearTimeout(flashTimeout);
+            flashTimeout = window.setTimeout(() => setMotionFlash(false), 3200);
+            const snap = captureCurrentFrame() || undefined;
+            onMotionRef.current?.(cam, snap);
+          }
+        } else {
+          consecutiveHits = 0;
+        }
+      } catch {
+        // ignore transient canvas read error
+      }
+    }, 1500);
+
+    return () => {
+      window.clearInterval(timer);
+      if (flashTimeout) window.clearTimeout(flashTimeout);
+    };
+  }, [playbackMode, hasLiveVisual, renderMode, camera.id, camera.motion.enabled]);
 
   const zoom = Math.max(1, camera.ptz.zoom);
   const tx = -(camera.ptz.pan / 100) * ((zoom - 1) * 30);
   const ty = (camera.ptz.tilt / 100) * ((zoom - 1) * 30);
 
-  const hasLiveVisual = (renderMode === 'mse' && mseHasVideo) || (renderMode === 'jpeg' && Boolean(frameUrl));
   const displayedFps = liveFps || streamStatus.fps || 0;
   const displayedBitrate = formatBitrate(liveBitrateKbps || streamStatus.bitrateKbps || 0);
   const resText = resolution.w > 0 && resolution.h > 0 ? `${resolution.w}×${resolution.h}` : '';
@@ -640,7 +754,11 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
       : 'object-contain';
 
   return (
-    <div className={`relative w-full h-full bg-[#090C11] overflow-hidden ${className}`}>
+    <div
+      className={`relative w-full h-full bg-[#080B10] overflow-hidden ${
+        motionFlash ? 'ring-2 ring-inset ring-[#F59E0B]' : ''
+      } ${className}`}
+    >
       {/* Hardware-accelerated native H.264 / H.265 MSE Video Player */}
       <video
         ref={videoRef}
@@ -656,10 +774,12 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
         }}
         onError={() => {
           const v = videoRef.current;
-          const err = v?.error;
+          // Ignore spurious MEDIA_ERR_SRC_NOT_SUPPORTED when src was intentionally cleared during cleanup
+          if (!v || !v.getAttribute('src')) return;
+          const err = v.error;
           clientLog('ERROR', 'PLAYER', `Ошибка HTML5 <video> (code=${err?.code ?? 'unknown'})`, {
             camera: `${camera.name} (${effectiveQuality})`,
-            detail: err?.message || `readyState=${v?.readyState ?? -1} networkState=${v?.networkState ?? -1}`,
+            detail: err?.message || `readyState=${v.readyState} networkState=${v.networkState}`,
           });
         }}
         style={{
@@ -797,6 +917,14 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
+              {motionFlash && (
+                <span className="text-[#FBBF24] font-bold">ДВИЖ</span>
+              )}
+
+              {camera.isRecording && !playbackMode && (
+                <span className="text-[#F87171] font-bold">REC</span>
+              )}
+
               {streamStatus.fallbackReason && (
                 <span
                   title={streamStatus.fallbackReason}

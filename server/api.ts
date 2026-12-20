@@ -20,6 +20,7 @@ import {
   switchHikvisionSubStreamsToH264,
 } from './digestAuth.ts';
 import { nvrStore, SNAPSHOTS_DIR } from './store.ts';
+import { NvrArchiveRecorder } from './archiveRecorder.ts';
 import { NvrStreamHub } from './streamHub.ts';
 import { LOG_FILE_PATH, nvrLog, type LogLevel, type LogSource } from './logger.ts';
 import { buildChannelRtspUrl, buildRtspUrl, getBrandProfile } from '../src/data/rtspProfiles.ts';
@@ -229,9 +230,65 @@ function buildDvrChannelEntities(input: {
   return { channels, secretUrlsById };
 }
 
+function streamMp4WithRange(
+  req: express.Request,
+  res: express.Response,
+  fullPath: string,
+  downloadFilename?: string
+) {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(fullPath);
+  } catch {
+    res.status(404).json({ error: 'Видеофайл не найден на диске' });
+    return;
+  }
+
+  const fileSize = stat.size;
+  if (downloadFilename) {
+    const safeName = downloadFilename.replace(/[^a-zA-Z0-9._-]/g, '_');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+  }
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Content-Type', 'video/mp4');
+  res.setHeader('Cache-Control', 'no-cache');
+
+  const rangeHeader = req.headers.range;
+  if (rangeHeader && /^bytes=\d*-\d*$/.test(rangeHeader)) {
+    const [startStr, endStr] = rangeHeader.replace(/^bytes=/, '').split('-');
+    const start = startStr ? parseInt(startStr, 10) : 0;
+    const end = endStr ? Math.min(parseInt(endStr, 10), fileSize - 1) : fileSize - 1;
+    if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= fileSize) {
+      res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+      return;
+    }
+    res.writeHead(206, {
+      'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+      'Content-Length': end - start + 1,
+      'Content-Type': 'video/mp4',
+      'Accept-Ranges': 'bytes',
+    });
+    fs.createReadStream(fullPath, { start, end }).pipe(res);
+    return;
+  }
+
+  res.writeHead(200, {
+    'Content-Length': fileSize,
+    'Content-Type': 'video/mp4',
+    'Accept-Ranges': 'bytes',
+  });
+  fs.createReadStream(fullPath).pipe(res);
+}
+
 export function registerNvrApi(app: express.Express): NvrStreamHub {
-  const streamHub = new NvrStreamHub(resolveFfmpegBinary);
+  const archiveRecorder = new NvrArchiveRecorder(resolveFfmpegBinary);
+  const streamHub = new NvrStreamHub(resolveFfmpegBinary, archiveRecorder);
   app.use(express.json({ limit: '8mb' }));
+
+  // Start background recording workers shortly after boot for enabled cameras
+  setTimeout(() => {
+    streamHub.syncRecordingWorkers();
+  }, 1200);
 
   const startupFf = resolveFfmpegBinary();
   const startupFfVer = getFfmpegVersionLine(startupFf.bin, startupFf.available);
@@ -262,6 +319,7 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
     const ff = resolveFfmpegBinary();
     res.json({
       ...state,
+      archiveStats: archiveRecorder.getStorageStats(),
       interfaces: getLocalInterfaces(),
       runtime: {
         version: APP_VERSION,
@@ -938,6 +996,7 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
     };
 
     const created = nvrStore.addCamera(camera, password, { main: secretMain, sub: secretSub });
+    streamHub.syncRecordingWorkers();
     res.status(201).json({ camera: created, screens: nvrStore.getPublicState().screens });
   });
 
@@ -975,6 +1034,7 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
     });
 
     const added = nvrStore.addDvrChannels(channels, String(body.password || ''), secretUrlsById, dvrName);
+    streamHub.syncRecordingWorkers();
     res.status(201).json({
       added,
       cameras: nvrStore.getPublicState().cameras,
@@ -1075,6 +1135,7 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
       existingIps.add(ip);
     }
 
+    streamHub.syncRecordingWorkers();
     res.status(201).json({
       added,
       cameras: nvrStore.getPublicState().cameras,
@@ -1175,7 +1236,10 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
     if (password || patch.streamTransport || patch.username) {
       streamHub.restartCamera(id);
     }
-    res.json({ camera: updated });
+    if (typeof patch.isRecording === 'boolean' || typeof patch.recordingMode === 'string') {
+      streamHub.syncRecordingWorkers();
+    }
+    res.json({ camera: updated, archiveStats: archiveRecorder.getStorageStats() });
   });
 
   app.delete('/api/cameras/:id', (req, res) => {
@@ -1184,6 +1248,7 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
       res.status(404).json({ error: 'Камера не найдена' });
       return;
     }
+    void archiveRecorder.finalizeCamera(req.params.id);
     streamHub.stopCamera(req.params.id);
     res.json({ deleted: true, screens: nvrStore.getPublicState().screens });
   });
@@ -1280,6 +1345,7 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
       return;
     }
     const saved = nvrStore.updateSchedule(req.params.cameraId, matrix);
+    streamHub.syncRecordingWorkers();
     res.json({ matrix: saved });
   });
 
@@ -1289,15 +1355,25 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
       res.status(400).json({ error: 'Недостаточно данных события' });
       return;
     }
+    const safeType =
+      type === 'alarm' || type === 'offline' || type === 'recording' || type === 'snapshot' ? type : 'motion';
     const evt = nvrStore.addEvent({
       cameraId: String(cameraId),
       cameraName: String(cameraName || 'Камера'),
-      type: type || 'motion',
+      type: safeType,
       severity: severity || 'warning',
       message: String(message).slice(0, 200),
       thumbnailUrl: typeof thumbnailUrl === 'string' && thumbnailUrl.startsWith('data:image/') ? thumbnailUrl : undefined,
     });
-    res.status(201).json({ event: evt, recordings: nvrStore.getPublicState().recordings });
+    if (safeType === 'motion' || safeType === 'alarm') {
+      archiveRecorder.notifyMotionEvent(String(cameraId), safeType);
+      streamHub.syncRecordingWorkers();
+    }
+    res.status(201).json({
+      event: evt,
+      recordings: nvrStore.getPublicState().recordings,
+      archiveStats: archiveRecorder.getStorageStats(),
+    });
   });
 
   app.post('/api/events/:id/ack', (req, res) => {
@@ -1339,9 +1415,152 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
     res.sendFile(resolved);
   });
 
+  // ---- Real Cyclic MP4 Archive & Saved Clips API ----
+
+  app.get('/api/archive/status', (_req, res) => {
+    const state = nvrStore.getPublicState();
+    res.json({
+      recordings: state.recordings,
+      clips: state.clips,
+      settings: state.settings,
+      archiveStats: archiveRecorder.getStorageStats(),
+    });
+  });
+
+  app.get('/api/archive/segments/:id/stream', (req, res) => {
+    const fullPath = archiveRecorder.resolveSegmentFilePath(req.params.id);
+    if (!fullPath) {
+      res.status(404).json({ error: 'Сегмент архива не найден на диске' });
+      return;
+    }
+    streamMp4WithRange(req, res, fullPath);
+  });
+
+  app.get('/api/archive/segments/:id/download', (req, res) => {
+    const fullPath = archiveRecorder.resolveSegmentFilePath(req.params.id);
+    if (!fullPath) {
+      res.status(404).json({ error: 'Сегмент архива не найден на диске' });
+      return;
+    }
+    streamMp4WithRange(req, res, fullPath, path.basename(fullPath));
+  });
+
+  app.post('/api/archive/export-clip', async (req, res) => {
+    try {
+      const cameraId = String(req.body?.cameraId || '').trim();
+      if (!cameraId) {
+        res.status(400).json({ ok: false, error: 'Укажите камеру для сохранения клипа.' });
+        return;
+      }
+      const minutes = req.body?.minutes !== undefined ? Number(req.body.minutes) : undefined;
+      const startIso = typeof req.body?.startIso === 'string' ? req.body.startIso : undefined;
+      const endIso = typeof req.body?.endIso === 'string' ? req.body.endIso : undefined;
+      const label = typeof req.body?.label === 'string' ? req.body.label.slice(0, 80) : undefined;
+
+      const result = await archiveRecorder.exportClip({ cameraId, minutes, startIso, endIso, label });
+      if (!result.ok) {
+        res.status(400).json(result);
+        return;
+      }
+      const state = nvrStore.getPublicState();
+      res.status(201).json({
+        ok: true,
+        clip: result.clip,
+        clips: state.clips,
+        recordings: state.recordings,
+        archiveStats: archiveRecorder.getStorageStats(),
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: `Ошибка экспорта MP4-клипа: ${String(err)}` });
+    }
+  });
+
+  app.get('/api/archive/clips/:id/stream', (req, res) => {
+    const resolved = archiveRecorder.resolveClipFilePath(req.params.id);
+    if (!resolved) {
+      res.status(404).json({ error: 'Сохранённый клип не найден' });
+      return;
+    }
+    streamMp4WithRange(req, res, resolved.fullPath);
+  });
+
+  app.get('/api/archive/clips/:id/download', (req, res) => {
+    const resolved = archiveRecorder.resolveClipFilePath(req.params.id);
+    if (!resolved) {
+      res.status(404).json({ error: 'Сохранённый клип не найден' });
+      return;
+    }
+    streamMp4WithRange(req, res, resolved.fullPath, resolved.filename);
+  });
+
+  app.delete('/api/archive/clips/:id', (req, res) => {
+    const ok = archiveRecorder.deleteClip(req.params.id);
+    if (!ok) {
+      res.status(404).json({ error: 'Клип не найден' });
+      return;
+    }
+    const state = nvrStore.getPublicState();
+    res.json({
+      ok: true,
+      clips: state.clips,
+      archiveStats: archiveRecorder.getStorageStats(),
+    });
+  });
+
+  app.post('/api/archive/enforce', (_req, res) => {
+    const result = archiveRecorder.enforceRetention();
+    const state = nvrStore.getPublicState();
+    res.json({
+      ok: true,
+      ...result,
+      recordings: state.recordings,
+      settings: state.settings,
+      archiveStats: archiveRecorder.getStorageStats(),
+    });
+  });
+
+  app.delete('/api/archive/segments', (req, res) => {
+    const cameraId = typeof req.query.cameraId === 'string' && req.query.cameraId.trim() ? req.query.cameraId.trim() : undefined;
+    const result = archiveRecorder.clearAllSegments(cameraId);
+    const state = nvrStore.getPublicState();
+    res.json({
+      ok: true,
+      ...result,
+      recordings: state.recordings,
+      settings: state.settings,
+      archiveStats: archiveRecorder.getStorageStats(),
+    });
+  });
+
+  app.post('/api/recording/toggle-all', (req, res) => {
+    const enabled = Boolean(req.body?.enabled);
+    const cams = nvrStore.getPublicState().cameras;
+    for (const c of cams) {
+      nvrStore.updateCamera(c.id, {
+        isRecording: enabled,
+        recordingMode: enabled && c.recordingMode === 'off' ? 'continuous' : c.recordingMode,
+      });
+    }
+    streamHub.syncRecordingWorkers();
+    const state = nvrStore.getPublicState();
+    res.json({
+      ok: true,
+      enabled,
+      cameras: state.cameras,
+      archiveStats: archiveRecorder.getStorageStats(),
+    });
+  });
+
   app.put('/api/settings', (req, res) => {
     const updated = nvrStore.updateSettings(req.body || {});
-    res.json({ settings: updated });
+    archiveRecorder.enforceRetention();
+    streamHub.syncRecordingWorkers();
+    const state = nvrStore.getPublicState();
+    res.json({
+      settings: state.settings || updated,
+      recordings: state.recordings,
+      archiveStats: archiveRecorder.getStorageStats(),
+    });
   });
 
   const buildLogExportPayload = () => {

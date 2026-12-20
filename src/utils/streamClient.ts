@@ -59,6 +59,7 @@ class NvrStreamClient {
   private ws: WebSocket | null = null;
   private reconnectTimer: number | null = null;
   private statsTimer: number | null = null;
+  private lastWsActivityAt = 0;
   private listenersByKey = new Map<string, Set<StreamListener>>();
   private lastStatusByKey = new Map<string, LiveStreamStatus>();
   private clientMetricsByKey = new Map<string, { fps: number; bitrateKbps: number; updatedAt: number }>();
@@ -105,6 +106,20 @@ class NvrStreamClient {
   private ensureStatsTimer() {
     if (this.statsTimer !== null || typeof window === 'undefined') return;
     this.statsTimer = window.setInterval(() => {
+      if (
+        this.ws &&
+        this.ws.readyState === WebSocket.OPEN &&
+        this.listenersByKey.size > 0 &&
+        this.lastWsActivityAt > 0 &&
+        Date.now() - this.lastWsActivityAt > 28_000
+      ) {
+        clientLog('WARN', 'WS', 'Нет пакетов по WebSocket более 28с — принудительное переподключение');
+        try {
+          this.ws.close();
+        } catch {
+          // ignore
+        }
+      }
       if (this.aggregateListeners.size === 0) return;
       this.emitAggregateStats();
     }, 1000);
@@ -200,6 +215,7 @@ class NvrStreamClient {
       this.ws = ws;
 
       ws.onopen = () => {
+        this.lastWsActivityAt = Date.now();
         const hevcSupported = this.getHevcSupported();
         clientLog('INFO', 'WS', `WebSocket потоков подключён (подписок: ${this.listenersByKey.size})`);
         for (const key of this.listenersByKey.keys()) {
@@ -209,6 +225,7 @@ class NvrStreamClient {
       };
 
       ws.onmessage = (event) => {
+        this.lastWsActivityAt = Date.now();
         if (typeof event.data === 'string') {
           try {
             const msg = JSON.parse(event.data) as LiveStreamStatus & { type?: string };

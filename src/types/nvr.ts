@@ -173,7 +173,44 @@ export interface RecordingSegment {
   endMinute: number;   // 1..1440
   type: 'continuous' | 'motion' | 'alarm';
   sizeMb: number;
+  // Real disk MP4 metadata (present for real recorded segments)
+  filename?: string;
+  startedAt?: string; // ISO
+  endedAt?: string;   // ISO
+  durationSec?: number;
+  sizeBytes?: number;
+  quality?: StreamQuality;
 }
+
+export interface SavedClip {
+  id: string;
+  cameraId: string;
+  cameraName: string;
+  filename: string;
+  createdAt: string; // ISO
+  startedAt: string; // ISO
+  endedAt: string;   // ISO
+  durationSec: number;
+  sizeBytes: number;
+  label: string;
+}
+
+export interface ArchiveStorageStats {
+  archiveDir: string;
+  clipsDir: string;
+  usedBytes: number;
+  clipsBytes: number;
+  segmentCount: number;
+  clipCount: number;
+  oldestTimestamp: string | null;
+  newestTimestamp: string | null;
+  activeRecorderCameraIds: string[];
+  retentionMode: RetentionMode;
+  retentionMinutes: number;
+  maxStorageMb: number;
+}
+
+export type RetentionMode = 'time' | 'storage' | 'both';
 
 export type SecurityEventType = 'motion' | 'alarm' | 'connection' | 'snapshot' | 'offline';
 
@@ -211,6 +248,12 @@ export interface NvrSystemSettings {
   usedStorageGb: number;
   cyclicOverwrite: boolean;
   retentionDays: number;
+  // Granular rolling ring-buffer controls (supports 5 minutes up to months, or MB/GB storage cap)
+  retentionMode: RetentionMode;
+  retentionMinutes: number; // e.g., 5, 15, 30, 60, 360, 1440, 10080
+  maxStorageMb: number;     // e.g., 250, 1024, 5120, 51200, 512000
+  segmentDurationSec: number; // default 15s for accurate 5-minute rolling window
+  recordingQuality: StreamQuality;
   autoStartWindows: boolean;
   hardwareAcceleration: 'd3d11va' | 'dxva2' | 'cuda' | 'cpu';
   multiMonitorAutoLaunch: boolean;
@@ -225,6 +268,8 @@ export interface NvrBootstrapResponse {
   screens: ScreenWorkspace[];
   schedules: Record<string, ScheduleMatrix>;
   recordings: RecordingSegment[];
+  clips: SavedClip[];
+  archiveStats: ArchiveStorageStats;
   events: SecurityEvent[];
   snapshots: SnapshotItem[];
   settings: NvrSystemSettings;

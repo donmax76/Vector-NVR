@@ -14,7 +14,9 @@ import {
   Eye,
   EyeOff,
   FileText,
+  Film,
   Grid2x2,
+  HardDrive,
   Home,
   Info,
   KeyRound,
@@ -42,11 +44,15 @@ import {
   ZoomOut,
   X,
   Scan,
+  Clock,
 } from 'lucide-react';
 import type {
+  ArchiveStorageStats,
   Camera,
   DeviceDiagnosticReport,
   GridLayoutId,
+  NvrSystemSettings,
+  RetentionMode,
   ScreenWorkspace,
   StreamQuality,
   StreamTransportMode,
@@ -60,6 +66,8 @@ interface LiveMonitorViewProps {
   cameras: Camera[];
   screens: ScreenWorkspace[];
   activeScreenId: string;
+  settings?: NvrSystemSettings | null;
+  archiveStats?: ArchiveStorageStats | null;
   isMonitorFullscreen?: boolean;
   onToggleMonitorFullscreen?: (next?: boolean) => void;
   onSelectScreen: (id: string) => void;
@@ -68,7 +76,10 @@ interface LiveMonitorViewProps {
   onCamerasUpdated?: (nextCameras: Camera[]) => void;
   onPtzCommand: (id: string, ptzPatch: Partial<Camera['ptz']>) => void;
   onCaptureSnapshot: (camera: Camera, dataUrl: string) => void;
-  onMotionDetected: (camera: Camera) => void;
+  onMotionDetected: (camera: Camera, snapshotDataUrl?: string) => void;
+  onSaveSettings?: (patch: Partial<NvrSystemSettings>) => Promise<void> | void;
+  onToggleAllRecording?: (enabled: boolean) => Promise<void> | void;
+  onExportClip?: (camera: Camera, minutes?: number) => Promise<void> | void;
   onOpenScanner: () => void;
   onOpenManualAdd: () => void;
   onNotify: (msg: string) => void;
@@ -106,10 +117,33 @@ function getSlotSpanClass(layout: GridLayoutId, slotIdx: number): string {
   return '';
 }
 
+function formatRetentionShort(settings?: NvrSystemSettings | null): string {
+  if (!settings) return '5 мин';
+  const mins = settings.retentionMinutes || 5;
+  const timeLabel =
+    mins < 60
+      ? `${mins} мин`
+      : mins < 1440
+      ? `${Math.round((mins / 60) * 10) / 10} ч`
+      : `${Math.round(mins / 1440)} дн`;
+  const mb = settings.maxStorageMb || 51200;
+  const sizeLabel = mb >= 1024 ? `${(mb / 1024).toFixed(mb % 1024 === 0 ? 0 : 1)} ГБ` : `${mb} МБ`;
+  if (settings.retentionMode === 'storage') return sizeLabel;
+  if (settings.retentionMode === 'both') return `${timeLabel} · ${sizeLabel}`;
+  return timeLabel;
+}
+
+function formatBytesShort(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} ГБ`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`;
+}
+
 export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   cameras,
   screens,
   activeScreenId,
+  settings,
+  archiveStats,
   isMonitorFullscreen = false,
   onToggleMonitorFullscreen,
   onSelectScreen,
@@ -119,6 +153,9 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   onPtzCommand,
   onCaptureSnapshot,
   onMotionDetected,
+  onSaveSettings,
+  onToggleAllRecording,
+  onExportClip,
   onOpenScanner,
   onOpenManualAdd,
   onNotify,
@@ -129,6 +166,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   const [showOsd, setShowOsd] = useState(true);
   const [showMotionZones, setShowMotionZones] = useState(false);
   const [videoFitMode, setVideoFitMode] = useState<VideoFitMode>('auto16x9');
+  // Default to 'main' (native H.264 passthrough, 0% CPU transcode) so 8-ch Hikvision DVRs never choke on H.265 sub-streams
   const [gridQualityMode, setGridQualityMode] = useState<'adaptive' | 'main' | 'sub'>(() => {
     try {
       const saved = window.localStorage.getItem('vektor_grid_quality_mode');
@@ -136,7 +174,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     } catch {
       // ignore
     }
-    return 'adaptive';
+    return 'main';
   });
   const [cellQualityOverrides, setCellQualityOverrides] = useState<Record<string, StreamQuality>>({});
   const [dualScreenMode, setDualScreenMode] = useState(false);
@@ -146,6 +184,8 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   const [fsOverlayVisible, setFsOverlayVisible] = useState(true);
   const [logModalOpen, setLogModalOpen] = useState(false);
   const [logErrorCount, setLogErrorCount] = useState(0);
+  const [recMenuOpen, setRecMenuOpen] = useState(false);
+  const [exportingCamId, setExportingCamId] = useState<string | null>(null);
   const [diagOpen, setDiagOpen] = useState(false);
   const [diagLoading, setDiagLoading] = useState(false);
   const [diagApplying, setDiagApplying] = useState(false);
@@ -671,7 +711,31 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
               }}
             />
 
-            <div className="absolute top-8 right-2 flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity duration-150 bg-[#0A0D12]/88 border border-[#222C3D] rounded px-1.5 py-1">
+            <div className="absolute top-8 right-2 flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity duration-150 bg-[#080B10]/90 border border-[#1F2A3C] rounded px-1.5 py-1">
+              {onExportClip && (
+                <button
+                  type="button"
+                  disabled={exportingCamId === soloCam.id}
+                  title={`Сохранить последние ${settings?.retentionMinutes || 5} мин в MP4`}
+                  onClick={async (e) => {
+                    e.stopPropagation();
+                    setExportingCamId(soloCam.id);
+                    try {
+                      await onExportClip(soloCam, settings?.retentionMinutes || 5);
+                    } finally {
+                      setExportingCamId(null);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 px-1.5 py-1 text-[11px] font-medium text-[#93C5FD] hover:text-white hover:bg-[#1E293B] rounded transition-colors disabled:opacity-50"
+                >
+                  {exportingCamId === soloCam.id ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Film className="w-3.5 h-3.5" />
+                  )}
+                  <span className="font-mono text-[10px]">MP4</span>
+                </button>
+              )}
               <button
                 type="button"
                 title="Сделать снимок PNG"
@@ -759,7 +823,31 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                     />
 
                     {/* Per-cell interactive toolbar revealed cleanly on hover/focus */}
-                    <div className="absolute top-8 right-2 flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity duration-150 bg-[#0A0D12]/88 border border-[#222C3D] rounded px-1.5 py-1">
+                    <div className="absolute top-8 right-2 flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity duration-150 bg-[#080B10]/90 border border-[#1F2A3C] rounded px-1.5 py-1">
+                      {onExportClip && (
+                        <button
+                          type="button"
+                          disabled={exportingCamId === cam.id}
+                          title={`Сохранить последние ${settings?.retentionMinutes || 5} мин в MP4`}
+                          onClick={async (e) => {
+                            e.stopPropagation();
+                            setExportingCamId(cam.id);
+                            try {
+                              await onExportClip(cam, settings?.retentionMinutes || 5);
+                            } finally {
+                              setExportingCamId(null);
+                            }
+                          }}
+                          className="p-1 text-[#93C5FD] hover:text-white hover:bg-[#1E293B] rounded transition-colors disabled:opacity-50"
+                        >
+                          {exportingCamId === cam.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Film className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      )}
+
                       <button
                         type="button"
                         title="Сделать снимок PNG"
@@ -907,11 +995,13 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     );
   };
 
+  const anyRecording = cameras.some((c) => c.isRecording);
+
   return (
-    <div className="relative flex flex-1 min-h-0 overflow-hidden bg-[#0A0D12]">
-      {/* Left Sidebar (268px) — hidden in Monitor Fullscreen */}
+    <div className="relative flex flex-1 min-h-0 overflow-hidden bg-[#080B10]">
+      {/* Left Sidebar (264px) — hidden in Monitor Fullscreen */}
       {!isMonitorFullscreen && (
-        <aside className="w-[268px] shrink-0 bg-[#11161F] border-r border-[#222C3D] flex flex-col min-h-0">
+        <aside className="w-[264px] shrink-0 bg-[#0F141D] border-r border-[#1F2A3C] flex flex-col min-h-0">
         {/* Multi-screen workspace selector */}
         <div className="p-3 border-b border-[#222C3D]">
           <div className="flex items-center justify-between mb-2">
@@ -1068,7 +1158,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                 <p className="text-xs font-semibold text-white truncate">{activeCamera.name}</p>
                 <p className="text-[11px] font-mono tabular-nums text-[#64748B]">
                   {activeCamera.ptz.supported
-                    ? `PTZ · Z ${activeCamera.ptz.zoom.toFixed(1)}x`
+                    ? `${activeCamera.deviceKind === 'dvr' ? 'Цифровой ePTZ' : 'PTZ'} · Z ${activeCamera.ptz.zoom.toFixed(1)}x`
                     : 'Фиксированный объектив'}
                 </p>
               </div>
@@ -1206,7 +1296,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
               </>
             ) : (
               <p className="text-[11px] text-[#64748B]">
-                Выберите поворотную камеру (Главный вход, Парковка, Склад, Ворота) для управления PTZ.
+                Выберите камеру с поддержкой PTZ / ePTZ для цифрового приближения и панорамирования.
               </p>
             )}
 
@@ -1362,14 +1452,14 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
 
         {/* Regular Grid & Screen Control Toolbar (hidden in Fullscreen) */}
         {!isMonitorFullscreen && (
-          <div className="h-12 shrink-0 bg-[#11161F] border-b border-[#222C3D] px-4 flex items-center justify-between gap-3 overflow-x-auto">
+          <div className="relative h-12 shrink-0 bg-[#0F141D] border-b border-[#1F2A3C] px-4 flex items-center justify-between gap-3">
             {/* Left: Flexible grid selector + step +/- */}
             <div className="flex items-center gap-2 shrink-0">
-              <span className="text-xs text-[#94A3B8] flex items-center gap-1.5 whitespace-nowrap shrink-0">
+              <span className="text-xs text-[#8B9BB4] flex items-center gap-1.5 whitespace-nowrap shrink-0">
                 <Grid2x2 className="w-3.5 h-3.5" />
                 Сетка:
               </span>
-              <div className="flex items-center gap-0.5 p-0.5 bg-[#0A0D12] border border-[#222C3D] rounded-md">
+              <div className="flex items-center gap-0.5 p-0.5 bg-[#080B10] border border-[#1F2A3C] rounded-md">
                 {LAYOUT_STEPS.map((layout) => {
                   const isActive = !soloCameraId && activeScreen.layout === layout;
                   return (
@@ -1377,10 +1467,10 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                       key={layout}
                       type="button"
                       onClick={() => handleSetLayout(layout)}
-                      className={`px-2.5 py-1 text-xs font-mono tabular-nums rounded transition-colors whitespace-nowrap shrink-0 ${
+                      className={`px-2 py-1 text-xs font-mono tabular-nums rounded transition-colors whitespace-nowrap shrink-0 ${
                         isActive
                           ? 'bg-[#2563EB] text-white font-semibold'
-                          : 'text-[#94A3B8] hover:text-white hover:bg-[#171E2B]'
+                          : 'text-[#8B9BB4] hover:text-white hover:bg-[#151C28]'
                       }`}
                     >
                       {layout}
@@ -1389,12 +1479,12 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                 })}
               </div>
 
-              <div className="flex items-center gap-1 ml-1">
+              <div className="flex items-center gap-1">
                 <button
                   type="button"
                   title="Уменьшить число камер в сетке"
                   onClick={() => handleStepLayout(-1)}
-                  className="p-1.5 bg-[#171E2B] hover:bg-[#222E42] border border-[#263246] rounded text-[#CBD5E1] hover:text-white"
+                  className="p-1.5 bg-[#151C28] hover:bg-[#1F2A3C] border border-[#243247] rounded text-[#CBD5E1] hover:text-white"
                 >
                   <Minus className="w-3.5 h-3.5" />
                 </button>
@@ -1402,7 +1492,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                   type="button"
                   title="Нарастить число камер в сетке"
                   onClick={() => handleStepLayout(1)}
-                  className="p-1.5 bg-[#171E2B] hover:bg-[#222E42] border border-[#263246] rounded text-[#CBD5E1] hover:text-white"
+                  className="p-1.5 bg-[#151C28] hover:bg-[#1F2A3C] border border-[#243247] rounded text-[#CBD5E1] hover:text-white"
                 >
                   <Plus className="w-3.5 h-3.5" />
                 </button>
@@ -1412,19 +1502,51 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setSoloCameraId(null)}
-                  className="ml-2 px-2.5 py-1 text-xs font-medium bg-[#1E3A8A]/40 border border-[#2563EB]/60 text-[#93C5FD] hover:text-white rounded whitespace-nowrap shrink-0"
+                  className="ml-1 px-2.5 py-1 text-xs font-medium bg-[#1E3A8A]/40 border border-[#2563EB]/60 text-[#93C5FD] hover:text-white rounded whitespace-nowrap shrink-0"
                 >
-                  Вернуться к сетке ({activeScreen.layout})
+                  Сетка ({activeScreen.layout})
                 </button>
               )}
             </div>
 
-            {/* Right: Live LAN Speed, OSD, Motion zones, Fullscreen, Multi-monitor detach */}
-            <div className="flex items-center gap-2 shrink-0">
+            {/* Right: Cyclic REC Control, Live Telemetry, Quality, Diagnostics, Log, Fullscreen */}
+            <div className="flex items-center gap-2 shrink-0 overflow-x-auto">
+              {/* Cyclic Recording Master Switch + Quick Ring-Buffer Policy Selector */}
+              {cameras.length > 0 && (
+                <div className="flex items-center rounded border border-[#243247] bg-[#080B10] shrink-0">
+                  <button
+                    type="button"
+                    title={anyRecording ? 'Остановить циклическую запись по всем камерам' : 'Запустить циклическую запись MP4 по всем камерам'}
+                    onClick={() => onToggleAllRecording?.(!anyRecording)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 rounded-l ${
+                      anyRecording
+                        ? 'bg-[#7F1D1D]/60 text-[#FECACA] hover:bg-[#991B1B]/70'
+                        : 'text-[#8B9BB4] hover:text-white hover:bg-[#151C28]'
+                    }`}
+                  >
+                    <Circle className={`w-2.5 h-2.5 ${anyRecording ? 'fill-[#EF4444] text-[#EF4444]' : 'text-[#64748B]'}`} />
+                    {anyRecording ? 'REC' : 'Запись'}
+                  </button>
+                  <button
+                    type="button"
+                    title="Настроить глубину кольцевого буфера (по времени или по объёму диска)"
+                    onClick={() => setRecMenuOpen((v) => !v)}
+                    className="inline-flex items-center gap-1 px-2 py-1.5 text-[11px] font-mono tabular-nums text-[#CBD5E1] hover:text-white hover:bg-[#151C28] border-l border-[#243247] rounded-r whitespace-nowrap shrink-0"
+                  >
+                    {settings?.retentionMode === 'storage' ? (
+                      <HardDrive className="w-3 h-3 text-[#60A5FA]" />
+                    ) : (
+                      <Clock className="w-3 h-3 text-[#60A5FA]" />
+                    )}
+                    <span>{formatRetentionShort(settings)}</span>
+                  </button>
+                </div>
+              )}
+
               {aggStats.totalSubscribed > 0 && (
                 <div
                   title="Суммарная скорость приёма видеопотоков в локальной сети"
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-[#0A0D12] border border-[#222C3D] rounded text-[11px] font-mono tabular-nums text-[#CBD5E1] whitespace-nowrap shrink-0"
+                  className="hidden xl:inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-[#080B10] border border-[#1F2A3C] rounded text-[11px] font-mono tabular-nums text-[#CBD5E1] whitespace-nowrap shrink-0"
                 >
                   <Activity className="w-3.5 h-3.5 text-[#4ADE80]" />
                   <span>{formatBitrate(aggStats.totalBitrateKbps) || '0 Кбит/с'}</span>
@@ -1434,7 +1556,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                     </span>
                   )}
                   <span className="text-[#64748B]">
-                    · {aggStats.liveCount}/{aggStats.totalSubscribed} LIVE
+                    · {aggStats.liveCount}/{aggStats.totalSubscribed}
                   </span>
                 </div>
               )}
@@ -1447,14 +1569,14 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                       gridQualityMode === 'adaptive'
                         ? 'Режим Hik-Connect: лёгкий доп. поток в сетке, Основной HD при двойном клике (нажмите для смены)'
                         : gridQualityMode === 'main'
-                        ? 'Все камеры в Основном HD-потоке (нажмите для переключения на Все: SD)'
+                        ? 'Все камеры в Основном H.264 HD-потоке (нажмите для переключения на Все: SD)'
                         : 'Все камеры в Доп. SD-потоке (нажмите для режима Авто SD→HD)'
                     }
                     onClick={handleCycleGridQualityMode}
                     className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-mono font-semibold rounded border transition-colors whitespace-nowrap shrink-0 ${
-                      gridQualityMode === 'adaptive' || gridQualityMode === 'main'
-                        ? 'bg-[#1E3A8A]/45 border-[#2563EB] text-[#93C5FD] hover:text-white'
-                        : 'bg-[#171E2B] border-[#263246] text-[#CBD5E1] hover:text-white'
+                      gridQualityMode === 'main' || gridQualityMode === 'adaptive'
+                        ? 'bg-[#1E3A8A]/40 border-[#2563EB] text-[#93C5FD] hover:text-white'
+                        : 'bg-[#151C28] border-[#243247] text-[#CBD5E1] hover:text-white'
                     }`}
                   >
                     {gridQualityMode === 'adaptive'
@@ -1466,15 +1588,15 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
 
                   <button
                     type="button"
-                    title="Проверить ONVIF, ISAPI, RTSP-порт 554 и кодеки регистратора (пароль уже сохранён)"
+                    title="Проверить ONVIF, ISAPI, RTSP-порт 554 и кодеки регистратора"
                     onClick={() => {
                       const target = activeCamera || cameras[0];
                       if (target) void runCameraDiagnostic(target);
                     }}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border bg-[#171E2B] border-[#263246] text-[#CBD5E1] hover:text-white hover:bg-[#1F2A3C] transition-colors whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border bg-[#151C28] border-[#243247] text-[#CBD5E1] hover:text-white hover:bg-[#1F2A3C] transition-colors whitespace-nowrap shrink-0"
                   >
                     <Wrench className="w-3.5 h-3.5 text-[#60A5FA]" />
-                    Диагностика RTSP
+                    Диагностика
                   </button>
                 </>
               )}
@@ -1553,13 +1675,138 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
                   dualScreenMode
                     ? 'bg-[#1E3A8A]/50 border-[#2563EB] text-white'
-                    : 'bg-[#171E2B] border-[#263246] text-[#E2E8F0] hover:bg-[#1F2A3C]'
+                    : 'bg-[#151C28] border-[#243247] text-[#E2E8F0] hover:bg-[#1F2A3C]'
                 }`}
               >
                 <Columns2 className="w-3.5 h-3.5" />
                 2-й монитор
               </button>
             </div>
+
+            {/* Quick Cyclic Recording Policy Popover */}
+            {recMenuOpen && settings && onSaveSettings && (
+              <div className="absolute right-4 top-13 z-40 w-[330px] bg-[#0F141D] border border-[#263246] rounded-lg shadow-2xl p-3.5 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-white">Циклическая запись MP4</span>
+                  <button
+                    type="button"
+                    onClick={() => setRecMenuOpen(false)}
+                    className="text-[#8B9BB4] hover:text-white"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {/* Retention mode tabs */}
+                <div className="grid grid-cols-3 gap-1 p-0.5 bg-[#080B10] border border-[#1F2A3C] rounded">
+                  {(
+                    [
+                      { id: 'time', label: 'По времени' },
+                      { id: 'storage', label: 'По диску' },
+                      { id: 'both', label: 'Оба' },
+                    ] as Array<{ id: RetentionMode; label: string }>
+                  ).map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => {
+                        void onSaveSettings({ retentionMode: m.id, cyclicOverwrite: true });
+                        onNotify(`Режим хранения архива: ${m.label}`);
+                      }}
+                      className={`py-1 text-[11px] font-medium rounded transition-colors ${
+                        settings.retentionMode === m.id
+                          ? 'bg-[#2563EB] text-white'
+                          : 'text-[#8B9BB4] hover:text-white'
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+
+                {(settings.retentionMode === 'time' || settings.retentionMode === 'both') && (
+                  <div className="space-y-1.5">
+                    <span className="text-[11px] text-[#8B9BB4]">Хранить последние:</span>
+                    <div className="flex flex-wrap gap-1">
+                      {[
+                        { m: 5, label: '5 мин' },
+                        { m: 15, label: '15 мин' },
+                        { m: 30, label: '30 мин' },
+                        { m: 60, label: '1 ч' },
+                        { m: 360, label: '6 ч' },
+                        { m: 1440, label: '24 ч' },
+                      ].map((p) => (
+                        <button
+                          key={p.m}
+                          type="button"
+                          onClick={() => {
+                            void onSaveSettings({ retentionMinutes: p.m, cyclicOverwrite: true });
+                            onNotify(`Кольцевой архив настроен: хранить только последние ${p.label}`);
+                          }}
+                          className={`px-2 py-1 text-[11px] font-mono tabular-nums rounded border transition-colors ${
+                            settings.retentionMinutes === p.m
+                              ? 'bg-[#2563EB] border-[#3B82F6] text-white'
+                              : 'bg-[#151C28] border-[#243247] text-[#CBD5E1] hover:text-white'
+                          }`}
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {(settings.retentionMode === 'storage' || settings.retentionMode === 'both') && (
+                  <div className="space-y-1.5">
+                    <span className="text-[11px] text-[#8B9BB4]">Лимит диска архива:</span>
+                    <div className="flex flex-wrap gap-1">
+                      {[
+                        { mb: 250, label: '250 МБ' },
+                        { mb: 1024, label: '1 ГБ' },
+                        { mb: 5120, label: '5 ГБ' },
+                        { mb: 51200, label: '50 ГБ' },
+                        { mb: 256000, label: '250 ГБ' },
+                      ].map((p) => (
+                        <button
+                          key={p.mb}
+                          type="button"
+                          onClick={() => {
+                            void onSaveSettings({ maxStorageMb: p.mb, cyclicOverwrite: true });
+                            onNotify(`Лимит хранилища архива: ${p.label}`);
+                          }}
+                          className={`px-2 py-1 text-[11px] font-mono tabular-nums rounded border transition-colors ${
+                            settings.maxStorageMb === p.mb
+                              ? 'bg-[#2563EB] border-[#3B82F6] text-white'
+                              : 'bg-[#151C28] border-[#243247] text-[#CBD5E1] hover:text-white'
+                          }`}
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="pt-2 border-t border-[#1F2A3C] flex items-center justify-between text-[11px] text-[#8B9BB4]">
+                  <span className="font-mono tabular-nums">
+                    Занято: <strong className="text-white">{formatBytesShort(archiveStats?.usedBytes || 0)}</strong> ·{' '}
+                    {archiveStats?.segmentCount || 0} сегм.
+                  </span>
+                  {activeCamera && onExportClip && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRecMenuOpen(false);
+                        void onExportClip(activeCamera, settings.retentionMinutes || 5);
+                      }}
+                      className="text-[#60A5FA] hover:text-white font-medium"
+                    >
+                      Сохранить клип →
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         )}
 

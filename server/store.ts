@@ -6,6 +6,8 @@ import type {
   GridLayoutId,
   NvrSystemSettings,
   RecordingSegment,
+  RetentionMode,
+  SavedClip,
   ScheduleCellState,
   ScheduleMatrix,
   ScreenWorkspace,
@@ -22,6 +24,7 @@ interface PersistedState {
   screens: ScreenWorkspace[];
   schedules: Record<string, ScheduleMatrix>;
   recordings: RecordingSegment[];
+  clips: SavedClip[];
   events: SecurityEvent[];
   snapshots: SnapshotItem[];
   settings: NvrSystemSettings;
@@ -30,11 +33,13 @@ interface PersistedState {
   };
 }
 
-const DATA_DIR = process.env.VEKTOR_DATA_DIR
+export const DATA_DIR = process.env.VEKTOR_DATA_DIR
   ? path.resolve(process.env.VEKTOR_DATA_DIR)
   : path.resolve(process.cwd(), 'data');
 const STATE_FILE = path.join(DATA_DIR, 'nvr-state.json');
 export const SNAPSHOTS_DIR = path.join(DATA_DIR, 'snapshots');
+export const ARCHIVE_DIR = path.join(DATA_DIR, 'archive');
+export const CLIPS_DIR = path.join(DATA_DIR, 'clips');
 
 export function createDefaultSchedule(mode: ScheduleCellState = 1): ScheduleMatrix {
   return Array.from({ length: 7 }, () =>
@@ -77,11 +82,16 @@ function createInitialState(): PersistedState {
 
   const settings: NvrSystemSettings = {
     serverName: 'VEKTOR-NVR-WIN01',
-    storagePathWindows: 'D:\\VektorNVR\\Archive',
-    maxStorageGb: 2000,
+    storagePathWindows: ARCHIVE_DIR,
+    maxStorageGb: 50,
     usedStorageGb: 0,
     cyclicOverwrite: true,
-    retentionDays: 30,
+    retentionDays: 1,
+    retentionMode: 'time',
+    retentionMinutes: 5,
+    maxStorageMb: 51200,
+    segmentDurationSec: 15,
+    recordingQuality: 'main',
     autoStartWindows: true,
     hardwareAcceleration: 'd3d11va',
     multiMonitorAutoLaunch: true,
@@ -98,6 +108,7 @@ function createInitialState(): PersistedState {
     screens,
     schedules: {},
     recordings: [],
+    clips: [],
     events: [],
     snapshots: [],
     settings,
@@ -113,11 +124,10 @@ class NvrStore {
   }
 
   private ensureDirs() {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-    }
-    if (!fs.existsSync(SNAPSHOTS_DIR)) {
-      fs.mkdirSync(SNAPSHOTS_DIR, { recursive: true });
+    for (const dir of [DATA_DIR, SNAPSHOTS_DIR, ARCHIVE_DIR, CLIPS_DIR]) {
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
     }
   }
 
@@ -157,6 +167,36 @@ class NvrStore {
           })
         );
 
+        const rawMode = parsed.settings?.retentionMode;
+        const retentionMode: RetentionMode =
+          rawMode === 'time' || rawMode === 'storage' || rawMode === 'both'
+            ? rawMode
+            : defaults.settings.retentionMode;
+        const maxStorageMb =
+          typeof parsed.settings?.maxStorageMb === 'number' && parsed.settings.maxStorageMb >= 50
+            ? Math.round(parsed.settings.maxStorageMb)
+            : Math.max(50, Math.round((parsed.settings?.maxStorageGb ?? defaults.settings.maxStorageGb) * 1024));
+        const retentionMinutes =
+          typeof parsed.settings?.retentionMinutes === 'number' && parsed.settings.retentionMinutes >= 1
+            ? Math.round(parsed.settings.retentionMinutes)
+            : defaults.settings.retentionMinutes;
+
+        // Only keep real recordings backed by actual files on disk (discard legacy fake segments)
+        const realRecordings = (parsed.recordings || []).filter(
+          (r) =>
+            realCameraIds.has(r.cameraId) &&
+            typeof r.filename === 'string' &&
+            r.filename.endsWith('.mp4') &&
+            fs.existsSync(path.join(ARCHIVE_DIR, r.filename))
+        );
+
+        const realClips = (Array.isArray(parsed.clips) ? parsed.clips : []).filter(
+          (c) =>
+            typeof c.filename === 'string' &&
+            c.filename.endsWith('.mp4') &&
+            fs.existsSync(path.join(CLIPS_DIR, c.filename))
+        );
+
         const cleaned: PersistedState = {
           ...defaults,
           ...parsed,
@@ -165,7 +205,8 @@ class NvrStore {
           schedules: Object.fromEntries(
             Object.entries(parsed.schedules || {}).filter(([camId]) => realCameraIds.has(camId))
           ),
-          recordings: (parsed.recordings || []).filter((r) => realCameraIds.has(r.cameraId)),
+          recordings: realRecordings,
+          clips: realClips,
           events: (parsed.events || []).filter((e) => realCameraIds.has(e.cameraId)),
           snapshots: (parsed.snapshots || []).filter((s) => realCameraIds.has(s.cameraId)),
           cameraPasswords: parsed.cameraPasswords || {},
@@ -177,10 +218,15 @@ class NvrStore {
           settings: {
             serverName: parsed.settings?.serverName || defaults.settings.serverName,
             storagePathWindows: parsed.settings?.storagePathWindows || defaults.settings.storagePathWindows,
-            maxStorageGb: parsed.settings?.maxStorageGb ?? defaults.settings.maxStorageGb,
-            usedStorageGb: realCameras.length === 0 ? 0 : (parsed.settings?.usedStorageGb ?? 0),
+            maxStorageGb: Number((maxStorageMb / 1024).toFixed(2)),
+            usedStorageGb: 0,
             cyclicOverwrite: parsed.settings?.cyclicOverwrite ?? defaults.settings.cyclicOverwrite,
-            retentionDays: parsed.settings?.retentionDays ?? defaults.settings.retentionDays,
+            retentionDays: Math.max(1, Math.ceil(retentionMinutes / 1440)),
+            retentionMode,
+            retentionMinutes,
+            maxStorageMb,
+            segmentDurationSec: Math.min(60, Math.max(10, Number(parsed.settings?.segmentDurationSec) || 15)),
+            recordingQuality: parsed.settings?.recordingQuality === 'sub' ? 'sub' : 'main',
             autoStartWindows: parsed.settings?.autoStartWindows ?? defaults.settings.autoStartWindows,
             hardwareAcceleration: parsed.settings?.hardwareAcceleration || defaults.settings.hardwareAcceleration,
             multiMonitorAutoLaunch: parsed.settings?.multiMonitorAutoLaunch ?? defaults.settings.multiMonitorAutoLaunch,
@@ -191,7 +237,11 @@ class NvrStore {
           },
         };
 
-        if (hadLegacySimulated || needsDirectRtspMainMigration) {
+        if (
+          hadLegacySimulated ||
+          needsDirectRtspMainMigration ||
+          realRecordings.length !== (parsed.recordings || []).length
+        ) {
           this.save(cleaned);
         }
         return cleaned;
@@ -219,6 +269,7 @@ class NvrStore {
       screens: this.state.screens,
       schedules: this.state.schedules,
       recordings: this.state.recordings,
+      clips: this.state.clips,
       events: this.state.events,
       snapshots: this.state.snapshots,
       settings: this.state.settings,
@@ -409,21 +460,6 @@ class NvrStore {
       this.state.events = this.state.events.slice(0, 150);
     }
 
-    if (input.type === 'motion' || input.type === 'alarm') {
-      const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-      const start = Math.max(0, evt.minuteOfDay - 2);
-      const end = Math.min(1440, evt.minuteOfDay + 4);
-      this.state.recordings.push({
-        id: `rec-evt-${evt.id}`,
-        cameraId: input.cameraId,
-        date: today,
-        startMinute: start,
-        endMinute: end,
-        type: input.type === 'alarm' ? 'alarm' : 'motion',
-        sizeMb: 28,
-      });
-    }
-
     this.save();
     return evt;
   }
@@ -488,11 +524,82 @@ class NvrStore {
     return item;
   }
 
+  addRecordingSegment(seg: RecordingSegment): RecordingSegment {
+    this.state.recordings.push(seg);
+    this.save();
+    return seg;
+  }
+
+  setRecordings(nextRecordings: RecordingSegment[], usedBytes: number): void {
+    this.state.recordings = nextRecordings;
+    this.state.settings.usedStorageGb = Number((usedBytes / (1024 * 1024 * 1024)).toFixed(3));
+    this.save();
+  }
+
+  addSavedClip(clip: SavedClip): SavedClip {
+    this.state.clips.unshift(clip);
+    if (this.state.clips.length > 100) {
+      this.state.clips = this.state.clips.slice(0, 100);
+    }
+    this.save();
+    return clip;
+  }
+
+  deleteSavedClip(id: string): SavedClip | null {
+    const idx = this.state.clips.findIndex((c) => c.id === id);
+    if (idx === -1) return null;
+    const [removed] = this.state.clips.splice(idx, 1);
+    this.save();
+    return removed;
+  }
+
+  getSavedClipById(id: string): SavedClip | undefined {
+    return this.state.clips.find((c) => c.id === id);
+  }
+
+  getRecordingSegmentById(id: string): RecordingSegment | undefined {
+    return this.state.recordings.find((r) => r.id === id);
+  }
+
+  markRecentSegmentsType(cameraId: string, type: 'motion' | 'alarm', lookbackMs = 30_000): void {
+    const cutoff = Date.now() - lookbackMs;
+    let changed = false;
+    for (const seg of this.state.recordings) {
+      if (seg.cameraId !== cameraId) continue;
+      const endMs = seg.endedAt ? Date.parse(seg.endedAt) : 0;
+      if (endMs >= cutoff && seg.type !== 'alarm') {
+        seg.type = type;
+        changed = true;
+      }
+    }
+    if (changed) this.save();
+  }
+
   updateSettings(patch: Partial<NvrSystemSettings>): NvrSystemSettings {
-    this.state.settings = {
+    const next: NvrSystemSettings = {
       ...this.state.settings,
       ...patch,
     };
+    // Keep maxStorageMb and maxStorageGb synchronized
+    if (typeof patch.maxStorageMb === 'number' && Number.isFinite(patch.maxStorageMb)) {
+      next.maxStorageMb = Math.max(50, Math.round(patch.maxStorageMb));
+      next.maxStorageGb = Number((next.maxStorageMb / 1024).toFixed(2));
+    } else if (typeof patch.maxStorageGb === 'number' && Number.isFinite(patch.maxStorageGb)) {
+      next.maxStorageGb = Math.max(0.05, Number(patch.maxStorageGb));
+      next.maxStorageMb = Math.max(50, Math.round(next.maxStorageGb * 1024));
+    }
+    // Keep retentionMinutes and retentionDays synchronized
+    if (typeof patch.retentionMinutes === 'number' && Number.isFinite(patch.retentionMinutes)) {
+      next.retentionMinutes = Math.max(1, Math.round(patch.retentionMinutes));
+      next.retentionDays = Math.max(1, Math.ceil(next.retentionMinutes / 1440));
+    } else if (typeof patch.retentionDays === 'number' && Number.isFinite(patch.retentionDays)) {
+      next.retentionDays = Math.max(1, Math.round(patch.retentionDays));
+      next.retentionMinutes = next.retentionDays * 1440;
+    }
+    if (typeof patch.segmentDurationSec === 'number' && Number.isFinite(patch.segmentDurationSec)) {
+      next.segmentDurationSec = Math.min(60, Math.max(10, Math.round(patch.segmentDurationSec)));
+    }
+    this.state.settings = next;
     this.save();
     return this.state.settings;
   }

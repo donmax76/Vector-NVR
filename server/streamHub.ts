@@ -11,6 +11,7 @@ import {
 } from './digestAuth.ts';
 import { findDeviceIpByMacViaSadp } from './scanner.ts';
 import { nvrLog } from './logger.ts';
+import type { NvrArchiveRecorder } from './archiveRecorder.ts';
 import { buildChannelRtspUrl, buildRtspUrl, getBrandProfile } from '../src/data/rtspProfiles.ts';
 import type { Camera, StreamQuality, StreamTransportMode } from '../src/types/nvr.ts';
 
@@ -252,7 +253,7 @@ export function isMdatKeyframe(mdatBox: Buffer, isHevc: boolean): boolean | null
   let pos = boxSize32 === 1 ? 16 : 8;
   let inspected = 0;
 
-  while (pos + 5 <= mdatBox.length && inspected < 12) {
+  while (pos + 5 <= mdatBox.length && inspected < 24) {
     const nalLen = mdatBox.readUInt32BE(pos);
     if (nalLen === 0 || pos + 4 + nalLen > mdatBox.length) {
       return null;
@@ -477,6 +478,7 @@ class StreamWorker {
   private subscribers = new Map<WebSocket, SubscriberMeta>();
   private resolveFfmpeg: () => FfmpegInfo;
   private onEmpty: (key: string) => void;
+  private archiveRecorder?: NvrArchiveRecorder;
 
   private ff: ChildProcess | null = null;
   private isapiTimer: NodeJS.Timeout | null = null;
@@ -522,13 +524,15 @@ class StreamWorker {
     cameraId: string,
     quality: StreamQuality,
     resolveFfmpeg: () => FfmpegInfo,
-    onEmpty: (key: string) => void
+    onEmpty: (key: string) => void,
+    archiveRecorder?: NvrArchiveRecorder
   ) {
     this.key = key;
     this.cameraId = cameraId;
     this.quality = quality;
     this.resolveFfmpeg = resolveFfmpeg;
     this.onEmpty = onEmpty;
+    this.archiveRecorder = archiveRecorder;
     this.lastStatus = {
       type: 'status',
       cameraId,
@@ -539,12 +543,45 @@ class StreamWorker {
     };
   }
 
+  isRecordingActive(): boolean {
+    if (!this.archiveRecorder) return false;
+    const settings = nvrStore.getPublicState().settings;
+    if (this.quality !== settings.recordingQuality) return false;
+    return this.archiveRecorder.shouldRecordCamera(this.cameraId);
+  }
+
   get isIdle(): boolean {
-    return this.subscribers.size === 0;
+    return this.subscribers.size === 0 && !this.isRecordingActive();
   }
 
   get idleTimestamp(): number {
     return this.idleSince ?? Number.MAX_SAFE_INTEGER;
+  }
+
+  ensureStartedForRecording() {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    this.idleSince = null;
+    if (!this.started) {
+      this.started = true;
+      this.stopped = false;
+      this.startStatsTicker();
+      void this.startFromBeginning();
+    }
+  }
+
+  releaseIfIdleAndNotRecording() {
+    if (this.subscribers.size === 0 && !this.isRecordingActive() && !this.idleTimer && this.started) {
+      this.idleSince = Date.now();
+      this.idleTimer = setTimeout(() => {
+        if (this.subscribers.size === 0 && !this.isRecordingActive()) {
+          this.stop();
+          this.onEmpty(this.key);
+        }
+      }, WORKER_IDLE_KEEPALIVE_MS);
+    }
   }
 
   private allSubscribersSupportHevc(): boolean {
@@ -610,20 +647,24 @@ class StreamWorker {
   }
 
   // Instant local MSE recovery: replay cached [init + latest IDR GOP] WITHOUT killing server RTSP!
-  resyncSubscriber(ws: WebSocket) {
+  resyncSubscriber(ws: WebSocket, hevcSupported = true) {
+    if (ws.readyState !== WebSocket.OPEN) return;
     const sub = this.subscribers.get(ws);
-    if (!sub || ws.readyState !== WebSocket.OPEN) return;
+    if (!sub) {
+      this.addSubscriber(ws, hevcSupported);
+      return;
+    }
     this.sendJson(ws, this.lastStatus);
     this.sendCachedGopToSubscriber(ws, sub);
   }
 
   removeSubscriber(ws: WebSocket) {
     this.subscribers.delete(ws);
-    if (this.subscribers.size === 0 && !this.idleTimer) {
+    if (this.subscribers.size === 0 && !this.isRecordingActive() && !this.idleTimer) {
       this.idleSince = Date.now();
       // Keep RTSP worker warm for 120 seconds so tab switches, solo exit, and monitor toggles are instant (0ms)
       this.idleTimer = setTimeout(() => {
-        if (this.subscribers.size === 0) {
+        if (this.subscribers.size === 0 && !this.isRecordingActive()) {
           this.stop();
           this.onEmpty(this.key);
         }
@@ -664,6 +705,7 @@ class StreamWorker {
       this.statsTimer = null;
     }
     this.stopCurrentRunner();
+    void this.archiveRecorder?.finalizeCamera(this.cameraId);
     this.gopFragments = [];
     this.gopBytes = 0;
     this.subscribers.clear();
@@ -676,7 +718,7 @@ class StreamWorker {
     this.framesInWindow = 0;
 
     this.statsTimer = setInterval(() => {
-      if (this.stopped || this.subscribers.size === 0) return;
+      if (this.stopped || (this.subscribers.size === 0 && !this.isRecordingActive())) return;
       const now = Date.now();
       const elapsedSec = Math.max(0.25, (now - this.windowStart) / 1000);
       this.measuredBitrateKbps = Math.round((this.bytesInWindow * 8) / (elapsedSec * 1000));
@@ -970,6 +1012,16 @@ class StreamWorker {
       });
     }
 
+    // 3) In 'auto' mode, add RTSP UDP fallback in case TCP interleaved fails on specific routers/DVRs
+    if (mode === 'auto') {
+      list.push({
+        kind: 'fmp4_copy',
+        rtspTransport: 'udp',
+        url: bestUrl.url,
+        label: `${bestUrl.tag} (UDP)`,
+      });
+    }
+
     return list;
   }
 
@@ -1109,7 +1161,7 @@ class StreamWorker {
     // If host is unreachable (e.g. DHCP changed DVR IP) and we know its MAC, attempt SADP auto-healing!
     if (cam.macAddress && /таймаут|отклонил подключение|нет маршрута|timeout|EHOSTUNREACH|ECONNREFUSED/i.test(finalMsg)) {
       void tryAutoHealHostIpByMac(cam).then((healed) => {
-        if (healed && !this.stopped && this.subscribers.size > 0) {
+        if (healed && !this.stopped && (this.subscribers.size > 0 || this.isRecordingActive())) {
           nvrLog.info('RTSP', `SADP автовосстановление обновило IP для MAC ${cam.macAddress}`, { camera: camTag });
           this.restart(true);
         }
@@ -1119,7 +1171,7 @@ class StreamWorker {
     this.broadcastStatus('error', 'none', finalMsg, finalMsg);
     const retryJitterMs = 4500 + ((cam.channelNumber || 1) % 8) * 350;
     this.retryTimer = setTimeout(() => {
-      if (!this.stopped && this.subscribers.size > 0) {
+      if (!this.stopped && (this.subscribers.size > 0 || this.isRecordingActive())) {
         void this.startFromBeginning();
       }
     }, retryJitterMs);
@@ -1409,7 +1461,7 @@ class StreamWorker {
             const isKey = mdatKey !== null ? mdatKey : moofKey;
 
             // Drop leading mid-GOP P-frames before the very first genuine IDR so browsers never choke on non-decodable frames
-            if (!gotFirstFragment && !isKey && Date.now() - startedAt < 8500) {
+            if (!gotFirstFragment && !isKey && Date.now() - startedAt < 4500) {
               continue;
             }
 
@@ -1426,7 +1478,17 @@ class StreamWorker {
                 { camera: camTag }
               );
             }
-            this.enqueueMp4Fragment(frag, isKey || this.gopFragments.length === 0);
+            const effectiveKey = isKey || this.gopFragments.length === 0;
+            if (this.mp4InitSegment) {
+              this.archiveRecorder?.ingestMp4Fragment(
+                this.cameraId,
+                this.quality,
+                this.mp4InitSegment,
+                frag,
+                effectiveKey
+              );
+            }
+            this.enqueueMp4Fragment(frag, effectiveKey);
           }
         }
       }
@@ -1514,16 +1576,45 @@ export class NvrStreamHub {
   private wss: WebSocketServer;
   private workers = new Map<string, StreamWorker>();
   private socketSubs = new Map<WebSocket, Set<string>>();
+  private socketAlive = new WeakMap<WebSocket, boolean>();
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private resolveFfmpeg: () => FfmpegInfo;
+  private archiveRecorder?: NvrArchiveRecorder;
 
-  constructor(resolveFfmpeg: () => FfmpegInfo) {
+  constructor(resolveFfmpeg: () => FfmpegInfo, archiveRecorder?: NvrArchiveRecorder) {
     this.resolveFfmpeg = resolveFfmpeg;
+    this.archiveRecorder = archiveRecorder;
     this.wss = new WebSocketServer({ noServer: true });
+
+    this.heartbeatTimer = setInterval(() => {
+      for (const ws of this.wss.clients) {
+        if (this.socketAlive.get(ws) === false) {
+          try {
+            ws.terminate();
+          } catch {
+            // ignore
+          }
+          continue;
+        }
+        this.socketAlive.set(ws, false);
+        try {
+          ws.ping();
+        } catch {
+          // ignore
+        }
+      }
+    }, 15_000);
 
     this.wss.on('connection', (ws) => {
       this.socketSubs.set(ws, new Set());
+      this.socketAlive.set(ws, true);
+
+      ws.on('pong', () => {
+        this.socketAlive.set(ws, true);
+      });
 
       ws.on('message', (raw) => {
+        this.socketAlive.set(ws, true);
         try {
           const msg = JSON.parse(raw.toString('utf8')) as {
             type?: string;
@@ -1550,8 +1641,10 @@ export class NvrStreamHub {
             this.unsubscribe(ws, key);
           } else if (msg.type === 'resync') {
             const worker = this.workers.get(key);
+            const subs = this.socketSubs.get(ws);
+            if (subs) subs.add(key);
             if (worker) {
-              worker.resyncSubscriber(ws);
+              worker.resyncSubscriber(ws, Boolean(msg.hevcSupported));
             } else {
               this.subscribe(ws, msg.cameraId, quality, Boolean(msg.hevcSupported));
             }
@@ -1597,6 +1690,47 @@ export class NvrStreamHub {
     });
   }
 
+  /**
+   * Ensures every camera enabled for continuous/scheduled/motion recording has a live
+   * StreamWorker running in the configured recording quality (even when 0 browsers are watching),
+   * and releases idle workers when recording is turned off.
+   */
+  syncRecordingWorkers() {
+    if (!this.archiveRecorder) return;
+    const state = nvrStore.getPublicState();
+    const recQuality: StreamQuality = state.settings.recordingQuality === 'sub' ? 'sub' : 'main';
+
+    for (const cam of state.cameras) {
+      const shouldRec = this.archiveRecorder.shouldRecordCamera(cam.id);
+      const key = `${cam.id}::${recQuality}`;
+      if (shouldRec) {
+        let worker = this.workers.get(key);
+        if (!worker) {
+          this.evictExcessIdleWorkers(16);
+          worker = new StreamWorker(
+            key,
+            cam.id,
+            recQuality,
+            this.resolveFfmpeg,
+            (emptyKey) => {
+              this.workers.delete(emptyKey);
+            },
+            this.archiveRecorder
+          );
+          this.workers.set(key, worker);
+        }
+        worker.ensureStartedForRecording();
+      } else {
+        void this.archiveRecorder.finalizeCamera(cam.id);
+        for (const [wKey, worker] of this.workers.entries()) {
+          if (wKey.startsWith(`${cam.id}::`)) {
+            worker.releaseIfIdleAndNotRecording();
+          }
+        }
+      }
+    }
+  }
+
   private subscribe(ws: WebSocket, cameraId: string, quality: StreamQuality, hevcSupported: boolean) {
     const key = `${cameraId}::${quality}`;
     const subs = this.socketSubs.get(ws);
@@ -1608,9 +1742,16 @@ export class NvrStreamHub {
     if (!worker) {
       // Cap total idle background workers to 16 so DVR RTSP slots stay healthy
       this.evictExcessIdleWorkers(16);
-      worker = new StreamWorker(key, cameraId, quality, this.resolveFfmpeg, (emptyKey) => {
-        this.workers.delete(emptyKey);
-      });
+      worker = new StreamWorker(
+        key,
+        cameraId,
+        quality,
+        this.resolveFfmpeg,
+        (emptyKey) => {
+          this.workers.delete(emptyKey);
+        },
+        this.archiveRecorder
+      );
       this.workers.set(key, worker);
     }
     worker.addSubscriber(ws, hevcSupported);
@@ -1666,11 +1807,16 @@ export class NvrStreamHub {
   }
 
   closeAll() {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
     for (const worker of this.workers.values()) {
       worker.stop();
     }
     this.workers.clear();
     this.socketSubs.clear();
+    void this.archiveRecorder?.shutdown();
     try {
       this.wss.close();
     } catch {

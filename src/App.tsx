@@ -6,11 +6,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2, RefreshCw } from 'lucide-react';
 import type {
+  ArchiveStorageStats,
   Camera,
   NetworkInterfaceInfo,
   NvrBootstrapResponse,
   NvrSystemSettings,
   RecordingSegment,
+  SavedClip,
   ScheduleMatrix,
   ScreenWorkspace,
   SecurityEvent,
@@ -35,6 +37,8 @@ export default function App() {
   const [activeScreenId, setActiveScreenId] = useState<string>('screen-1');
   const [schedules, setSchedules] = useState<Record<string, ScheduleMatrix>>({});
   const [recordings, setRecordings] = useState<RecordingSegment[]>([]);
+  const [clips, setClips] = useState<SavedClip[]>([]);
+  const [archiveStats, setArchiveStats] = useState<ArchiveStorageStats | null>(null);
   const [events, setEvents] = useState<SecurityEvent[]>([]);
   const [snapshots, setSnapshots] = useState<SnapshotItem[]>([]);
   const [settings, setSettings] = useState<NvrSystemSettings | null>(null);
@@ -68,7 +72,7 @@ export default function App() {
   const notify = useCallback((msg: string) => {
     setToast(msg);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 3600);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 4000);
   }, []);
 
   const broadcastSync = useCallback(() => {
@@ -78,6 +82,25 @@ export default function App() {
       ch.close();
     } catch {
       // BroadcastChannel unsupported
+    }
+  }, []);
+
+  const fetchArchiveStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/archive/status');
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        recordings?: RecordingSegment[];
+        clips?: SavedClip[];
+        settings?: NvrSystemSettings;
+        archiveStats?: ArchiveStorageStats;
+      };
+      if (Array.isArray(data.recordings)) setRecordings(data.recordings);
+      if (Array.isArray(data.clips)) setClips(data.clips);
+      if (data.settings) setSettings(data.settings);
+      if (data.archiveStats) setArchiveStats(data.archiveStats);
+    } catch {
+      // silent background refresh
     }
   }, []);
 
@@ -94,6 +117,8 @@ export default function App() {
       );
       setSchedules(data.schedules || {});
       setRecordings(data.recordings || []);
+      setClips(data.clips || []);
+      setArchiveStats(data.archiveStats || null);
       setEvents(data.events || []);
       setSnapshots(data.snapshots || []);
       setSettings(data.settings);
@@ -112,13 +137,13 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    fetchBootstrap();
+    void fetchBootstrap();
     let ch: BroadcastChannel | null = null;
     try {
       ch = new BroadcastChannel('vektor-nvr-sync');
       ch.onmessage = (ev) => {
         if (ev.data?.type === 'refresh') {
-          fetchBootstrap();
+          void fetchBootstrap();
         }
       };
     } catch {
@@ -129,6 +154,21 @@ export default function App() {
       ch?.close();
     };
   }, [fetchBootstrap]);
+
+  // Periodically refresh real disk archive segments & storage metrics while recording or inspecting archive/system
+  useEffect(() => {
+    if (detachedMonitorId) return;
+    const anyRec = cameras.some((c) => c.isRecording);
+    if (!anyRec && activeTab !== 'archive' && activeTab !== 'system') return;
+
+    if (activeTab === 'archive' || activeTab === 'system') {
+      void fetchArchiveStatus();
+    }
+    const interval = window.setInterval(() => {
+      void fetchArchiveStatus();
+    }, activeTab === 'archive' ? 6000 : 12000);
+    return () => window.clearInterval(interval);
+  }, [activeTab, cameras, detachedMonitorId, fetchArchiveStatus]);
 
   const setMonitorFullscreen = useCallback(async (next: boolean) => {
     setIsMonitorFullscreen(next);
@@ -157,7 +197,7 @@ export default function App() {
         await document.exitFullscreen();
       }
     } catch {
-      // Browser preview iframe may restrict OS fullscreen; UI still switches to edge-to-edge full viewport!
+      // Browser preview iframe may restrict OS fullscreen; UI still switches to edge-to-edge full viewport
     }
   }, []);
 
@@ -227,10 +267,92 @@ export default function App() {
         if (data.camera) {
           setCameras((prev) => prev.map((c) => (c.id === id ? data.camera : c)));
         }
+        if (data.archiveStats) {
+          setArchiveStats(data.archiveStats);
+        }
         broadcastSync();
       }
     } catch {
       notify('Не удалось обновить параметры камеры');
+    }
+  };
+
+  const handleToggleAllRecording = async (enabled: boolean) => {
+    try {
+      const res = await fetch('/api/recording/toggle-all', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.cameras)) setCameras(data.cameras);
+        if (data.archiveStats) setArchiveStats(data.archiveStats);
+        broadcastSync();
+        notify(
+          enabled
+            ? `Циклическая запись MP4 запущена по всем камерам`
+            : 'Циклическая запись приостановлена по всем камерам'
+        );
+      }
+    } catch {
+      notify('Не удалось переключить запись');
+    }
+  };
+
+  const handleExportClip = async (camera: Camera, minutes?: number) => {
+    try {
+      const res = await fetch('/api/archive/export-clip', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cameraId: camera.id,
+          minutes: minutes || settings?.retentionMinutes || 5,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        notify(String(data?.error || 'Не удалось экспортировать клип MP4'));
+        return;
+      }
+      if (Array.isArray(data.clips)) setClips(data.clips);
+      if (Array.isArray(data.recordings)) setRecordings(data.recordings);
+      if (data.archiveStats) setArchiveStats(data.archiveStats);
+      notify(`Сохранён клип MP4: ${camera.name} (${data.clip?.label || ''}) — доступен в «Архив → Клипы»`);
+    } catch {
+      notify('Ошибка экспорта MP4-клипа');
+    }
+  };
+
+  const handleDeleteClip = async (clipId: string) => {
+    try {
+      const res = await fetch(`/api/archive/clips/${encodeURIComponent(clipId)}`, { method: 'DELETE' });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.clips)) setClips(data.clips);
+        if (data.archiveStats) setArchiveStats(data.archiveStats);
+        notify('Клип удалён с диска');
+      }
+    } catch {
+      notify('Ошибка удаления клипа');
+    }
+  };
+
+  const handleClearArchive = async (cameraId?: string) => {
+    try {
+      const url = cameraId
+        ? `/api/archive/segments?cameraId=${encodeURIComponent(cameraId)}`
+        : '/api/archive/segments';
+      const res = await fetch(url, { method: 'DELETE' });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.recordings)) setRecordings(data.recordings);
+        if (data.settings) setSettings(data.settings);
+        if (data.archiveStats) setArchiveStats(data.archiveStats);
+        notify(`Очищено MP4-сегментов: ${data.deletedCount ?? 0}`);
+      }
+    } catch {
+      notify('Ошибка очистки архива');
     }
   };
 
@@ -290,7 +412,7 @@ export default function App() {
   };
 
   const handleLogMotion = useCallback(
-    async (camera: Camera, isAlarm = false) => {
+    async (camera: Camera, isAlarm = false, thumbnailUrl?: string) => {
       if (camera.motion.alarmSound || isAlarm) {
         nvrAudio.playAlarmChime();
       }
@@ -306,12 +428,14 @@ export default function App() {
             message: isAlarm
               ? `Тестовая тревога детекции движения (${camera.name})`
               : `Обнаружено движение в активной зоне (чувств. ${camera.motion.sensitivity}%)`,
+            thumbnailUrl,
           }),
         });
         if (res.ok) {
           const data = await res.json();
           if (data.event) setEvents((prev) => [data.event, ...prev]);
           if (data.recordings) setRecordings(data.recordings);
+          if (data.archiveStats) setArchiveStats(data.archiveStats);
         }
       } catch {
         // silent background event error
@@ -353,7 +477,9 @@ export default function App() {
     });
     if (res.ok) {
       const data = await res.json();
-      setSettings(data.settings);
+      if (data.settings) setSettings(data.settings);
+      if (Array.isArray(data.recordings)) setRecordings(data.recordings);
+      if (data.archiveStats) setArchiveStats(data.archiveStats);
     }
   };
 
@@ -364,7 +490,7 @@ export default function App() {
 
   if (loading) {
     return (
-      <div className="h-screen w-screen bg-[#0A0D12] flex items-center justify-center">
+      <div className="h-screen w-screen bg-[#080B10] flex items-center justify-center">
         <div className="flex items-center gap-3 text-sm text-[#CBD5E1]">
           <Loader2 className="w-5 h-5 animate-spin text-[#2563EB]" />
           <span>Запуск Vektor NVR…</span>
@@ -375,10 +501,10 @@ export default function App() {
 
   if (loadError) {
     return (
-      <div className="h-screen w-screen bg-[#0A0D12] flex items-center justify-center p-6">
-        <div className="max-w-md bg-[#11161F] border border-[#222C3D] rounded-lg p-6 text-center">
+      <div className="h-screen w-screen bg-[#080B10] flex items-center justify-center p-6">
+        <div className="max-w-md bg-[#0F141D] border border-[#1F2A3C] rounded-lg p-6 text-center">
           <h1 className="text-base font-semibold text-white">Ошибка подключения к серверу NVR</h1>
-          <p className="text-xs text-[#94A3B8] mt-2">{loadError}</p>
+          <p className="text-xs text-[#8B9BB4] mt-2">{loadError}</p>
           <button
             type="button"
             onClick={fetchBootstrap}
@@ -401,7 +527,7 @@ export default function App() {
   }
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-[#0A0D12] text-[#E6ECF5] overflow-hidden">
+    <div className="h-screen w-screen flex flex-col bg-[#080B10] text-[#E6ECF5] overflow-hidden">
       {!isMonitorFullscreen && (
         <TopBar
           activeTab={activeTab}
@@ -423,6 +549,8 @@ export default function App() {
             cameras={cameras}
             screens={screens}
             activeScreenId={activeScreenId}
+            settings={settings}
+            archiveStats={archiveStats}
             isMonitorFullscreen={isMonitorFullscreen}
             onToggleMonitorFullscreen={(next) => {
               const target = typeof next === 'boolean' ? next : !isMonitorFullscreen;
@@ -437,7 +565,10 @@ export default function App() {
             }}
             onPtzCommand={handlePtzCommand}
             onCaptureSnapshot={handleCaptureSnapshot}
-            onMotionDetected={(cam) => handleLogMotion(cam, false)}
+            onMotionDetected={(cam, snap) => void handleLogMotion(cam, false, snap)}
+            onSaveSettings={handleSaveSettings}
+            onToggleAllRecording={handleToggleAllRecording}
+            onExportClip={handleExportClip}
             onOpenScanner={() => {
               void setMonitorFullscreen(false);
               setOpenManualOnCamerasTab(false);
@@ -457,10 +588,19 @@ export default function App() {
         <ArchivePlaybackView
           cameras={cameras}
           recordings={recordings}
+          clips={clips}
+          settings={settings}
+          archiveStats={archiveStats}
           schedules={schedules}
           initialCameraId={archiveTarget?.cameraId}
           initialMinute={archiveTarget?.minute}
           onSaveSchedule={handleSaveSchedule}
+          onSaveSettings={handleSaveSettings}
+          onExportClip={handleExportClip}
+          onDeleteClip={handleDeleteClip}
+          onClearArchive={handleClearArchive}
+          onRefreshArchive={fetchArchiveStatus}
+          onUpdateCamera={handleUpdateCamera}
           onCaptureSnapshot={handleCaptureSnapshot}
           onNotify={notify}
         />
@@ -475,7 +615,7 @@ export default function App() {
           onAcknowledgeEvent={handleAckEvent}
           onClearEvents={handleClearEvents}
           onTriggerTestAlarm={(cam) => {
-            handleLogMotion(cam, true);
+            void handleLogMotion(cam, true);
             notify(`Тревога зарегистрирована: ${cam.name}`);
           }}
           onJumpToArchive={(cameraId, minute) => {
@@ -512,10 +652,12 @@ export default function App() {
       {activeTab === 'system' && settings && (
         <SystemWindowsView
           settings={settings}
+          archiveStats={archiveStats}
           runtime={runtime}
           cameraCount={cameras.length}
           screenCount={screens.length}
           onSaveSettings={handleSaveSettings}
+          onClearArchive={() => handleClearArchive()}
           onNotify={notify}
         />
       )}
@@ -525,7 +667,7 @@ export default function App() {
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-4 right-4 z-50 max-w-md px-4 py-2.5 bg-[#171E2B] border border-[#2563EB]/70 rounded-md text-xs font-medium text-white shadow-lg"
+          className="fixed bottom-4 right-4 z-50 max-w-md px-4 py-2.5 bg-[#151C28] border border-[#2563EB]/70 rounded-md text-xs font-medium text-white shadow-lg"
         >
           {toast}
         </div>

@@ -3,10 +3,10 @@
 @theme {
   --font-sans: "Manrope", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
-  --color-obsidian: #0A0D12;
-  --color-surface: #11161F;
-  --color-surface-elevated: #171E2B;
-  --color-border-subtle: #222C3D;
+  --color-obsidian: #080B10;
+  --color-surface: #0F141D;
+  --color-surface-elevated: #151C28;
+  --color-border-subtle: #1F2A3C;
   --color-signal: #2563EB;
 }
 
@@ -15,10 +15,18 @@
   body,
   #root {
     height: 100%;
-    background-color: #0A0D12;
+    background-color: #080B10;
     color: #E6ECF5;
     font-family: "Manrope", system-ui, -apple-system, sans-serif;
-    letter-spacing: 0.01em;
+    letter-spacing: 0.005em;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible {
+    outline: 2px solid #2563EB;
+    outline-offset: 1px;
   }
 }
 
@@ -33,16 +41,16 @@
 }
 
 ::-webkit-scrollbar-track {
-  background: #0A0D12;
+  background: #080B10;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #232F42;
+  background: #222E42;
   border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #33445E;
+  background: #334563;
 }
 
 /* Custom range inputs */

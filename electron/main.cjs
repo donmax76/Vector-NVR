@@ -241,6 +241,17 @@ ipcMain.handle('nvr:open-log-folder', () => {
   }
 });
 
+ipcMain.handle('nvr:open-archive-folder', () => {
+  const archiveDir = path.join(app.getPath('userData'), 'nvr-data', 'archive');
+  try {
+    fs.mkdirSync(archiveDir, { recursive: true });
+    void shell.openPath(archiveDir);
+    return { ok: true, path: archiveDir };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+});
+
 ipcMain.handle('nvr:get-displays', () => {
   return screen.getAllDisplays().map((d, idx) => ({
     index: idx,
