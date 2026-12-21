@@ -653,6 +653,8 @@ export default function App() {
         <SystemWindowsView
           settings={settings}
           archiveStats={archiveStats}
+          cameras={cameras}
+          interfaces={interfaces}
           runtime={runtime}
           cameraCount={cameras.length}
           screenCount={screens.length}

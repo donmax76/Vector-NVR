@@ -1,0 +1,838 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn, type ChildProcess } from 'node:child_process';
+import {
+  encodeRtspCredential,
+  httpRequestWithDigest,
+  inspectHikvisionStreamingChannels,
+  isPrivateLanIpv4,
+  maskCredentialsInText,
+  probeHikvisionIsapi,
+} from './digestAuth.ts';
+import { nvrLog } from './logger.ts';
+
+export interface HikvisionArchiveItem {
+  id: string;
+  trackId: string;
+  channelNumber: number;
+  startTime: string; // ISO UTC
+  endTime: string;   // ISO UTC
+  startMinute: number;
+  endMinute: number;
+  durationSec: number;
+  sizeBytes: number;
+  recordType: 'continuous' | 'motion' | 'alarm';
+  playbackUri: string;
+}
+
+export interface HikvisionArchiveSearchResult {
+  ok: boolean;
+  ip: string;
+  channelNumber: number;
+  date: string;
+  trackIdUsed: string;
+  items: HikvisionArchiveItem[];
+  totalMatches: number;
+  authUsed?: string;
+  error?: string;
+}
+
+export interface HikvisionChannelDescriptor {
+  channelNumber: number;
+  name: string;
+  online: boolean;
+  codec?: string;
+  resolution?: string;
+}
+
+export interface HikvisionDeviceInspectResult {
+  ok: boolean;
+  ip: string;
+  httpPort: number;
+  rtspPort: number;
+  model: string;
+  deviceName: string;
+  deviceType: string;
+  macAddress?: string;
+  serialNumber?: string;
+  channelCount: number;
+  channels: HikvisionChannelDescriptor[];
+  authFailed?: boolean;
+  error?: string;
+}
+
+function extractTag(xml: string, tag: string): string | undefined {
+  const m = xml.match(new RegExp(`<${tag}[^>]*>([^<]*)</${tag}>`, 'i'));
+  return m?.[1]?.trim();
+}
+
+function unescapeXml(str: string): string {
+  return String(str || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'");
+}
+
+function formatCompactUtc(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return (
+    `${date.getUTCFullYear()}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}` +
+    `T${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}Z`
+  );
+}
+
+function normalizeIsoTimestamp(raw: string): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  // Already ISO like 2026-12-21T08:10:00Z
+  const parsed = Date.parse(trimmed);
+  if (Number.isFinite(parsed)) {
+    return new Date(parsed).toISOString();
+  }
+  // Compact Hikvision format: 20261221T081000Z
+  const m = trimmed.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z?$/i);
+  if (m) {
+    const iso = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}Z`;
+    const p2 = Date.parse(iso);
+    if (Number.isFinite(p2)) return new Date(p2).toISOString();
+  }
+  return null;
+}
+
+function classifyRecordType(metaText: string): 'continuous' | 'motion' | 'alarm' {
+  const lower = (metaText || '').toLowerCase();
+  if (lower.includes('alarm') || lower.includes('pir') || lower.includes('intrusion') || lower.includes('line')) {
+    return 'alarm';
+  }
+  if (lower.includes('motion') || lower.includes('vmd') || lower.includes('event') || lower.includes('smart')) {
+    return 'motion';
+  }
+  return 'continuous';
+}
+
+export function buildHikvisionLiveRtspUrl(params: {
+  ip: string;
+  rtspPort?: number;
+  channelNumber: number;
+  quality: 'main' | 'sub';
+  username?: string;
+  password?: string;
+}): string {
+  const port = Number.isInteger(params.rtspPort) && (params.rtspPort || 0) > 0 ? (params.rtspPort as number) : 554;
+  const ch = Math.max(1, Math.min(64, Math.floor(params.channelNumber || 1)));
+  const streamDigit = params.quality === 'sub' ? '2' : '1';
+  const auth =
+    params.username
+      ? params.password
+        ? `${encodeRtspCredential(params.username)}:${encodeRtspCredential(params.password)}@`
+        : `${encodeRtspCredential(params.username)}@`
+      : '';
+  return `rtsp://${auth}${params.ip}:${port}/Streaming/Channels/${ch}0${streamDigit}`;
+}
+
+export function buildHikvisionPlaybackRtspUrl(params: {
+  ip: string;
+  rtspPort?: number;
+  channelNumber: number;
+  username?: string;
+  password?: string;
+  playbackUri?: string;
+  startIso?: string;
+  endIso?: string;
+  quality?: 'main' | 'sub';
+}): string {
+  const port = Number.isInteger(params.rtspPort) && (params.rtspPort || 0) > 0 ? (params.rtspPort as number) : 554;
+  const auth =
+    params.username
+      ? params.password
+        ? `${encodeRtspCredential(params.username)}:${encodeRtspCredential(params.password)}@`
+        : `${encodeRtspCredential(params.username)}@`
+      : '';
+
+  if (params.playbackUri && /^rtsp:\/\//i.test(params.playbackUri.trim())) {
+    try {
+      const cleaned = unescapeXml(params.playbackUri.trim());
+      const u = new URL(cleaned);
+      // Enforce private target IP matching requested device IP to prevent redirects outside LAN
+      const targetPort = u.port || String(port);
+      return `rtsp://${auth}${params.ip}:${targetPort}${u.pathname}${u.search}`;
+    } catch {
+      // fall through to constructed track URI
+    }
+  }
+
+  const ch = Math.max(1, Math.min(64, Math.floor(params.channelNumber || 1)));
+  const streamDigit = params.quality === 'sub' ? '2' : '1';
+  const startDate = params.startIso ? new Date(params.startIso) : new Date(Date.now() - 30 * 60 * 1000);
+  const endDate = params.endIso ? new Date(params.endIso) : new Date(startDate.getTime() + 15 * 60 * 1000);
+  const st = formatCompactUtc(Number.isFinite(startDate.getTime()) ? startDate : new Date(Date.now() - 30 * 60 * 1000));
+  const et = formatCompactUtc(Number.isFinite(endDate.getTime()) ? endDate : new Date());
+  return `rtsp://${auth}${params.ip}:${port}/Streaming/tracks/${ch}0${streamDigit}/?starttime=${st}&endtime=${et}`;
+}
+
+export async function inspectHikvisionDeviceForTv(params: {
+  ip: string;
+  httpPort?: number;
+  rtspPort?: number;
+  username: string;
+  password: string;
+}): Promise<HikvisionDeviceInspectResult> {
+  const ip = String(params.ip || '').trim();
+  const httpPort = Number.isInteger(params.httpPort) && (params.httpPort || 0) > 0 && (params.httpPort || 0) <= 65535
+    ? (params.httpPort as number)
+    : 80;
+  const rtspPort = Number.isInteger(params.rtspPort) && (params.rtspPort || 0) > 0 && (params.rtspPort || 0) <= 65535
+    ? (params.rtspPort as number)
+    : 554;
+
+  if (!isPrivateLanIpv4(ip)) {
+    return {
+      ok: false,
+      ip,
+      httpPort,
+      rtspPort,
+      model: '',
+      deviceName: '',
+      deviceType: '',
+      channelCount: 0,
+      channels: [],
+      error: 'Разрешены только локальные IPv4-адреса (192.168.x.x, 10.x.x.x, 172.16-31.x.x)',
+    };
+  }
+
+  const info = await probeHikvisionIsapi(ip, httpPort, params.username, params.password);
+  if (!info.ok) {
+    return {
+      ok: false,
+      ip,
+      httpPort,
+      rtspPort,
+      model: '',
+      deviceName: '',
+      deviceType: '',
+      channelCount: 0,
+      channels: [],
+      authFailed: info.authFailed,
+      error: info.error || `Устройство ${ip}:${httpPort} не отвечает по ISAPI`,
+    };
+  }
+
+  const channelMap = new Map<number, HikvisionChannelDescriptor>();
+
+  // 1) Analog / hybrid video inputs
+  const analogRes = await httpRequestWithDigest({
+    ip,
+    port: httpPort,
+    reqPath: '/ISAPI/System/Video/inputs/channels',
+    username: params.username,
+    password: params.password,
+    timeoutMs: 2500,
+    keepAlive: true,
+  });
+  if (analogRes.statusCode === 200) {
+    const xml = analogRes.body.toString('utf8');
+    const blocks = xml.match(/<VideoInputChannel\b[\s\S]*?<\/VideoInputChannel>/gi) || [];
+    for (const blk of blocks) {
+      const id = Number(extractTag(blk, 'id'));
+      if (!Number.isInteger(id) || id < 1 || id > 64) continue;
+      const name = unescapeXml(extractTag(blk, 'name') || `Камера ${String(id).padStart(2, '0')}`);
+      const resDesc = extractTag(blk, 'resDesc') || '';
+      const online = !/no\s*video/i.test(resDesc);
+      channelMap.set(id, { channelNumber: id, name, online });
+    }
+  }
+
+  // 2) NVR IP proxy channels (Hikvision NVR stores IP cameras under InputProxy/channels)
+  const proxyRes = await httpRequestWithDigest({
+    ip,
+    port: httpPort,
+    reqPath: '/ISAPI/ContentMgmt/InputProxy/channels',
+    username: params.username,
+    password: params.password,
+    timeoutMs: 2500,
+    keepAlive: true,
+  });
+  if (proxyRes.statusCode === 200) {
+    const xml = proxyRes.body.toString('utf8');
+    const blocks = xml.match(/<InputProxyChannel\b[\s\S]*?<\/InputProxyChannel>/gi) || [];
+    for (const blk of blocks) {
+      const id = Number(extractTag(blk, 'id'));
+      if (!Number.isInteger(id) || id < 1 || id > 64) continue;
+      const name = unescapeXml(extractTag(blk, 'name') || `IP Камера ${String(id).padStart(2, '0')}`);
+      if (!channelMap.has(id)) {
+        channelMap.set(id, { channelNumber: id, name, online: true });
+      }
+    }
+  }
+
+  // 3) Enrich with streaming channel resolution & codec
+  const profiles = await inspectHikvisionStreamingChannels({
+    ip,
+    httpPort,
+    username: params.username,
+    password: params.password,
+  });
+  for (const prof of profiles) {
+    if (prof.quality !== 'main') continue;
+    const existing = channelMap.get(prof.channelNumber);
+    const resStr = prof.width && prof.height ? `${prof.width}×${prof.height}` : undefined;
+    if (existing) {
+      existing.codec = prof.codec;
+      existing.resolution = resStr;
+    } else {
+      channelMap.set(prof.channelNumber, {
+        channelNumber: prof.channelNumber,
+        name: `Канал ${String(prof.channelNumber).padStart(2, '0')}`,
+        online: true,
+        codec: prof.codec,
+        resolution: resStr,
+      });
+    }
+  }
+
+  const channels = Array.from(channelMap.values()).sort((a, b) => a.channelNumber - b.channelNumber);
+  const channelCount = channels.length || info.channelCount || 1;
+  if (channels.length === 0) {
+    for (let i = 1; i <= channelCount; i++) {
+      channels.push({
+        channelNumber: i,
+        name: `Канал ${String(i).padStart(2, '0')}`,
+        online: true,
+      });
+    }
+  }
+
+  return {
+    ok: true,
+    ip,
+    httpPort,
+    rtspPort,
+    model: info.model || 'Hikvision DVR/NVR',
+    deviceName: info.deviceName || info.model || ip,
+    deviceType: info.deviceType || (channelCount > 1 ? 'DVR/NVR' : 'IPCamera'),
+    macAddress: info.macAddress,
+    serialNumber: info.serialNumber,
+    channelCount,
+    channels,
+  };
+}
+
+export async function searchHikvisionRecordings(params: {
+  ip: string;
+  httpPort?: number;
+  username: string;
+  password: string;
+  channelNumber: number;
+  date: string; // YYYY-MM-DD (local date window)
+  tzOffsetMinutes?: number;
+  maxResults?: number;
+}): Promise<HikvisionArchiveSearchResult> {
+  const ip = String(params.ip || '').trim();
+  const httpPort = Number.isInteger(params.httpPort) && (params.httpPort || 0) > 0 && (params.httpPort || 0) <= 65535
+    ? (params.httpPort as number)
+    : 80;
+  const ch = Math.max(1, Math.min(64, Math.floor(params.channelNumber || 1)));
+  const dateStr = /^\d{4}-\d{2}-\d{2}$/.test(params.date || '')
+    ? params.date
+    : new Date().toISOString().slice(0, 10);
+
+  if (!isPrivateLanIpv4(ip)) {
+    return {
+      ok: false,
+      ip,
+      channelNumber: ch,
+      date: dateStr,
+      trackIdUsed: `${ch}01`,
+      items: [],
+      totalMatches: 0,
+      error: 'Разрешены только локальные IPv4-адреса DVR/NVR',
+    };
+  }
+
+  // Convert local day [00:00:00 .. 23:59:59] to UTC ISO range for Hikvision ISAPI
+  const tzOffsetMin = Number.isFinite(params.tzOffsetMinutes) ? Number(params.tzOffsetMinutes) : new Date().getTimezoneOffset();
+  const [yr, mo, dy] = dateStr.split('-').map(Number);
+  const startUtcMs = Date.UTC(yr, mo - 1, dy, 0, 0, 0) + tzOffsetMin * 60_000;
+  const endUtcMs = Date.UTC(yr, mo - 1, dy, 23, 59, 59) + tzOffsetMin * 60_000;
+  const startIso = new Date(startUtcMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const endIso = new Date(endUtcMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
+
+  const maxTotal = Math.max(20, Math.min(200, Number(params.maxResults) || 120));
+  const candidateTracks = [`${ch}01`, `${ch}02`, `${ch}`];
+  let lastError = '';
+  let authUsed = '';
+
+  for (const trackId of candidateTracks) {
+    const collected: HikvisionArchiveItem[] = [];
+    let position = 0;
+    let totalMatches = 0;
+    let trackSucceeded = false;
+
+    for (let page = 0; page < 4; page++) {
+      const searchId = crypto.randomUUID().toUpperCase();
+      const xmlBody = `<?xml version="1.0" encoding="utf-8"?>
+<CMSearchDescription version="2.0" xmlns="http://www.isapi.org/ver20/XMLSchema">
+  <searchID>${searchId}</searchID>
+  <trackList>
+    <trackID>${trackId}</trackID>
+  </trackList>
+  <timeSpanList>
+    <timeSpan>
+      <startTime>${startIso}</startTime>
+      <endTime>${endIso}</endTime>
+    </timeSpan>
+  </timeSpanList>
+  <maxResults>40</maxResults>
+  <searchResultPostion>${position}</searchResultPostion>
+  <metadataList>
+    <metadataDescriptor>//recordType.meta.std-cgi.com</metadataDescriptor>
+  </metadataList>
+</CMSearchDescription>`;
+
+      const res = await httpRequestWithDigest({
+        ip,
+        port: httpPort,
+        reqPath: '/ISAPI/ContentMgmt/search',
+        method: 'POST',
+        username: params.username,
+        password: params.password,
+        body: xmlBody,
+        contentType: 'application/xml; charset=utf-8',
+        timeoutMs: 6500,
+        keepAlive: false,
+      });
+
+      authUsed = res.authUsed;
+
+      if (res.statusCode === 401) {
+        return {
+          ok: false,
+          ip,
+          channelNumber: ch,
+          date: dateStr,
+          trackIdUsed: trackId,
+          items: [],
+          totalMatches: 0,
+          authUsed,
+          error: res.error || 'Hikvision DVR отклонил логин или пароль (HTTP 401)',
+        };
+      }
+
+      if (res.statusCode !== 200) {
+        lastError = res.error || `ISAPI ContentMgmt/search HTTP ${res.statusCode}`;
+        break;
+      }
+
+      trackSucceeded = true;
+      const respXml = res.body.toString('utf8');
+      const numMatches = Number(extractTag(respXml, 'numOfMatches')) || 0;
+      const totalTag = Number(extractTag(respXml, 'totalMatches')) || numMatches;
+      totalMatches = Math.max(totalMatches, totalTag);
+      const responseStatusStrg = (extractTag(respXml, 'responseStatusStrg') || '').toUpperCase();
+
+      const blocks = respXml.match(/<searchMatchItem\b[\s\S]*?<\/searchMatchItem>/gi) || [];
+      for (const blk of blocks) {
+        const rawStart = extractTag(blk, 'startTime') || '';
+        const rawEnd = extractTag(blk, 'endTime') || '';
+        const normStart = normalizeIsoTimestamp(rawStart);
+        const normEnd = normalizeIsoTimestamp(rawEnd);
+        const playbackUri = unescapeXml(extractTag(blk, 'playbackURI') || '');
+        if (!normStart || !normEnd || !playbackUri) continue;
+
+        const sMs = Date.parse(normStart);
+        const eMs = Date.parse(normEnd);
+        const durationSec = Math.max(1, Math.round((eMs - sMs) / 1000));
+
+        // Calculate local minute of day [0..1440] relative to queried day start
+        const startMinute = Math.max(0, Math.min(1439, Math.floor((sMs - startUtcMs) / 60_000)));
+        const endMinute = Math.max(startMinute + 1, Math.min(1440, Math.ceil((eMs - startUtcMs) / 60_000)));
+
+        const sizeFromUri = playbackUri.match(/[?&]size=(\d+)/i)?.[1];
+        const sizeBytes = Number(sizeFromUri || extractTag(blk, 'size') || 0);
+        const metaDescriptor = extractTag(blk, 'metadataDescriptor') || blk;
+        const recordType = classifyRecordType(metaDescriptor);
+
+        collected.push({
+          id: `hik-${ch}-${sMs}-${collected.length}`,
+          trackId,
+          channelNumber: ch,
+          startTime: normStart,
+          endTime: normEnd,
+          startMinute,
+          endMinute,
+          durationSec,
+          sizeBytes,
+          recordType,
+          playbackUri,
+        });
+      }
+
+      position += blocks.length;
+      if (
+        blocks.length === 0 ||
+        collected.length >= maxTotal ||
+        responseStatusStrg === 'OK' ||
+        responseStatusStrg === 'NO MATCHES' ||
+        (responseStatusStrg !== 'MORE' && blocks.length < 40)
+      ) {
+        break;
+      }
+    }
+
+    if (collected.length > 0) {
+      collected.sort((a, b) => Date.parse(a.startTime) - Date.parse(b.startTime));
+      nvrLog.info('SERVER', `Hikvision ISAPI архив: найдено ${collected.length} записей (кан. ${ch}, ${dateStr})`, {
+        detail: `${ip}:${httpPort} track=${trackId}`,
+      });
+      return {
+        ok: true,
+        ip,
+        channelNumber: ch,
+        date: dateStr,
+        trackIdUsed: trackId,
+        items: collected,
+        totalMatches: Math.max(totalMatches, collected.length),
+        authUsed,
+      };
+    }
+
+    if (trackSucceeded && trackId === `${ch}01`) {
+      // Valid empty day on primary track — still try secondary track only if no matches, else finish cleanly
+      continue;
+    }
+  }
+
+  if (lastError) {
+    nvrLog.warn('SERVER', `Hikvision ISAPI поиск архива: ${lastError}`, { detail: `${ip}:${httpPort} ch=${ch}` });
+    return {
+      ok: false,
+      ip,
+      channelNumber: ch,
+      date: dateStr,
+      trackIdUsed: `${ch}01`,
+      items: [],
+      totalMatches: 0,
+      authUsed,
+      error: lastError,
+    };
+  }
+
+  return {
+    ok: true,
+    ip,
+    channelNumber: ch,
+    date: dateStr,
+    trackIdUsed: `${ch}01`,
+    items: [],
+    totalMatches: 0,
+    authUsed,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// On-Demand Read-Only HLS Remuxer for Lampa TV (Zero Permanent Recording!)
+// ---------------------------------------------------------------------------
+
+interface HlsSession {
+  token: string;
+  kind: 'live' | 'playback';
+  label: string;
+  rtspUrl: string;
+  maskedUrl: string;
+  dir: string;
+  createdAt: number;
+  lastTouchAt: number;
+  proc: ChildProcess | null;
+  started: boolean;
+  lastError: string;
+  fallbackTranscode: boolean;
+}
+
+export const LAMPA_HLS_TMP_DIR = path.resolve(os.tmpdir(), 'vektor-lampa-hls');
+const TOKEN_REGEX = /^[a-f0-9]{24,64}$/;
+const SEG_REGEX = /^seg_\d{1,6}\.ts$/;
+
+export class LampaHlsManager {
+  private sessions = new Map<string, HlsSession>();
+  private ffmpegResolver: () => { bin: string; available: boolean };
+  private cleanupTimer: NodeJS.Timeout | null = null;
+
+  constructor(ffmpegResolver: () => { bin: string; available: boolean }) {
+    this.ffmpegResolver = ffmpegResolver;
+    this.resetTempRoot();
+    this.cleanupTimer = setInterval(() => this.sweepIdleSessions(), 10_000);
+    if (this.cleanupTimer.unref) this.cleanupTimer.unref();
+  }
+
+  private resetTempRoot() {
+    try {
+      fs.rmSync(LAMPA_HLS_TMP_DIR, { recursive: true, force: true });
+      fs.mkdirSync(LAMPA_HLS_TMP_DIR, { recursive: true });
+    } catch {
+      // best effort
+    }
+  }
+
+  createSession(params: {
+    kind: 'live' | 'playback';
+    label: string;
+    rtspUrl: string;
+  }): { token: string; playlistPath: string; maskedUrl: string } {
+    // Limit concurrent TV streams to 8 to protect DVR & PC
+    if (this.sessions.size >= 8) {
+      let oldestKey: string | null = null;
+      let oldestTs = Infinity;
+      for (const [k, s] of this.sessions.entries()) {
+        if (s.lastTouchAt < oldestTs) {
+          oldestTs = s.lastTouchAt;
+          oldestKey = k;
+        }
+      }
+      if (oldestKey) this.destroySession(oldestKey);
+    }
+
+    const token = crypto.randomBytes(18).toString('hex');
+    const dir = path.resolve(LAMPA_HLS_TMP_DIR, token);
+    if (!dir.startsWith(LAMPA_HLS_TMP_DIR + path.sep)) {
+      throw new Error('Invalid HLS temp path');
+    }
+    fs.mkdirSync(dir, { recursive: true });
+
+    const maskedUrl = maskCredentialsInText(params.rtspUrl);
+    const session: HlsSession = {
+      token,
+      kind: params.kind,
+      label: params.label,
+      rtspUrl: params.rtspUrl,
+      maskedUrl,
+      dir,
+      createdAt: Date.now(),
+      lastTouchAt: Date.now(),
+      proc: null,
+      started: false,
+      lastError: '',
+      fallbackTranscode: false,
+    };
+
+    this.sessions.set(token, session);
+    return {
+      token,
+      playlistPath: `/api/lampa/hls/${token}/index.m3u8`,
+      maskedUrl,
+    };
+  }
+
+  private startFfmpeg(session: HlsSession, transcodeVideo = false): { ok: boolean; error?: string } {
+    const ff = this.ffmpegResolver();
+    if (!ff.available) {
+      session.lastError = 'FFmpeg не найден на сервере Vektor NVR';
+      return { ok: false, error: session.lastError };
+    }
+
+    if (session.proc) {
+      try {
+        session.proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      session.proc = null;
+    }
+
+    const playlistFile = path.resolve(session.dir, 'index.m3u8');
+    const segPattern = path.resolve(session.dir, 'seg_%05d.ts');
+
+    const isLive = session.kind === 'live';
+    const videoArgs = transcodeVideo
+      ? ['-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-pix_fmt', 'yuv420p', '-g', '30']
+      : ['-c:v', 'copy'];
+
+    // Drop audio on copy-first pass to prevent G.711 pcm_mulaw mux failures in MPEG-TS on Hikvision DVRs
+    const args: string[] = [
+      '-hide_banner',
+      '-loglevel',
+      'warning',
+      '-rtsp_transport',
+      'tcp',
+      '-fflags',
+      isLive ? '+genpts+nobuffer+discardcorrupt' : '+genpts+discardcorrupt',
+      ...(isLive ? ['-flags', 'low_delay', '-analyzeduration', '1800000', '-probesize', '1800000'] : ['-analyzeduration', '3000000', '-probesize', '3000000']),
+      '-i',
+      session.rtspUrl,
+      '-map',
+      '0:v:0',
+      '-an',
+      ...videoArgs,
+      '-f',
+      'hls',
+      '-hls_time',
+      isLive ? '2' : '3',
+      '-hls_list_size',
+      isLive ? '6' : '0',
+      '-hls_flags',
+      isLive ? 'delete_segments+append_list+independent_segments' : 'independent_segments',
+      '-hls_segment_filename',
+      segPattern,
+      playlistFile,
+    ];
+
+    session.started = true;
+    session.lastError = '';
+    const proc = spawn(ff.bin, args, {
+      stdio: ['ignore', 'ignore', 'pipe'],
+      shell: false,
+      windowsHide: true,
+    });
+    session.proc = proc;
+
+    nvrLog.info('FFMPEG', `Lampa TV HLS (${session.kind}) запущен: ${session.label}`, {
+      detail: `${session.maskedUrl}${transcodeVideo ? ' [transcode]' : ' [copy]'}`,
+    });
+
+    proc.stderr?.on('data', (chunk: Buffer) => {
+      const line = maskCredentialsInText(chunk.toString('utf8')).trim();
+      if (!line) return;
+      if (/error|failed|invalid|401|404|refused|timed out|unsupported/i.test(line)) {
+        session.lastError = line.slice(0, 260);
+      }
+    });
+
+    proc.on('exit', (code) => {
+      if (session.proc === proc) {
+        session.proc = null;
+      }
+      // If H.265/codec copy failed immediately before producing a playlist, try one H.264 transcode fallback
+      const hasPlaylist = fs.existsSync(playlistFile);
+      if (
+        code !== 0 &&
+        !hasPlaylist &&
+        !transcodeVideo &&
+        !session.fallbackTranscode &&
+        this.sessions.has(session.token) &&
+        !/401|unauthorized|404|not found|refused/i.test(session.lastError)
+      ) {
+        session.fallbackTranscode = true;
+        this.startFfmpeg(session, true);
+      }
+    });
+
+    return { ok: true };
+  }
+
+  async getPlaylist(token: string): Promise<{ ok: boolean; content?: string; status: number; error?: string }> {
+    if (!TOKEN_REGEX.test(token)) {
+      return { ok: false, status: 400, error: 'Некорректный токен HLS-потока' };
+    }
+    const session = this.sessions.get(token);
+    if (!session) {
+      return { ok: false, status: 404, error: 'HLS-сессия не найдена или уже завершена' };
+    }
+    session.lastTouchAt = Date.now();
+
+    if (!session.started) {
+      const startRes = this.startFfmpeg(session, false);
+      if (!startRes.ok) {
+        return { ok: false, status: 503, error: startRes.error || 'FFmpeg недоступен' };
+      }
+    }
+
+    const playlistFile = path.resolve(session.dir, 'index.m3u8');
+    const deadline = Date.now() + 9500;
+
+    while (Date.now() < deadline) {
+      if (fs.existsSync(playlistFile)) {
+        try {
+          const text = fs.readFileSync(playlistFile, 'utf8');
+          if (text.includes('.ts')) {
+            return { ok: true, status: 200, content: text };
+          }
+        } catch {
+          // retry while ffmpeg finishes atomic rename
+        }
+      }
+      if (!session.proc && session.started && session.fallbackTranscode) {
+        break;
+      }
+      if (!session.proc && session.started && /401|unauthorized|404|refused/i.test(session.lastError)) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 220));
+    }
+
+    if (fs.existsSync(playlistFile)) {
+      try {
+        const text = fs.readFileSync(playlistFile, 'utf8');
+        if (text.trim().length > 0) {
+          return { ok: true, status: 200, content: text };
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    return {
+      ok: false,
+      status: 502,
+      error: session.lastError || 'Не удалось получить видеопоток с Hikvision DVR за 9 сек',
+    };
+  }
+
+  getSegmentPath(token: string, filename: string): string | null {
+    if (!TOKEN_REGEX.test(token) || !SEG_REGEX.test(filename)) return null;
+    const session = this.sessions.get(token);
+    if (!session) return null;
+    session.lastTouchAt = Date.now();
+    const resolved = path.resolve(session.dir, filename);
+    if (!resolved.startsWith(session.dir + path.sep)) return null;
+    if (!fs.existsSync(resolved)) return null;
+    return resolved;
+  }
+
+  destroySession(token: string) {
+    const session = this.sessions.get(token);
+    if (!session) return;
+    this.sessions.delete(token);
+    if (session.proc) {
+      try {
+        session.proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      session.proc = null;
+    }
+    try {
+      fs.rmSync(session.dir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
+
+  sweepIdleSessions() {
+    const now = Date.now();
+    for (const [token, session] of this.sessions.entries()) {
+      const idleMs = now - session.lastTouchAt;
+      const limitMs = session.kind === 'playback' ? 45_000 : 30_000;
+      if (idleMs > limitMs) {
+        this.destroySession(token);
+      }
+    }
+  }
+
+  getActiveCount(): number {
+    return this.sessions.size;
+  }
+
+  shutdown() {
+    if (this.cleanupTimer) {
+      clearInterval(this.cleanupTimer);
+      this.cleanupTimer = null;
+    }
+    for (const token of Array.from(this.sessions.keys())) {
+      this.destroySession(token);
+    }
+    this.resetTempRoot();
+  }
+}

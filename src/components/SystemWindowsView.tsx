@@ -16,12 +16,16 @@ import {
   Tag,
   Terminal,
   Trash2,
+  Tv,
 } from 'lucide-react';
-import type { ArchiveStorageStats, NvrSystemSettings, RetentionMode } from '../types/nvr';
+import type { ArchiveStorageStats, Camera, NetworkInterfaceInfo, NvrSystemSettings, RetentionMode } from '../types/nvr';
+import { LampaTvPluginView } from './LampaTvPluginView';
 
 interface SystemWindowsViewProps {
   settings: NvrSystemSettings;
   archiveStats: ArchiveStorageStats | null;
+  cameras: Camera[];
+  interfaces: NetworkInterfaceInfo[];
   runtime: {
     version: string;
     platform: string;
@@ -48,6 +52,8 @@ function formatBytes(bytes: number): string {
 export const SystemWindowsView: React.FC<SystemWindowsViewProps> = ({
   settings,
   archiveStats,
+  cameras,
+  interfaces,
   runtime,
   cameraCount,
   screenCount,
@@ -55,6 +61,7 @@ export const SystemWindowsView: React.FC<SystemWindowsViewProps> = ({
   onClearArchive,
   onNotify,
 }) => {
+  const [subTab, setSubTab] = useState<'lampa' | 'storage'>('lampa');
   const [draft, setDraft] = useState<NvrSystemSettings>(settings);
   const [saving, setSaving] = useState(false);
   const [clearing, setClearing] = useState(false);
@@ -170,6 +177,38 @@ export const SystemWindowsView: React.FC<SystemWindowsViewProps> = ({
           </div>
         </section>
 
+        {/* Sub-navigation inside System: Lampa TV Plugin vs Storage & Windows Runtime */}
+        <div className="inline-flex items-center gap-1 p-1 bg-[#0F141D] border border-[#1F2A3C] rounded-md">
+          <button
+            type="button"
+            onClick={() => setSubTab('lampa')}
+            className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded transition-colors whitespace-nowrap ${
+              subTab === 'lampa'
+                ? 'bg-[#2563EB] text-white'
+                : 'text-[#8B9BB4] hover:text-white'
+            }`}
+          >
+            <Tv className="w-3.5 h-3.5" />
+            Lampa TV (Плагин)
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('storage')}
+            className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded transition-colors whitespace-nowrap ${
+              subTab === 'storage'
+                ? 'bg-[#2563EB] text-white'
+                : 'text-[#8B9BB4] hover:text-white'
+            }`}
+          >
+            <HardDrive className="w-3.5 h-3.5" />
+            Хранилище и система
+          </button>
+        </div>
+
+        {subTab === 'lampa' ? (
+          <LampaTvPluginView cameras={cameras} interfaces={interfaces} onNotify={onNotify} />
+        ) : (
+        <>
         {/* Primary Settings Form: Cyclic Storage + Hardware/Runtime */}
         <form onSubmit={handleSave} className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           {/* Cyclic MP4 Archive & Retention Policy */}
@@ -595,6 +634,8 @@ export const SystemWindowsView: React.FC<SystemWindowsViewProps> = ({
             </div>
           )}
         </section>
+        </>
+        )}
       </div>
     </div>
   );

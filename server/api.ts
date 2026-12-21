@@ -22,6 +22,7 @@ import {
 import { nvrStore, SNAPSHOTS_DIR } from './store.ts';
 import { NvrArchiveRecorder } from './archiveRecorder.ts';
 import { NvrStreamHub } from './streamHub.ts';
+import { registerLampaRoutes } from './lampaRoutes.ts';
 import { LOG_FILE_PATH, nvrLog, type LogLevel, type LogSource } from './logger.ts';
 import { buildChannelRtspUrl, buildRtspUrl, getBrandProfile } from '../src/data/rtspProfiles.ts';
 import type { Camera, ScheduleMatrix, ScreenWorkspace, StreamTransportMode } from '../src/types/nvr.ts';
@@ -1636,6 +1637,11 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
   app.delete('/api/logs', (_req, res) => {
     nvrLog.clear();
     res.json({ ok: true });
+  });
+
+  registerLampaRoutes(app, {
+    appVersion: APP_VERSION,
+    resolveFfmpegBinary,
   });
 
   return streamHub;
