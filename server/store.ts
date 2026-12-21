@@ -30,6 +30,8 @@ interface PersistedState {
   settings: NvrSystemSettings;
   migrations?: {
     directRtspMainV1?: boolean;
+    disableAutoRecordV1?: boolean;
+    dedupeScreenSlotsV1?: boolean;
   };
 }
 
@@ -60,6 +62,48 @@ export function pickOptimalGridLayout(cameraCount: number): GridLayoutId {
   if (cameraCount <= 9) return '9';
   if (cameraCount <= 12) return '12';
   return '16';
+}
+
+export function sanitizeScreenSlots(
+  rawSlots: (string | null)[] | undefined,
+  layout: GridLayoutId,
+  cameras: Camera[]
+): { slots: (string | null)[]; repaired: boolean } {
+  const validIds = new Set(cameras.map((c) => c.id));
+  const slotCount = Math.max(1, Number(layout) || 4);
+  const src = Array.isArray(rawSlots) ? rawSlots : [];
+
+  const seen = new Set<string>();
+  let hadDuplicates = false;
+  let hadInvalid = false;
+
+  const deduped: (string | null)[] = Array.from({ length: slotCount }, (_, idx) => {
+    const id = src[idx] ?? null;
+    if (!id) return null;
+    if (!validIds.has(id)) {
+      hadInvalid = true;
+      return null;
+    }
+    if (seen.has(id)) {
+      hadDuplicates = true;
+      return null;
+    }
+    seen.add(id);
+    return id;
+  });
+
+  // If duplicates were found, compact kept unique cameras first and fill remaining slots in natural order (Channel 1..8)
+  if (hadDuplicates) {
+    const keptUnique = deduped.filter((id): id is string => id !== null);
+    const unused = cameras.map((c) => c.id).filter((id) => !seen.has(id));
+    const ordered = [...keptUnique, ...unused];
+    for (let i = 0; i < deduped.length; i++) {
+      deduped[i] = ordered[i] ?? null;
+    }
+  }
+
+  const repaired = hadDuplicates || hadInvalid || src.length !== slotCount;
+  return { slots: deduped, repaired };
 }
 
 function createInitialState(): PersistedState {
@@ -160,11 +204,28 @@ class NvrStore {
           );
         }
 
+        // One-time upgrade: disable automatic background PC recording on existing cameras
+        // so Hikvision DVRs never suffer 2x RTSP connection overload (users can still click REC manually).
+        const needsDisableAutoRecordMigration = !parsed.migrations?.disableAutoRecordV1;
+        if (needsDisableAutoRecordMigration && realCameras.length > 0) {
+          realCameras = realCameras.map((c) => ({
+            ...c,
+            isRecording: false,
+            recordingMode: 'off',
+          }));
+        }
+
+        const needsDedupeSlotsMigration = !parsed.migrations?.dedupeScreenSlotsV1;
+        let anyScreenRepaired = false;
         const screens = (parsed.screens && parsed.screens.length > 0 ? parsed.screens : defaults.screens).map(
-          (scr) => ({
-            ...scr,
-            slots: scr.slots.map((id) => (id && realCameraIds.has(id) ? id : null)),
-          })
+          (scr) => {
+            const { slots, repaired } = sanitizeScreenSlots(scr.slots, scr.layout, realCameras);
+            if (repaired) anyScreenRepaired = true;
+            return {
+              ...scr,
+              slots,
+            };
+          }
         );
 
         const rawMode = parsed.settings?.retentionMode;
@@ -214,6 +275,8 @@ class NvrStore {
           migrations: {
             ...(parsed.migrations || {}),
             directRtspMainV1: true,
+            disableAutoRecordV1: true,
+            dedupeScreenSlotsV1: true,
           },
           settings: {
             serverName: parsed.settings?.serverName || defaults.settings.serverName,
@@ -240,6 +303,9 @@ class NvrStore {
         if (
           hadLegacySimulated ||
           needsDirectRtspMainMigration ||
+          needsDisableAutoRecordMigration ||
+          needsDedupeSlotsMigration ||
+          anyScreenRepaired ||
           realRecordings.length !== (parsed.recordings || []).length
         ) {
           this.save(cleaned);
@@ -423,7 +489,10 @@ class NvrStore {
   }
 
   updateScreens(screens: ScreenWorkspace[]): ScreenWorkspace[] {
-    this.state.screens = screens;
+    this.state.screens = screens.map((scr) => ({
+      ...scr,
+      slots: sanitizeScreenSlots(scr.slots, scr.layout, this.state.cameras).slots,
+    }));
     this.save();
     return this.state.screens;
   }

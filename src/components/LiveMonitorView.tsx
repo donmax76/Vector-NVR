@@ -531,17 +531,26 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     setSoloCameraId(null);
     const count = getSlotCount(layout);
     updateActiveScreen((scr) => {
-      const nextSlots = Array.from({ length: count }, (_, idx) => {
-        if (idx < scr.slots.length) return scr.slots[idx];
-        // Auto-fill newly added cells with unassigned cameras
-        const used = new Set(scr.slots.filter(Boolean));
-        const unused = cameras.find((c) => !used.has(c.id));
-        if (unused) {
-          used.add(unused.id);
-          return unused.id;
+      const validIds = new Set(cameras.map((c) => c.id));
+      const used = new Set<string>();
+      const nextSlots: (string | null)[] = Array.from({ length: count }, (_, idx) => {
+        const existing = idx < scr.slots.length ? scr.slots[idx] : null;
+        if (existing && validIds.has(existing) && !used.has(existing)) {
+          used.add(existing);
+          return existing;
         }
         return null;
       });
+      // Auto-fill newly added or deduplicated cells with unassigned cameras in order (Channel 1..N)
+      for (let i = 0; i < nextSlots.length; i++) {
+        if (nextSlots[i] === null) {
+          const unused = cameras.find((c) => !used.has(c.id));
+          if (unused) {
+            used.add(unused.id);
+            nextSlots[i] = unused.id;
+          }
+        }
+      }
       return { ...scr, layout, slots: nextSlots };
     });
   };
@@ -559,6 +568,13 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
       if (scr.id !== screenId) return scr;
       const count = getSlotCount(scr.layout);
       const slots = Array.from({ length: count }, (_, i) => scr.slots[i] ?? null);
+      if (camId) {
+        const existingIdx = slots.indexOf(camId);
+        if (existingIdx !== -1 && existingIdx !== slotIdx) {
+          // Swap cleanly instead of duplicating the same camera in two cells
+          slots[existingIdx] = slots[slotIdx];
+        }
+      }
       slots[slotIdx] = camId;
       return { ...scr, slots };
     });
@@ -762,12 +778,13 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
           </div>
         )}
 
-        {/* Persistent Multi-Camera Grid (hidden via CSS while Solo overlay is active so exiting Solo takes 0ms!) */}
-        <div
-          className={`${isSolo ? 'hidden' : 'grid'} flex-1 min-h-0 ${
-            isMonitorFullscreen ? 'gap-0.5' : 'gap-1.5'
-          } ${getGridClasses(screen.layout)}`}
-        >
+        {/* Strict 1-RTSP-per-camera Multi-Camera Grid: unmounts while Solo Main HD is active so DVR never hits 2x RTSP limit */}
+        {!isSolo && (
+          <div
+            className={`grid flex-1 min-h-0 ${
+              isMonitorFullscreen ? 'gap-0.5' : 'gap-1.5'
+            } ${getGridClasses(screen.layout)}`}
+          >
           {slotsToRender.map((camId, slotIdx) => {
             const cam = camId ? cameraMap.get(camId) || null : null;
             const isSelected = isPrimary && !isSolo && selectedSlotIdx === slotIdx;
@@ -901,7 +918,11 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                         title={cam.isRecording ? 'Остановить запись' : 'Начать запись'}
                         onClick={(e) => {
                           e.stopPropagation();
-                          onUpdateCamera(cam.id, { isRecording: !cam.isRecording });
+                          const nextRec = !cam.isRecording;
+                          onUpdateCamera(cam.id, {
+                            isRecording: nextRec,
+                            recordingMode: nextRec && cam.recordingMode === 'off' ? 'continuous' : cam.recordingMode,
+                          });
                         }}
                         className={`p-1 rounded transition-colors ${
                           cam.isRecording ? 'text-[#EF4444]' : 'text-[#94A3B8] hover:text-white'
@@ -990,7 +1011,8 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
               </div>
             );
           })}
-        </div>
+          </div>
+        )}
       </div>
     );
   };

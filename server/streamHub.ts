@@ -467,7 +467,7 @@ interface SubscriberMeta {
   needsKeyframe: boolean;
 }
 
-const WORKER_IDLE_KEEPALIVE_MS = 120_000;
+const WORKER_IDLE_KEEPALIVE_MS = 8_000;
 const COALESCE_WINDOW_MS = 180;
 const MAX_GOP_CACHE_BYTES = 3 * 1024 * 1024;
 const WS_BACKPRESSURE_LIMIT_BYTES = 4 * 1024 * 1024;
@@ -549,6 +549,10 @@ class StreamWorker {
     const settings = nvrStore.getPublicState().settings;
     if (this.quality !== settings.recordingQuality) return false;
     return this.archiveRecorder.shouldRecordCamera(this.cameraId);
+  }
+
+  get subscriberCount(): number {
+    return this.subscribers.size;
   }
 
   get isIdle(): boolean {
@@ -663,7 +667,7 @@ class StreamWorker {
     this.subscribers.delete(ws);
     if (this.subscribers.size === 0 && !this.isRecordingActive() && !this.idleTimer) {
       this.idleSince = Date.now();
-      // Keep RTSP worker warm for 120 seconds so tab switches, solo exit, and monitor toggles are instant (0ms)
+      // Keep RTSP worker warm briefly (8s) for rapid view toggles, then free DVR RTSP slot promptly
       this.idleTimer = setTimeout(() => {
         if (this.subscribers.size === 0 && !this.isRecordingActive()) {
           this.stop();
@@ -1742,10 +1746,16 @@ export class NvrStreamHub {
     for (const cam of state.cameras) {
       const shouldRec = this.archiveRecorder.shouldRecordCamera(cam.id);
       const key = `${cam.id}::${recQuality}`;
+      const otherKey = `${cam.id}::${recQuality === 'main' ? 'sub' : 'main'}`;
       if (shouldRec) {
+        // Strict 1-RTSP-per-camera: if another quality stream is already live with viewers, reuse it for recording!
+        const existingOther = this.workers.get(otherKey);
+        if (existingOther && existingOther.subscriberCount > 0 && !this.workers.has(key)) {
+          continue;
+        }
         let worker = this.workers.get(key);
         if (!worker) {
-          this.evictExcessIdleWorkers(16);
+          this.evictExcessIdleWorkers(10);
           worker = new StreamWorker(
             key,
             cam.id,
@@ -1772,15 +1782,25 @@ export class NvrStreamHub {
 
   private subscribe(ws: WebSocket, cameraId: string, quality: StreamQuality, hevcSupported: boolean) {
     const key = `${cameraId}::${quality}`;
+    const otherQuality: StreamQuality = quality === 'main' ? 'sub' : 'main';
+    const otherKey = `${cameraId}::${otherQuality}`;
     const subs = this.socketSubs.get(ws);
     if (!subs) return;
     if (subs.has(key)) return;
     subs.add(key);
 
+    // Strict 1-RTSP-per-camera: immediately stop any opposite-quality worker for this camera that has no viewers
+    // (including idle warm workers and background-only recording workers — NvrArchiveRecorder seamlessly taps the new stream!)
+    const oppositeWorker = this.workers.get(otherKey);
+    if (oppositeWorker && oppositeWorker.subscriberCount === 0) {
+      oppositeWorker.stop();
+      this.workers.delete(otherKey);
+    }
+
     let worker = this.workers.get(key);
     if (!worker) {
-      // Cap total idle background workers to 16 so DVR RTSP slots stay healthy
-      this.evictExcessIdleWorkers(16);
+      // Cap total idle background workers so DVR RTSP slots stay healthy
+      this.evictExcessIdleWorkers(10);
       worker = new StreamWorker(
         key,
         cameraId,
@@ -1788,6 +1808,7 @@ export class NvrStreamHub {
         this.resolveFfmpeg,
         (emptyKey) => {
           this.workers.delete(emptyKey);
+          this.syncRecordingWorkers();
         },
         this.archiveRecorder
       );

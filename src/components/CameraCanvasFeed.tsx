@@ -198,6 +198,9 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
     let latestMimeCodec = '';
     let lastResyncAt = 0;
     let hasInitialAnchor = false;
+    let appendingChunkIsKey = false;
+    let bufEndBeforeAppend: number | null = null;
+    let knownKeyframeTimes: number[] = [];
     let zeroFpsStreak = 0;
     let stallLoggedForCycle = false;
     const camTag = `${camera.name} (${effectiveQuality})`;
@@ -206,6 +209,9 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
       pendingInitChunk = null;
       initAppended = false;
       hasInitialAnchor = false;
+      appendingChunkIsKey = false;
+      bufEndBeforeAppend = null;
+      knownKeyframeTimes = [];
       mp4Queue = [];
       sourceBuffer = null;
       if (mediaSource) {
@@ -247,11 +253,24 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
       nvrStreamClient.resync(camera.id, effectiveQuality, `${camTag}: ${reason}`);
     };
 
-    // Smooth live-edge controller (0.5–1.0s buffer):
-    // 1. Anchors ONCE to `lastStart + 0.02` (genuine IDR keyframe start) when currentTime is outside the buffered range.
-    // 2. NEVER re-seeks repeatedly while `readyState < 2` if currentTime is already inside `[lastStart, lastEnd]` —
-    //    preventing the Chromium decoder seek-abort deadlock (0 FPS stuck at readyState=1).
-    // 3. Uses gentle `playbackRate` catch-up (1.06x–1.15x) for small drift, reserving hard seeks only for >4.5s lag or tab wake.
+    // Helper: pick the latest verified IDR keyframe boundary inside [minTime, maxTime].
+    // Guarantees Chromium MSE NEVER seeks onto a mid-GOP P-frame (which causes readyState=1 0 FPS stalls!).
+    const pickSafeKeyframeTime = (lastStart: number, lastEnd: number, minTime: number): number | null => {
+      const maxAllowed = lastEnd - 0.35;
+      if (maxAllowed < minTime) return null;
+      let best: number | null = null;
+      for (const t of knownKeyframeTimes) {
+        if (t >= lastStart && t >= minTime && t <= maxAllowed) {
+          if (best === null || t > best) best = t;
+        }
+      }
+      return best;
+    };
+
+    // Smooth IDR-safe live-edge controller (0.5–1.0s buffer):
+    // 1. Anchors ONCE to `lastStart + 0.02` (exact IDR keyframe start) when outside buffered range.
+    // 2. NEVER seeks blindly to `lastEnd - 0.75` (which lands mid-GOP on a P-frame during 4-10s Hikvision GOPs).
+    // 3. Uses smooth `playbackRate` catch-up (1.06x–1.22x) for drift, and only hard-jumps to a VERIFIED IDR boundary.
     const seekToLiveEdgeIfNeeded = (forceImmediate = false) => {
       const vid = videoRef.current;
       if (!vid || !mediaSource || vid.buffered.length === 0) return;
@@ -260,16 +279,19 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
       const lastEnd = vid.buffered.end(rangeCount - 1);
       if (!Number.isFinite(lastStart) || !Number.isFinite(lastEnd) || lastEnd <= lastStart) return;
 
+      // Prune keyframe timestamps that have been evicted from the buffer
+      if (knownKeyframeTimes.length > 0) {
+        knownKeyframeTimes = knownKeyframeTimes.filter((t) => t >= lastStart - 0.05 && t <= lastEnd + 0.05);
+      }
+
       const cur = vid.currentTime;
       const outsideRange = cur < lastStart - 0.05 || cur > lastEnd + 0.5;
       const lag = lastEnd - cur;
 
       if (!hasInitialAnchor || outsideRange) {
-        // Anchor directly onto the IDR start of the buffered range (or safely 0.65s behind live if buffer is already wide)
-        const target =
-          lastEnd - lastStart > 1.5
-            ? Math.max(lastStart + 0.02, lastEnd - 0.75)
-            : lastStart + 0.02;
+        // Anchor directly onto a verified IDR keyframe boundary (default: exact start of GOP at lastStart + 0.02)
+        const latestSafeKey = pickSafeKeyframeTime(lastStart, lastEnd, lastStart);
+        const target = latestSafeKey !== null ? Math.max(lastStart + 0.02, latestSafeKey + 0.02) : lastStart + 0.02;
         hasInitialAnchor = true;
         if (Math.abs(target - cur) > 0.04) {
           try {
@@ -283,38 +305,51 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
         } catch {
           // ignore
         }
-      } else if (forceImmediate && lag > 1.2) {
-        const target = Math.max(lastStart + 0.02, lastEnd - 0.65);
-        if (Math.abs(target - cur) > 0.08) {
+      } else if (forceImmediate && lag > 2.0) {
+        // Only hard-jump on tab wake if a verified newer IDR keyframe exists ahead of cur
+        const safeKey = pickSafeKeyframeTime(lastStart, lastEnd, cur + 0.5);
+        if (safeKey !== null) {
           try {
-            vid.currentTime = target;
-          } catch {
-            // ignore
-          }
-        }
-        try {
-          vid.playbackRate = 1.0;
-        } catch {
-          // ignore
-        }
-      } else if (vid.readyState >= 2 && !document.hidden) {
-        if (lag > 4.5) {
-          const target = Math.max(lastStart + 0.02, lastEnd - 0.75);
-          try {
-            vid.currentTime = target;
+            vid.currentTime = safeKey + 0.02;
             vid.playbackRate = 1.0;
           } catch {
             // ignore
           }
-        } else if (lag > 2.2) {
-          if (vid.playbackRate !== 1.15) {
+        }
+      } else if (vid.readyState >= 2 && !document.hidden) {
+        if (lag > 6.0) {
+          const safeKey = pickSafeKeyframeTime(lastStart, lastEnd, cur + 1.0);
+          if (safeKey !== null) {
             try {
-              vid.playbackRate = 1.15;
+              vid.currentTime = safeKey + 0.02;
+              vid.playbackRate = 1.0;
+            } catch {
+              // ignore
+            }
+          } else if (vid.playbackRate !== 1.22) {
+            try {
+              vid.playbackRate = 1.22;
             } catch {
               // ignore
             }
           }
-        } else if (lag > 1.2) {
+        } else if (lag > 3.0) {
+          if (vid.playbackRate !== 1.22) {
+            try {
+              vid.playbackRate = 1.22;
+            } catch {
+              // ignore
+            }
+          }
+        } else if (lag > 1.8) {
+          if (vid.playbackRate !== 1.14) {
+            try {
+              vid.playbackRate = 1.14;
+            } catch {
+              // ignore
+            }
+          }
+        } else if (lag > 1.1) {
           if (vid.playbackRate !== 1.06) {
             try {
               vid.playbackRate = 1.06;
@@ -343,6 +378,8 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
       if (pendingInitChunk) {
         const initData = pendingInitChunk;
         pendingInitChunk = null;
+        appendingChunkIsKey = false;
+        bufEndBeforeAppend = null;
         try {
           sourceBuffer.appendBuffer(initData as unknown as BufferSource);
           initAppended = true;
@@ -362,6 +399,15 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
 
       const next = mp4Queue.shift();
       if (!next) return;
+      appendingChunkIsKey = next.isKeyframe;
+      try {
+        bufEndBeforeAppend =
+          sourceBuffer.buffered.length > 0
+            ? sourceBuffer.buffered.end(sourceBuffer.buffered.length - 1)
+            : null;
+      } catch {
+        bufEndBeforeAppend = null;
+      }
       try {
         sourceBuffer.appendBuffer(next.data as unknown as BufferSource);
       } catch (err) {
@@ -464,7 +510,28 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
             sourceBuffer = sb;
             sb.addEventListener('updateend', () => {
               if (disposed) return;
-              // Immediately jump currentTime into the live buffered range on the very first chunk!
+              if (appendingChunkIsKey && sb.buffered.length > 0) {
+                try {
+                  const lastIdx = sb.buffered.length - 1;
+                  const rangeStart = sb.buffered.start(lastIdx);
+                  const rangeEnd = sb.buffered.end(lastIdx);
+                  const keyTs =
+                    bufEndBeforeAppend !== null && bufEndBeforeAppend >= rangeStart && bufEndBeforeAppend < rangeEnd
+                      ? bufEndBeforeAppend
+                      : rangeStart;
+                  if (Number.isFinite(keyTs)) {
+                    knownKeyframeTimes.push(keyTs);
+                    if (knownKeyframeTimes.length > 10) {
+                      knownKeyframeTimes = knownKeyframeTimes.slice(-10);
+                    }
+                  }
+                } catch {
+                  // ignore buffered read error
+                }
+              }
+              appendingChunkIsKey = false;
+              bufEndBeforeAppend = null;
+              // Immediately anchor currentTime onto the IDR boundary on the very first chunk!
               seekToLiveEdgeIfNeeded(false);
               flushMp4Queue();
             });
@@ -530,12 +597,13 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
             setMseHasVideo(true);
           }
 
-          // Conservatively evict old buffered frames (>12s behind playback head) to keep RAM flat without disturbing active GOP
+          // Conservatively evict old buffered frames (>22s behind playback head, keeping 12s behind head)
+          // so active 6-10s Hikvision Smart H.264+ GOPs NEVER lose their anchor IDR keyframe!
           if (sourceBuffer && !sourceBuffer.updating && vid.buffered.length > 0) {
             const bufStart = vid.buffered.start(0);
-            if (vid.currentTime - bufStart > 12) {
+            if (vid.currentTime - bufStart > 22) {
               try {
-                sourceBuffer.remove(bufStart, vid.currentTime - 5);
+                sourceBuffer.remove(bufStart, vid.currentTime - 12);
               } catch {
                 // ignore
               }
@@ -562,31 +630,34 @@ export const CameraCanvasFeed = forwardRef<CameraFeedHandle, CameraCanvasFeedPro
         setLiveFps(effectiveFps);
         nvrStreamClient.reportClientMetrics(camera.id, effectiveQuality, effectiveFps, effectiveKbps);
 
-        // Detect sustained 0 FPS live stall in MSE player while window is visible (only after media actually buffered!)
+        // Detect sustained 0 FPS live stall in MSE player while window is visible and playable frames are actually buffered ahead
         if (mediaSource && !document.hidden) {
           const v = videoRef.current;
           const hasBufferedData = Boolean(v && v.buffered.length > 0);
-          if (measuredFps > 0 || !hasBufferedData) {
+          const aheadSec =
+            v && v.buffered.length > 0 ? v.buffered.end(v.buffered.length - 1) - v.currentTime : 0;
+          const shouldExpectFrames = hasBufferedData && (clientKbps > 0 || aheadSec > 1.5);
+          if (measuredFps > 0 || !shouldExpectFrames) {
             zeroFpsStreak = 0;
             stallLoggedForCycle = false;
           } else {
             zeroFpsStreak += 1;
             if (zeroFpsStreak === 4) {
-              // Gentle nudge to live edge with safe 0.65s buffer if decoder paused on a gap
+              // Gentle play resume or jump strictly to a verified newer IDR keyframe (never onto a P-frame!)
               seekToLiveEdgeIfNeeded(true);
-            } else if (zeroFpsStreak >= 9 && !stallLoggedForCycle) {
+            } else if (zeroFpsStreak >= 10 && !stallLoggedForCycle) {
               stallLoggedForCycle = true;
               const bufInfo =
                 v && v.buffered.length > 0
                   ? `${v.buffered.start(0).toFixed(2)}..${v.buffered.end(v.buffered.length - 1).toFixed(2)} (ranges=${v.buffered.length})`
                   : 'empty';
-              clientLog('WARN', 'PLAYER', 'Видеоплеер завис на 0 fps более 9с (живой поток) — локальный resync', {
+              clientLog('WARN', 'PLAYER', 'Видеоплеер завис на 0 fps более 10с (живой поток) — локальный resync', {
                 camera: camTag,
                 detail: `readyState=${v?.readyState ?? -1} paused=${v?.paused ?? true} curTime=${
                   v?.currentTime?.toFixed(2) ?? '0'
                 } buf=${bufInfo} rx=${clientKbps}kbps queue=${mp4Queue.length}`,
               });
-              triggerLocalResync('fps_stall_9s');
+              triggerLocalResync('fps_stall_10s');
             }
           }
         }

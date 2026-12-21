@@ -203,8 +203,8 @@ function buildDvrChannelEntities(input: {
       fps: 25,
       bitrateKbps: 2048,
       codec: 'H.265',
-      recordingMode: 'continuous',
-      isRecording: true,
+      recordingMode: 'off',
+      isRecording: false,
       audioEnabled: true,
       audioMuted: true,
       audioVolume: 75,
@@ -970,8 +970,8 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
       fps: Number(body.fps) || 25,
       bitrateKbps: Number(body.bitrateKbps) || 2600,
       codec: body.codec === 'H.264' || body.codec === 'MJPEG' ? body.codec : 'H.265',
-      recordingMode: 'continuous',
-      isRecording: true,
+      recordingMode: 'off',
+      isRecording: false,
       audioEnabled: body.audioSupported !== false,
       audioMuted: true,
       audioVolume: 75,
@@ -1103,8 +1103,8 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
           fps: 25,
           bitrateKbps: 2600,
           codec: 'H.265',
-          recordingMode: 'continuous',
-          isRecording: true,
+          recordingMode: 'off',
+          isRecording: false,
           audioEnabled: item.audioSupported !== false,
           audioMuted: true,
           audioVolume: 75,
@@ -1161,7 +1161,12 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
     if (typeof body.location === 'string') patch.location = body.location.slice(0, 60);
     if (typeof body.username === 'string') patch.username = body.username;
     if (typeof body.recordingMode === 'string') patch.recordingMode = body.recordingMode;
-    if (typeof body.isRecording === 'boolean') patch.isRecording = body.isRecording;
+    if (typeof body.isRecording === 'boolean') {
+      patch.isRecording = body.isRecording;
+      if (body.isRecording && !patch.recordingMode && existing.recordingMode === 'off') {
+        patch.recordingMode = 'continuous';
+      }
+    }
     if (typeof body.audioMuted === 'boolean') patch.audioMuted = body.audioMuted;
     if (typeof body.audioVolume === 'number') patch.audioVolume = Math.max(0, Math.min(100, body.audioVolume));
     if (typeof body.irNightMode === 'boolean') patch.irNightMode = body.irNightMode;
