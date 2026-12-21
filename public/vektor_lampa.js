@@ -7,7 +7,7 @@
 (function () {
     'use strict';
 
-    var PLUGIN_VERSION = '2.3.0';
+    var PLUGIN_VERSION = '2.4.0';
     var PLUGIN_ID = 'vektor_lampa';
 
     function parseSemver(v) {
@@ -54,8 +54,10 @@
         MODE: 'vektor_cctv_mode',
         BRIDGE: 'vektor_cctv_bridge_url',
         QUALITY: 'vektor_cctv_quality',
+        ASPECT_RATIO: 'vektor_cctv_aspect',
+        DEINTERLACE: 'vektor_cctv_deinterlace',
         GRID_COLS: 'vektor_cctv_grid_cols',
-        PREVIEW_SEC: 'vektor_cctv_preview_sec',
+        PREVIEW_SEC: 'vektor_cctv_preview_mode_v2',
         PLAYER_MODE: 'vektor_cctv_player_mode',
         SCAN_SUBNET: 'vektor_cctv_scan_subnet',
         DEVICES: 'vektor_cctv_devices_v1'
@@ -68,6 +70,8 @@
         bridgeCameras: [],
         deviceTokens: {},
         digestChallenges: {},
+        preferredStreamByCam: {},
+        activeAborts: [],
         lastArchiveCamKey: '',
         lastArchiveDate: '',
         activeLiveCamKey: '',
@@ -398,10 +402,67 @@
         return 3;
     }
 
-    function getPreviewIntervalSec() {
-        var s = parseInt(getPref(KEYS.PREVIEW_SEC, '5'), 10);
-        if (isNaN(s) || s < 0) return 5;
-        return s;
+    function getPreviewMode() {
+        var raw = String(getPref(KEYS.PREVIEW_SEC, 'once'));
+        if (raw === 'once' || raw === '0' || raw === '10' || raw === '15') return raw;
+        return 'once';
+    }
+
+    function getPreviewModeLabel(modeVal) {
+        var m = modeVal || getPreviewMode();
+        if (m === 'once') return 'Один кадр при входе';
+        if (m === '0') return 'Выкл';
+        return 'Раз в ' + m + ' сек';
+    }
+
+    function getAspectRatioMode() {
+        var a = String(getPref(KEYS.ASPECT_RATIO, '16:9'));
+        if (a === '16:9' || a === 'original' || a === '4:3') return a;
+        return '16:9';
+    }
+
+    function getAspectRatioLabel(modeVal) {
+        var a = modeVal || getAspectRatioMode();
+        if (a === 'original') return 'Оригинал';
+        if (a === '4:3') return '4:3';
+        return '16:9';
+    }
+
+    function isDeinterlaceEnabled() {
+        return String(getPref(KEYS.DEINTERLACE, '0')) === '1';
+    }
+
+    function registerDirectAbort(fn) {
+        if (typeof fn !== 'function') return;
+        runtimeState.activeAborts.push(fn);
+    }
+
+    function unregisterDirectAbort(fn) {
+        if (typeof fn !== 'function') return;
+        var next = [];
+        for (var i = 0; i < runtimeState.activeAborts.length; i++) {
+            if (runtimeState.activeAborts[i] !== fn) next.push(runtimeState.activeAborts[i]);
+        }
+        runtimeState.activeAborts = next;
+    }
+
+    function abortAllDirectRequests() {
+        var list = runtimeState.activeAborts.slice();
+        runtimeState.activeAborts = [];
+        for (var i = 0; i < list.length; i++) {
+            try { list[i](); } catch (e) {}
+        }
+    }
+
+    function safeRevokeBlobUrl(url, delayMs) {
+        if (!url || !window.URL || typeof window.URL.revokeObjectURL !== 'function') return;
+        if (delayMs && delayMs > 0) {
+            setTimeout(function () {
+                try { window.URL.revokeObjectURL(url); } catch (e) {}
+            }, delayMs);
+        } else {
+            try { window.URL.revokeObjectURL(url); } catch (e2) {}
+        }
     }
 
     function normalizeDeviceIp(ip) {
@@ -615,9 +676,36 @@
         var url = 'http://' + cam.ip + ':' + httpPort + pathWithQuery;
         var cacheKey = cam.ip + ':' + httpPort + ':' + user;
         var timeoutMs = opts.timeoutMs || 4500;
+        var cancelled = false;
+        var activeXhr = null;
+
+        function cancelReq() {
+            if (cancelled) return;
+            cancelled = true;
+            unregisterDirectAbort(cancelReq);
+            if (activeXhr) {
+                try {
+                    activeXhr.onreadystatechange = null;
+                    activeXhr.ontimeout = null;
+                    activeXhr.onerror = null;
+                    activeXhr.abort();
+                } catch (e) {}
+                activeXhr = null;
+            }
+        }
+        registerDirectAbort(cancelReq);
+
+        function finish(result) {
+            if (cancelled) return;
+            unregisterDirectAbort(cancelReq);
+            activeXhr = null;
+            cb(result);
+        }
 
         function sendReq(authHeader, attempt) {
+            if (cancelled) return;
             var xhr = new XMLHttpRequest();
+            activeXhr = xhr;
             var settled = false;
             xhr.open(method, url, true);
             xhr.timeout = timeoutMs;
@@ -632,11 +720,11 @@
             }
 
             xhr.onreadystatechange = function () {
-                if (xhr.readyState !== 4 || settled) return;
+                if (xhr.readyState !== 4 || settled || cancelled) return;
                 settled = true;
 
                 if (xhr.status >= 200 && xhr.status < 300) {
-                    cb({
+                    finish({
                         ok: true,
                         status: xhr.status,
                         blob: opts.responseType === 'blob' ? xhr.response : null,
@@ -667,34 +755,34 @@
 
                 if (xhr.status === 401) {
                     delete runtimeState.digestChallenges[cacheKey];
-                    cb({ ok: false, status: 401, authFailed: true, corsBlocked: false, error: 'Неверный логин или пароль Hikvision (HTTP 401)' });
+                    finish({ ok: false, status: 401, authFailed: true, corsBlocked: false, error: 'Неверный логин или пароль Hikvision (HTTP 401)' });
                     return;
                 }
 
                 if (xhr.status === 0) {
-                    cb({ ok: false, status: 0, authFailed: false, corsBlocked: true, error: 'Нет прямого XHR-ответа (CORS или недоступен HTTP :' + httpPort + ')' });
+                    finish({ ok: false, status: 0, authFailed: false, corsBlocked: true, error: 'Нет прямого XHR-ответа (CORS или недоступен HTTP :' + httpPort + ')' });
                     return;
                 }
 
-                cb({ ok: false, status: xhr.status, authFailed: false, corsBlocked: false, error: 'Ответ регистратора HTTP ' + xhr.status });
+                finish({ ok: false, status: xhr.status, authFailed: false, corsBlocked: false, error: 'Ответ регистратора HTTP ' + xhr.status });
             };
 
             xhr.ontimeout = function () {
-                if (settled) return;
+                if (settled || cancelled) return;
                 settled = true;
-                cb({ ok: false, status: 0, timeout: true, corsBlocked: false, error: 'Таймаут ответа от ' + cam.ip + ':' + httpPort });
+                finish({ ok: false, status: 0, timeout: true, corsBlocked: false, error: 'Таймаут ответа от ' + cam.ip + ':' + httpPort });
             };
             xhr.onerror = function () {
-                if (settled) return;
+                if (settled || cancelled) return;
                 settled = true;
-                cb({ ok: false, status: 0, corsBlocked: true, error: 'Ошибка сети/CORS при обращении к ' + cam.ip + ':' + httpPort });
+                finish({ ok: false, status: 0, corsBlocked: true, error: 'Ошибка сети/CORS при обращении к ' + cam.ip + ':' + httpPort });
             };
             try {
                 xhr.send(opts.body !== undefined ? opts.body : null);
             } catch (err) {
-                if (!settled) {
+                if (!settled && !cancelled) {
                     settled = true;
-                    cb({ ok: false, status: 0, corsBlocked: true, error: String(err) });
+                    finish({ ok: false, status: 0, corsBlocked: true, error: String(err) });
                 }
             }
         }
@@ -705,6 +793,8 @@
         } else {
             sendReq('', 0);
         }
+
+        return cancelReq;
     }
 
     function buildDirectHttpAuthPrefix(cam) {
@@ -733,18 +823,56 @@
     }
 
     function fetchDirectCameraFrame(cam, quality, timeoutMs, cb) {
+        var cancelled = false;
+        var activeCancel = null;
+        var activeProbe = null;
+        var activeProbeTimer = null;
+
+        function cancelAll() {
+            if (cancelled) return;
+            cancelled = true;
+            unregisterDirectAbort(cancelAll);
+            if (activeCancel) {
+                try { activeCancel(); } catch (e) {}
+                activeCancel = null;
+            }
+            if (activeProbeTimer) {
+                clearTimeout(activeProbeTimer);
+                activeProbeTimer = null;
+            }
+            if (activeProbe) {
+                try {
+                    activeProbe.onload = null;
+                    activeProbe.onerror = null;
+                    activeProbe.src = '';
+                } catch (e2) {}
+                activeProbe = null;
+            }
+        }
+        registerDirectAbort(cancelAll);
+
         var picPath = buildHikvisionPicturePath(cam, quality);
-        xhrHikvisionDirect('GET', cam, picPath + '?t=' + Date.now(), {
+        activeCancel = xhrHikvisionDirect('GET', cam, picPath + '?t=' + Date.now(), {
             responseType: 'blob',
-            timeoutMs: timeoutMs || 3800
+            timeoutMs: timeoutMs || 4500
         }, function (res) {
+            activeCancel = null;
+            if (cancelled) return;
             if (res && res.ok && res.blob && res.blob.size > 100 && window.URL && typeof window.URL.createObjectURL === 'function') {
+                unregisterDirectAbort(cancelAll);
                 var blobUrl = window.URL.createObjectURL(res.blob);
-                cb({ ok: true, url: blobUrl, isBlob: true, mode: res.authMode === 'digest' ? 'HTTP Digest' : 'HTTP Direct' });
+                cb({ ok: true, url: blobUrl, isBlob: true, quality: quality, mode: res.authMode === 'digest' ? 'HTTP Digest' : 'HTTP Direct' });
                 return;
             }
             if (res && res.authFailed) {
-                cb({ ok: false, authFailed: true, error: res.error });
+                unregisterDirectAbort(cancelAll);
+                cb({ ok: false, authFailed: true, status: 401, error: res.error });
+                return;
+            }
+            // If DVR responded with explicit HTTP error (400/403/404/500/503) over XHR, don't waste 5s on <img> fallback
+            if (res && res.status && res.status >= 400 && res.status !== 401) {
+                unregisterDirectAbort(cancelAll);
+                cb({ ok: false, status: res.status, error: res.error });
                 return;
             }
             // Fallback for CORS-restricted browsers: try direct <img> with credentials, then without credentials
@@ -753,7 +881,9 @@
                 buildHikvisionPictureUrl(cam, quality, false)
             ];
             function tryImg(idx) {
+                if (cancelled) return;
                 if (idx >= tryUrls.length) {
+                    unregisterDirectAbort(cancelAll);
                     cb({
                         ok: false,
                         corsBlocked: Boolean(res && res.corsBlocked),
@@ -764,34 +894,84 @@
                 }
                 var testUrl = tryUrls[idx];
                 var probe = new Image();
+                activeProbe = probe;
                 var done = false;
-                var tmr = setTimeout(function () {
-                    if (done) return;
+                activeProbeTimer = setTimeout(function () {
+                    if (done || cancelled) return;
                     done = true;
                     probe.onload = null;
                     probe.onerror = null;
+                    activeProbe = null;
                     tryImg(idx + 1);
-                }, Math.min(2600, timeoutMs || 2600));
+                }, Math.min(2800, timeoutMs || 2800));
                 probe.onload = function () {
-                    if (done) return;
+                    if (done || cancelled) return;
                     done = true;
-                    clearTimeout(tmr);
+                    clearTimeout(activeProbeTimer);
+                    activeProbeTimer = null;
+                    activeProbe = null;
                     if (probe.naturalWidth > 0) {
-                        cb({ ok: true, url: testUrl, isBlob: false, mode: 'Прямой JPEG' });
+                        unregisterDirectAbort(cancelAll);
+                        cb({ ok: true, url: testUrl, isBlob: false, quality: quality, width: probe.naturalWidth, height: probe.naturalHeight, mode: 'Прямой JPEG' });
                     } else {
                         tryImg(idx + 1);
                     }
                 };
                 probe.onerror = function () {
-                    if (done) return;
+                    if (done || cancelled) return;
                     done = true;
-                    clearTimeout(tmr);
+                    clearTimeout(activeProbeTimer);
+                    activeProbeTimer = null;
+                    activeProbe = null;
                     tryImg(idx + 1);
                 };
                 probe.src = testUrl;
             }
             tryImg(0);
         });
+
+        return cancelAll;
+    }
+
+    function fetchDirectCameraFrameSmart(cam, preferredQuality, timeoutMs, cb) {
+        var cancelled = false;
+        var primary = preferredQuality === 'sub' ? 'sub' : 'main';
+        var fallback = primary === 'main' ? 'sub' : 'main';
+        var curCancel = null;
+
+        function cancelSmart() {
+            if (cancelled) return;
+            cancelled = true;
+            if (curCancel) {
+                try { curCancel(); } catch (e) {}
+                curCancel = null;
+            }
+        }
+
+        curCancel = fetchDirectCameraFrame(cam, primary, timeoutMs, function (res) {
+            curCancel = null;
+            if (cancelled) return;
+            if (res && res.ok) {
+                cb(res);
+                return;
+            }
+            if (res && res.authFailed) {
+                cb(res);
+                return;
+            }
+            // Auto-fallback to alternate stream (e.g. if X02 sub-stream is disabled or X01 rejected)
+            curCancel = fetchDirectCameraFrame(cam, fallback, Math.min(3500, timeoutMs || 3500), function (res2) {
+                curCancel = null;
+                if (cancelled) return;
+                if (res2 && res2.ok) {
+                    cb(res2);
+                } else {
+                    cb(res || res2);
+                }
+            });
+        });
+
+        return cancelSmart;
     }
 
     function inspectHikvisionDirect(dev, cb) {
@@ -1645,9 +1825,11 @@
             '.vk-tv-card { background: #0F141D; border: 1px solid #1F2A3C; border-radius: 0.55em; overflow: hidden; cursor: pointer; transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease; }' +
             '.vk-tv-card.focus, .vk-tv-card:hover { border-color: #FFFFFF; box-shadow: 0 0 0 3px #FFFFFF, 0 0 0 6px #2563EB; transform: scale(1.02); z-index: 5; position: relative; }' +
             '.vk-tv-thumb { position: relative; width: 100%; padding-top: 56.25%; background: #080B10; overflow: hidden; }' +
-            '.vk-tv-thumb img { position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; display: block; }' +
-            '.vk-tv-thumb-placeholder { position: absolute; top: 0; right: 0; bottom: 0; left: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0.4em; color: #475569; font-size: 0.9em; }' +
-            '.vk-tv-thumb-osd { position: absolute; left: 0; right: 0; bottom: 0; padding: 1.6em 0.85em 0.6em; background: linear-gradient(to top, rgba(8,11,16,0.92), rgba(8,11,16,0)); display: flex; justify-content: space-between; align-items: flex-end; font-size: 0.85em; color: #CBD5E1; }' +
+            '.vk-tv-thumb img { position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: fill; display: block; }' +
+            '.vk-tile-layer { position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: fill; display: block; opacity: 0; pointer-events: none; transition: opacity 0.08s linear; background: #000000; }' +
+            '.vk-tile-layer.vk-visible { opacity: 1; z-index: 2; }' +
+            '.vk-tv-thumb-placeholder { position: absolute; top: 0; right: 0; bottom: 0; left: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0.4em; color: #64748B; font-size: 0.9em; padding: 0.6em; text-align: center; z-index: 1; }' +
+            '.vk-tv-thumb-osd { position: absolute; left: 0; right: 0; bottom: 0; padding: 1.6em 0.85em 0.6em; background: linear-gradient(to top, rgba(8,11,16,0.92), rgba(8,11,16,0)); display: flex; justify-content: space-between; align-items: flex-end; font-size: 0.85em; color: #CBD5E1; z-index: 3; pointer-events: none; }' +
             '.vk-tv-card-body { padding: 0.85em 1em; display: flex; flex-direction: column; gap: 0.3em; }' +
             '.vk-tv-card-title { font-size: 1.08em; font-weight: 600; color: #FFFFFF; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }' +
             '.vk-tv-card-meta { font-size: 0.86em; color: #8B9BB4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }' +
@@ -1684,16 +1866,21 @@
             '.vk-tv-scrollbar { position: fixed; top: 5.5em; right: 0.8em; bottom: 2.5em; width: 6px; background: rgba(31,42,60,0.75); border-radius: 4px; z-index: 40; pointer-events: none; display: none; }' +
             '.vk-tv-scrollbar-thumb { position: absolute; left: 0; right: 0; top: 0; height: 24%; background: #3B82F6; border-radius: 4px; transition: top 0.16s ease, height 0.16s ease; }' +
 
-            '.vk-live-wrap { position: fixed; top: 0; right: 0; bottom: 0; left: 0; background: #04060A; z-index: 30; display: flex; flex-direction: column; padding: 1.2em 3em 1.5em 3em; box-sizing: border-box; color: #E2E8F0; }' +
-            '.vk-live-top { display: flex; align-items: center; justify-content: space-between; gap: 1em; padding-bottom: 0.8em; }' +
-            '.vk-live-title { font-size: 1.45em; font-weight: 700; color: #FFFFFF; }' +
-            '.vk-live-meta { font-size: 0.9em; color: #94A3B8; font-variant-numeric: tabular-nums; }' +
-            '.vk-live-stage { flex: 1; min-height: 0; position: relative; background: #080B10; border: 1px solid #1F2A3C; border-radius: 0.55em; overflow: hidden; display: flex; align-items: center; justify-content: center; }' +
-            '.vk-live-img { width: 100%; height: 100%; object-fit: contain; display: none; background: #000; }' +
-            '.vk-live-diag { max-width: 44em; padding: 1.8em 2em; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 0.8em; }' +
+            '.vk-live-wrap { position: fixed; top: 0; right: 0; bottom: 0; left: 0; background: #000000; z-index: 95; display: flex; flex-direction: column; padding: 1.1em 2.8em 1.3em 2.8em; box-sizing: border-box; color: #E2E8F0; }' +
+            '.vk-live-top { display: flex; align-items: center; justify-content: space-between; gap: 1em; padding-bottom: 0.7em; }' +
+            '.vk-live-title { font-size: 1.38em; font-weight: 700; color: #FFFFFF; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }' +
+            '.vk-live-meta { font-size: 0.88em; color: #94A3B8; font-variant-numeric: tabular-nums; white-space: nowrap; }' +
+            '.vk-live-stage { flex: 1; min-height: 0; position: relative; background: #000000; border: 1px solid #1F2A3C; border-radius: 0.45em; overflow: hidden; display: flex; align-items: center; justify-content: center; }' +
+            '.vk-live-frame-box { position: relative; background: #000000; overflow: hidden; display: none; flex-shrink: 0; }' +
+            '.vk-live-layer { position: absolute; top: 0; left: 0; width: 100%; height: 100%; display: block; opacity: 0; background: #000000; pointer-events: none; object-fit: fill; }' +
+            '.vk-live-layer.vk-visible { opacity: 1; z-index: 2; }' +
+            '.vk-live-frame-box.vk-aspect-original .vk-live-layer { object-fit: contain; }' +
+            '.vk-live-canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; display: none; z-index: 3; background: #000000; object-fit: fill; }' +
+            '.vk-live-frame-box.vk-aspect-original .vk-live-canvas { object-fit: contain; }' +
+            '.vk-live-diag { max-width: 44em; padding: 1.8em 2em; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 0.8em; z-index: 5; }' +
             '.vk-live-diag-title { font-size: 1.25em; font-weight: 700; color: #FFFFFF; }' +
             '.vk-live-diag-text { font-size: 0.95em; color: #94A3B8; line-height: 1.5; }' +
-            '.vk-live-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 0.65em; padding-top: 1em; }';
+            '.vk-live-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 0.55em; padding-top: 0.85em; }';
 
         var style = document.createElement('style');
         style.id = 'vektor-cctv-styles';
@@ -1922,37 +2109,56 @@
             }
         }
         var quality = getDefaultQuality();
+        var aspectMode = getAspectRatioMode();
+        var deinterlaceOn = isDeinterlaceEnabled();
         var streamMode = 'auto'; // 'auto' | 'mjpeg' | 'snapshot'
         var destroyed = false;
+        var streamRunning = false;
         var runningToken = 0;
         var nextFrameTimer = null;
-        var activeBlobUrl = '';
+        var activeCancel = null;
+        var activeLayerIdx = 0;
+        var layerBlobs = ['', ''];
+        var frameWidth = 0;
+        var frameHeight = 0;
         var frameCount = 0;
         var fpsWindowStart = Date.now();
         var currentFps = 0;
         var lastLatencyMs = 0;
         var activeProtocolLabel = 'Подключение...';
+        var offCanvas = null;
 
-        function revokeBlob() {
-            if (activeBlobUrl && window.URL && typeof window.URL.revokeObjectURL === 'function') {
-                try { window.URL.revokeObjectURL(activeBlobUrl); } catch (e) {}
+        function clearLayerBlobs() {
+            for (var b = 0; b < 2; b++) {
+                if (layerBlobs[b]) {
+                    safeRevokeBlobUrl(layerBlobs[b], 400);
+                    layerBlobs[b] = '';
+                }
             }
-            activeBlobUrl = '';
         }
 
         function stopStream() {
+            streamRunning = false;
             runningToken += 1;
             if (nextFrameTimer) {
                 clearTimeout(nextFrameTimer);
                 nextFrameTimer = null;
             }
-            var imgEl = root.find('.vk-live-img')[0];
-            if (imgEl) {
-                imgEl.onload = null;
-                imgEl.onerror = null;
-                imgEl.src = '';
+            if (activeCancel) {
+                try { activeCancel(); } catch (e) {}
+                activeCancel = null;
             }
-            revokeBlob();
+            var layers = root.find('.vk-live-layer');
+            for (var li = 0; li < layers.length; li++) {
+                var imgNode = layers[li];
+                imgNode.onload = null;
+                imgNode.onerror = null;
+                try { imgNode.className = 'vk-live-layer'; } catch (e2) {}
+                imgNode.src = '';
+            }
+            var cv = root.find('.vk-live-canvas')[0];
+            if (cv) cv.style.display = 'none';
+            clearLayerBlobs();
         }
 
         function getCurrentCam() {
@@ -1962,19 +2168,88 @@
             return cameras[currentIndex];
         }
 
+        function applyAspectGeometry() {
+            var stageEl = root.find('.vk-live-stage')[0];
+            var boxEl = root.find('.vk-live-frame-box')[0];
+            if (!stageEl || !boxEl) return;
+
+            var sw = stageEl.clientWidth || (window.innerWidth ? window.innerWidth - 96 : 1180);
+            var sh = stageEl.clientHeight || (window.innerHeight ? window.innerHeight - 160 : 560);
+            if (sw < 100 || sh < 100) return;
+
+            if (aspectMode === 'original') {
+                boxEl.className = 'vk-live-frame-box vk-aspect-original';
+                boxEl.style.width = sw + 'px';
+                boxEl.style.height = sh + 'px';
+                return;
+            }
+
+            var targetRatio = aspectMode === '4:3' ? (4 / 3) : (16 / 9);
+            var boxW = sw;
+            var boxH = Math.round(sw / targetRatio);
+            if (boxH > sh) {
+                boxH = sh;
+                boxW = Math.round(sh * targetRatio);
+            }
+            boxEl.className = 'vk-live-frame-box';
+            boxEl.style.width = boxW + 'px';
+            boxEl.style.height = boxH + 'px';
+        }
+
+        function onWindowResize() {
+            if (!destroyed) applyAspectGeometry();
+        }
+
+        function renderDeinterlacedFrame(imgNode) {
+            var cv = root.find('.vk-live-canvas')[0];
+            if (!cv || !imgNode || !imgNode.naturalWidth || !imgNode.naturalHeight) return false;
+            try {
+                var w = imgNode.naturalWidth;
+                var h = imgNode.naturalHeight;
+                var halfH = Math.max(1, Math.floor(h / 2));
+                if (!offCanvas) offCanvas = document.createElement('canvas');
+                if (offCanvas.width !== w || offCanvas.height !== halfH) {
+                    offCanvas.width = w;
+                    offCanvas.height = halfH;
+                }
+                var offCtx = offCanvas.getContext('2d');
+                if (!offCtx) return false;
+                offCtx.imageSmoothingEnabled = true;
+                offCtx.drawImage(imgNode, 0, 0, w, h, 0, 0, w, halfH);
+
+                if (cv.width !== w || cv.height !== h) {
+                    cv.width = w;
+                    cv.height = h;
+                }
+                var ctx = cv.getContext('2d');
+                if (!ctx) return false;
+                ctx.imageSmoothingEnabled = true;
+                ctx.drawImage(offCanvas, 0, 0, w, halfH, 0, 0, w, h);
+                cv.style.display = 'block';
+                return true;
+            } catch (e) {
+                cv.style.display = 'none';
+                return false;
+            }
+        }
+
         function updateHeaderMeta(cam) {
             var qLbl = quality === 'main' ? 'HD' : 'SD';
+            var dimText = '';
+            if (frameWidth > 0 && frameHeight > 0) {
+                dimText = ' · ' + frameWidth + '×' + frameHeight + (aspectMode !== 'original' ? (' → ' + aspectMode) : '');
+            }
             var fpsText = currentFps > 0 ? (' · ' + currentFps.toFixed(1) + ' к/с') : '';
             var latText = lastLatencyMs > 0 ? (' · ' + lastLatencyMs + ' мс') : '';
             root.find('.vk-live-title').text(cam.name + ' · CH ' + pad2(cam.channelNumber));
             root.find('.vk-live-meta').text(
-                cam.ip + ':' + (cam.httpPort || 80) + ' · ' + qLbl + ' · ' + activeProtocolLabel + fpsText + latText
+                cam.ip + ' · ' + qLbl + dimText + ' · ' + activeProtocolLabel + fpsText + latText
             );
         }
 
         function showDiag(title, text, showEditHint) {
             var diag = root.find('.vk-live-diag');
-            root.find('.vk-live-img').hide();
+            root.find('.vk-live-frame-box').hide();
             diag.find('.vk-live-diag-title').text(title);
             diag.find('.vk-live-diag-text').text(text);
             diag.show();
@@ -1984,12 +2259,18 @@
         }
 
         function startMjpegDirect(cam, myToken, onFail) {
+            // Hikvision httpPreview works primarily on sub-stream (X02), try current quality first then sub
             var urls = [
                 buildHikvisionMjpegUrl(cam, quality, true),
-                buildHikvisionMjpegUrl(cam, quality, false)
+                buildHikvisionMjpegUrl(cam, 'sub', true),
+                buildHikvisionMjpegUrl(cam, quality, false),
+                buildHikvisionMjpegUrl(cam, 'sub', false)
             ];
-            var img = root.find('.vk-live-img')[0];
+            var layers = root.find('.vk-live-layer');
+            var img = layers[0];
             if (!img) return;
+            var cv = root.find('.vk-live-canvas')[0];
+            if (cv) cv.style.display = 'none';
 
             function tryIdx(i) {
                 if (destroyed || myToken !== runningToken) return;
@@ -2010,9 +2291,14 @@
                     if (destroyed || myToken !== runningToken) return;
                     settled = true;
                     clearTimeout(timer);
+                    frameWidth = img.naturalWidth || 0;
+                    frameHeight = img.naturalHeight || 0;
                     activeProtocolLabel = 'MJPEG поток';
                     root.find('.vk-live-diag').hide();
-                    img.style.display = 'block';
+                    root.find('.vk-live-frame-box').show();
+                    applyAspectGeometry();
+                    img.className = 'vk-live-layer vk-visible';
+                    if (layers[1]) layers[1].className = 'vk-live-layer';
                     updateHeaderMeta(cam);
                 };
                 img.onerror = function () {
@@ -2026,53 +2312,118 @@
             tryIdx(0);
         }
 
+        function commitFrameIntoDoubleBuffer(cam, myToken, res, onCommitted) {
+            var layers = root.find('.vk-live-layer');
+            if (layers.length < 2) {
+                if (res.isBlob) safeRevokeBlobUrl(res.url, 50);
+                return;
+            }
+            var nextIdx = 1 - activeLayerIdx;
+            var nextImg = layers[nextIdx];
+            var prevImg = layers[activeLayerIdx];
+            var oldBlobForNextSlot = layerBlobs[nextIdx];
+
+            nextImg.onload = function () {
+                nextImg.onload = null;
+                nextImg.onerror = null;
+                if (destroyed || myToken !== runningToken) {
+                    if (res.isBlob) safeRevokeBlobUrl(res.url, 100);
+                    return;
+                }
+                frameWidth = nextImg.naturalWidth || 0;
+                frameHeight = nextImg.naturalHeight || 0;
+
+                function finalizeFlip() {
+                    if (destroyed || myToken !== runningToken) {
+                        if (res.isBlob) safeRevokeBlobUrl(res.url, 100);
+                        return;
+                    }
+                    layerBlobs[nextIdx] = res.isBlob ? res.url : '';
+                    if (oldBlobForNextSlot && oldBlobForNextSlot !== res.url) {
+                        safeRevokeBlobUrl(oldBlobForNextSlot, 1500);
+                    }
+
+                    root.find('.vk-live-diag').hide();
+                    root.find('.vk-live-frame-box').show();
+                    applyAspectGeometry();
+
+                    var usedCanvas = false;
+                    if (deinterlaceOn) {
+                        usedCanvas = renderDeinterlacedFrame(nextImg);
+                    } else {
+                        var cv = root.find('.vk-live-canvas')[0];
+                        if (cv) cv.style.display = 'none';
+                    }
+
+                    if (!usedCanvas) {
+                        nextImg.className = 'vk-live-layer vk-visible';
+                        prevImg.className = 'vk-live-layer';
+                    } else {
+                        nextImg.className = 'vk-live-layer';
+                        prevImg.className = 'vk-live-layer';
+                    }
+                    activeLayerIdx = nextIdx;
+
+                    frameCount += 1;
+                    var elapsed = (Date.now() - fpsWindowStart) / 1000;
+                    if (elapsed >= 1.5) {
+                        currentFps = frameCount / elapsed;
+                        frameCount = 0;
+                        fpsWindowStart = Date.now();
+                    }
+                    updateHeaderMeta(cam);
+                    if (onCommitted) onCommitted();
+                }
+
+                var raf = window.requestAnimationFrame || function (fn) { setTimeout(fn, 16); };
+                if (typeof nextImg.decode === 'function') {
+                    try {
+                        nextImg.decode().then(function () {
+                            raf(finalizeFlip);
+                        }, function () {
+                            raf(finalizeFlip);
+                        });
+                    } catch (e) {
+                        raf(finalizeFlip);
+                    }
+                } else {
+                    raf(finalizeFlip);
+                }
+            };
+
+            nextImg.onerror = function () {
+                nextImg.onload = null;
+                nextImg.onerror = null;
+                if (res.isBlob) safeRevokeBlobUrl(res.url, 200);
+                if (!destroyed && myToken === runningToken && onCommitted) {
+                    nextFrameTimer = setTimeout(onCommitted, 450);
+                }
+            };
+
+            nextImg.src = res.url;
+        }
+
         function startSnapshotLoop(cam, myToken) {
             var failStreak = 0;
 
             function pullNext() {
                 if (destroyed || myToken !== runningToken) return;
                 var t0 = Date.now();
-                fetchDirectCameraFrame(cam, quality, 4200, function (res) {
-                    if (destroyed || myToken !== runningToken) return;
+                activeCancel = fetchDirectCameraFrameSmart(cam, quality, 4800, function (res) {
+                    activeCancel = null;
+                    if (destroyed || myToken !== runningToken) {
+                        if (res && res.isBlob && res.url) safeRevokeBlobUrl(res.url, 50);
+                        return;
+                    }
                     if (res && res.ok && res.url) {
                         failStreak = 0;
                         lastLatencyMs = Date.now() - t0;
-                        activeProtocolLabel = res.mode || 'Фотопоток';
-                        var img = root.find('.vk-live-img')[0];
-                        if (!img) {
-                            if (res.isBlob && window.URL) try { window.URL.revokeObjectURL(res.url); } catch (e) {}
-                            return;
-                        }
-                        var preload = new Image();
-                        preload.onload = function () {
-                            if (destroyed || myToken !== runningToken) {
-                                if (res.isBlob && window.URL) try { window.URL.revokeObjectURL(res.url); } catch (e2) {}
-                                return;
-                            }
-                            var oldBlob = activeBlobUrl;
-                            activeBlobUrl = res.isBlob ? res.url : '';
-                            img.src = res.url;
-                            img.style.display = 'block';
-                            root.find('.vk-live-diag').hide();
-                            if (oldBlob && oldBlob !== activeBlobUrl && window.URL && typeof window.URL.revokeObjectURL === 'function') {
-                                try { window.URL.revokeObjectURL(oldBlob); } catch (e3) {}
-                            }
-                            frameCount += 1;
-                            var elapsed = (Date.now() - fpsWindowStart) / 1000;
-                            if (elapsed >= 2.0) {
-                                currentFps = frameCount / elapsed;
-                                frameCount = 0;
-                                fpsWindowStart = Date.now();
-                            }
-                            updateHeaderMeta(cam);
-                            var delay = Math.max(90, Math.min(450, Math.round(lastLatencyMs * 0.25)));
-                            nextFrameTimer = setTimeout(pullNext, delay);
-                        };
-                        preload.onerror = function () {
-                            if (res.isBlob && window.URL) try { window.URL.revokeObjectURL(res.url); } catch (e4) {}
-                            nextFrameTimer = setTimeout(pullNext, 800);
-                        };
-                        preload.src = res.url;
+                        var streamTag = res.quality === 'sub' ? 'SD' : 'HD';
+                        activeProtocolLabel = (res.mode || 'Фотопоток') + ' (' + streamTag + ')';
+                        commitFrameIntoDoubleBuffer(cam, myToken, res, function () {
+                            if (destroyed || myToken !== runningToken) return;
+                            nextFrameTimer = setTimeout(pullNext, 16);
+                        });
                         return;
                     }
 
@@ -2096,8 +2447,8 @@
                             activeProtocolLabel = 'Нет прямого HTTP';
                             updateHeaderMeta(cam);
                             var hintMsg = (res && res.corsBlocked)
-                                ? ('Браузер LG WebOS блокирует прямой HTTP-запрос с авторизацией к ' + cam.ip + ':' + (cam.httpPort || 80) + ' (CORS / Digest). Решение на выбор: 1) в веб-настройках Hikvision включите ISAPI и «digest/basic» (Система → Безопасность → Проверка подлинности); 2) либо запустите Vektor NVR на ПК в той же сети — плагин сам найдёт шлюз и покажет плавное видео HLS.')
-                                : ('Регистратор ' + cam.ip + ':' + (cam.httpPort || 80) + ' не отвечает по HTTP (' + ((res && res.error) || 'таймаут') + '). Проверьте IP, HTTP-порт (80/8080) и что телевизор в той же Wi-Fi сети.');
+                                ? ('Браузер LG WebOS блокирует прямой HTTP-запрос с авторизацией к ' + cam.ip + ':' + (cam.httpPort || 80) + ' (CORS / Digest). Включите ISAPI и «digest/basic» в настройках Hikvision или запустите Vektor NVR на ПК в локальной сети для плавного HD 25 к/с.')
+                                : ('Регистратор ' + cam.ip + ':' + (cam.httpPort || 80) + ' не отвечает по HTTP (' + ((res && res.error) || 'таймаут') + '). Проверьте IP, HTTP-порт (80/8080) и питание камеры.');
                             showDiag('Нет изображения в прямом режиме LG WebOS', hintMsg, true);
                         });
                         return;
@@ -2108,13 +2459,13 @@
                         updateHeaderMeta(cam);
                         showDiag(
                             'Не удалось загрузить кадр с ' + cam.ip,
-                            ((res && res.error) || 'Нет ответа регистратора') + '. Проверьте пароль, HTTP-порт или нажмите «Повторить».',
+                            ((res && res.error) || 'Нет ответа регистратора') + '. Проверьте пароль, HTTP-порт или нажмите «Обновить».',
                             true
                         );
                         return;
                     }
 
-                    nextFrameTimer = setTimeout(pullNext, 1000);
+                    nextFrameTimer = setTimeout(pullNext, 800);
                 });
             }
 
@@ -2123,15 +2474,19 @@
 
         function startCurrentCamera() {
             stopStream();
+            abortAllDirectRequests();
             var cam = getCurrentCam();
             if (!cam) return;
+            streamRunning = true;
             runtimeState.activeLiveCamKey = cam.key;
             var myToken = runningToken;
+            frameWidth = 0;
+            frameHeight = 0;
             frameCount = 0;
             fpsWindowStart = Date.now();
             currentFps = 0;
             lastLatencyMs = 0;
-            activeProtocolLabel = streamMode === 'mjpeg' ? 'MJPEG...' : 'Загрузка кадра...';
+            activeProtocolLabel = streamMode === 'mjpeg' ? 'MJPEG...' : 'Загрузка HD...';
             updateHeaderMeta(cam);
             showDiag('Подключение к ' + cam.name + '...', 'Запрос канала CH ' + pad2(cam.channelNumber) + ' с ' + cam.ip + ':' + (cam.httpPort || 80) + '...', false);
 
@@ -2140,7 +2495,7 @@
                     if (destroyed || myToken !== runningToken) return;
                     showDiag(
                         'MJPEG поток недоступен на этом канале',
-                        'Попробуйте переключить режим на «Авто (Фотопоток)» или выберите поток SD — у большинства Hikvision MJPEG/JPEG быстрее работает на доп. потоке (SD).',
+                        'Переключите режим на «Авто» (или включите MJPEG на доп. потоке в веб-настройках Hikvision). Для плавного 25 к/с без настроек DVR запустите Vektor NVR на ПК.',
                         true
                     );
                 });
@@ -2163,7 +2518,11 @@
                     '<div class="vk-live-meta">Подключение...</div>' +
                 '</div>' +
                 '<div class="vk-live-stage">' +
-                    '<img class="vk-live-img" alt="' + escHtml(cam.name) + '" />' +
+                    '<div class="vk-live-frame-box">' +
+                        '<img class="vk-live-layer" alt="' + escHtml(cam.name) + '" />' +
+                        '<img class="vk-live-layer" alt="' + escHtml(cam.name) + '" />' +
+                        '<canvas class="vk-live-canvas"></canvas>' +
+                    '</div>' +
                     '<div class="vk-live-diag">' +
                         '<div class="vk-live-diag-title">Подключение...</div>' +
                         '<div class="vk-live-diag-text"></div>' +
@@ -2199,19 +2558,49 @@
             });
             bar.append(btnQual);
 
-            var modeLbl = streamMode === 'auto' ? 'Авто (Фото+MJPEG)' : (streamMode === 'mjpeg' ? 'MJPEG' : 'Фотопоток');
+            var btnAspect = $('<div class="vk-tv-btn selector"><span>Формат: ' + getAspectRatioLabel(aspectMode) + '</span></div>');
+            btnAspect.on('hover:enter', function () {
+                aspectMode = aspectMode === '16:9' ? 'original' : (aspectMode === 'original' ? '4:3' : '16:9');
+                setPref(KEYS.ASPECT_RATIO, aspectMode);
+                btnAspect.find('span').text('Формат: ' + getAspectRatioLabel(aspectMode));
+                applyAspectGeometry();
+                var activeCam = getCurrentCam();
+                if (activeCam) updateHeaderMeta(activeCam);
+            });
+            bar.append(btnAspect);
+
+            var btnDeint = $('<div class="vk-tv-btn ' + (deinterlaceOn ? 'vk-active' : '') + ' selector"><span>Анти-рябь: ' + (deinterlaceOn ? 'Вкл' : 'Выкл') + '</span></div>');
+            btnDeint.on('hover:enter', function () {
+                deinterlaceOn = !deinterlaceOn;
+                setPref(KEYS.DEINTERLACE, deinterlaceOn ? '1' : '0');
+                btnDeint.find('span').text('Анти-рябь: ' + (deinterlaceOn ? 'Вкл' : 'Выкл'));
+                if (deinterlaceOn) btnDeint.addClass('vk-active');
+                else btnDeint.removeClass('vk-active');
+                var layers = root.find('.vk-live-layer');
+                var curImg = layers[activeLayerIdx];
+                if (deinterlaceOn && curImg && curImg.naturalWidth > 0) {
+                    if (renderDeinterlacedFrame(curImg)) {
+                        curImg.className = 'vk-live-layer';
+                    }
+                } else {
+                    var cv = root.find('.vk-live-canvas')[0];
+                    if (cv) cv.style.display = 'none';
+                    if (curImg && curImg.naturalWidth > 0) {
+                        curImg.className = 'vk-live-layer vk-visible';
+                    }
+                }
+            });
+            bar.append(btnDeint);
+
+            var modeLbl = streamMode === 'auto' ? 'Авто' : (streamMode === 'mjpeg' ? 'MJPEG' : 'Фотопоток');
             var btnMode = $('<div class="vk-tv-btn selector"><span>Режим: ' + modeLbl + '</span></div>');
             btnMode.on('hover:enter', function () {
                 streamMode = streamMode === 'auto' ? 'mjpeg' : (streamMode === 'mjpeg' ? 'snapshot' : 'auto');
-                var nextLbl = streamMode === 'auto' ? 'Авто (Фото+MJPEG)' : (streamMode === 'mjpeg' ? 'MJPEG' : 'Фотопоток');
+                var nextLbl = streamMode === 'auto' ? 'Авто' : (streamMode === 'mjpeg' ? 'MJPEG' : 'Фотопоток');
                 btnMode.find('span').text('Режим: ' + nextLbl);
                 startCurrentCamera();
             });
             bar.append(btnMode);
-
-            var btnRetry = $('<div class="vk-tv-btn selector"><span>Обновить</span></div>');
-            btnRetry.on('hover:enter', function () { startCurrentCamera(); });
-            bar.append(btnRetry);
 
             var btnArch = $('<div class="vk-tv-btn selector"><span>Архив</span></div>');
             btnArch.on('hover:enter', function () {
@@ -2273,14 +2662,15 @@
         }
 
         this.create = function () {
+            window.addEventListener('resize', onWindowResize);
             renderViewer();
             this.activity.toggle();
-            startCurrentCamera();
+            if (!streamRunning) startCurrentCamera();
             return this.render();
         };
         this.start = function () {
             bindLiveCtrl();
-            if (!destroyed && !activeBlobUrl) {
+            if (!destroyed && !streamRunning) {
                 startCurrentCamera();
             }
         };
@@ -2289,6 +2679,7 @@
         this.render = function () { return root; };
         this.destroy = function () {
             destroyed = true;
+            window.removeEventListener('resize', onWindowResize);
             stopStream();
             root.remove();
         };
@@ -2303,21 +2694,19 @@
         var html = $('<div class="vk-tv-root"></div>');
         var tvScroll = createTvScrollHelper(scroll, html);
         var refreshTimer = null;
+        var activeCancel = null;
         var lastFocused = null;
         var lastCameras = [];
         var tileBlobs = {};
         var snapshotQueueBusy = false;
         var snapshotGen = 0;
+        var hasLoadedOnce = false;
         var destroyed = false;
 
         function revokeTileBlobs() {
-            if (!window.URL || typeof window.URL.revokeObjectURL !== 'function') {
-                tileBlobs = {};
-                return;
-            }
             for (var k in tileBlobs) {
                 if (tileBlobs.hasOwnProperty(k) && tileBlobs[k]) {
-                    try { window.URL.revokeObjectURL(tileBlobs[k]); } catch (e) {}
+                    safeRevokeBlobUrl(tileBlobs[k], 400);
                 }
             }
             tileBlobs = {};
@@ -2326,6 +2715,10 @@
         function clearRefreshTimer() {
             snapshotGen += 1;
             snapshotQueueBusy = false;
+            if (activeCancel) {
+                try { activeCancel(); } catch (e) {}
+                activeCancel = null;
+            }
             if (refreshTimer) {
                 clearTrackedInterval(refreshTimer);
                 refreshTimer = null;
@@ -2334,29 +2727,30 @@
 
         function applyTileImage(camKey, imgUrl, isBlob) {
             if (destroyed || !imgUrl) {
-                if (isBlob && imgUrl && window.URL && typeof window.URL.revokeObjectURL === 'function') {
-                    try { window.URL.revokeObjectURL(imgUrl); } catch (e0) {}
-                }
+                if (isBlob) safeRevokeBlobUrl(imgUrl, 50);
                 return;
             }
             var safeKey = String(camKey || '').replace(/"/g, '');
             var imgEl = html.find('img[data-cam-key="' + safeKey + '"]');
             if (!imgEl.length) {
-                if (isBlob && window.URL && typeof window.URL.revokeObjectURL === 'function') {
-                    try { window.URL.revokeObjectURL(imgUrl); } catch (e1) {}
-                }
+                if (isBlob) safeRevokeBlobUrl(imgUrl, 50);
                 return;
             }
             var prevBlob = tileBlobs[camKey];
             if (isBlob) tileBlobs[camKey] = imgUrl;
             else delete tileBlobs[camKey];
-            imgEl.attr('src', imgUrl).show();
-            imgEl.siblings('.vk-tv-thumb-placeholder').hide();
-            if (prevBlob && prevBlob !== imgUrl && window.URL && typeof window.URL.revokeObjectURL === 'function') {
-                setTimeout(function () {
-                    try { window.URL.revokeObjectURL(prevBlob); } catch (e2) {}
-                }, 250);
-            }
+
+            var node = imgEl[0];
+            node.onload = function () {
+                node.onload = null;
+                if (destroyed) return;
+                imgEl.show();
+                imgEl.siblings('.vk-tv-thumb-placeholder').hide();
+                if (prevBlob && prevBlob !== imgUrl) {
+                    safeRevokeBlobUrl(prevBlob, 1200);
+                }
+            };
+            node.src = imgUrl;
         }
 
         function refreshSnapshots(cameras) {
@@ -2364,21 +2758,16 @@
             if (shouldUseBridge()) {
                 for (var i = 0; i < cameras.length; i++) {
                     (function (cam) {
-                        getSnapshotUrlForCamera(cam, 'sub', function (snapUrl) {
+                        getSnapshotUrlForCamera(cam, 'main', function (snapUrl) {
                             if (destroyed || !snapUrl) return;
-                            var probe = new Image();
-                            probe.onload = function () {
-                                if (destroyed) return;
-                                applyTileImage(cam.key, snapUrl, false);
-                            };
-                            probe.src = snapUrl;
+                            applyTileImage(cam.key, snapUrl, false);
                         });
                     })(cameras[i]);
                 }
                 return;
             }
 
-            // Direct mode without PC: fetch Hikvision ISAPI JPEG snapshots sequentially so the DVR is not flooded
+            // Direct mode without PC: fetch 1 clean HD stop-frame per channel sequentially (auto-fallback X01->X02)
             if (snapshotQueueBusy) return;
             snapshotQueueBusy = true;
             var myGen = snapshotGen;
@@ -2387,15 +2776,15 @@
             function nextCam() {
                 if (destroyed || myGen !== snapshotGen || idx >= cameras.length) {
                     snapshotQueueBusy = false;
+                    activeCancel = null;
                     return;
                 }
                 var cam = cameras[idx];
                 idx += 1;
-                fetchDirectCameraFrame(cam, 'sub', 3200, function (res) {
+                activeCancel = fetchDirectCameraFrameSmart(cam, 'main', 3800, function (res) {
+                    activeCancel = null;
                     if (destroyed || myGen !== snapshotGen) {
-                        if (res && res.isBlob && res.url && window.URL && typeof window.URL.revokeObjectURL === 'function') {
-                            try { window.URL.revokeObjectURL(res.url); } catch (e) {}
-                        }
+                        if (res && res.isBlob && res.url) safeRevokeBlobUrl(res.url, 50);
                         snapshotQueueBusy = false;
                         return;
                     }
@@ -2408,30 +2797,37 @@
             nextCam();
         }
 
-        function startSnapshotLoop(cameras) {
+        function startSnapshotSchedule(cameras, forceNow) {
             clearRefreshTimer();
-            var intervalSec = getPreviewIntervalSec();
-            if (!cameras || !cameras.length || intervalSec <= 0) return;
+            var pMode = getPreviewMode();
+            if (!cameras || !cameras.length || pMode === '0') return;
+            if (pMode === 'once') {
+                if (forceNow || !hasLoadedOnce) {
+                    hasLoadedOnce = true;
+                    refreshSnapshots(cameras);
+                }
+                return;
+            }
+            var sec = parseInt(pMode, 10) || 10;
+            hasLoadedOnce = true;
             refreshSnapshots(cameras);
-            var periodMs = shouldUseBridge()
-                ? Math.max(2000, intervalSec * 1000)
-                : Math.max(4000, intervalSec * 1000);
             refreshTimer = trackInterval(setInterval(function () {
                 refreshSnapshots(cameras);
-            }, periodMs));
+            }, Math.max(8000, sec * 1000)));
         }
 
         function renderContent() {
             clearRefreshTimer();
             revokeTileBlobs();
+            hasLoadedOnce = false;
             html.empty();
 
             var cameras = getAllCameras();
             lastCameras = cameras;
             var cols = getGridCols();
             var modeLabel = shouldUseBridge()
-                ? ('Шлюз Vektor NVR активен · ' + (runtimeState.bridgeFfmpeg ? 'HLS готов' : 'Без FFmpeg'))
-                : (getConnectionMode() === 'direct' ? 'Прямой режим (без ПК · Фотопоток/MJPEG)' : 'Прямой режим (шлюз не в сети)');
+                ? ('Шлюз Vektor NVR активен · ' + (runtimeState.bridgeFfmpeg ? 'HLS 25 к/с готов' : 'Без FFmpeg'))
+                : (getConnectionMode() === 'direct' ? 'Прямой режим (без ПК · HD 16:9)' : 'Прямой режим (шлюз не в сети)');
 
             var header = $(
                 '<div class="vk-tv-header">' +
@@ -2448,6 +2844,8 @@
             var btnMulti = $('<div class="vk-tv-btn selector">' + ICON_GRID + '<span>Мультиэкран</span></div>');
             tvScroll.bindFocus(btnMulti, true, function (e) { lastFocused = e.target; });
             btnMulti.on('hover:enter', function () {
+                clearRefreshTimer();
+                abortAllDirectRequests();
                 Lampa.Activity.push({ url: '', title: 'Мультиэкран', component: 'vektor_cctv_multi', page: 1 });
             });
             toolbar.append(btnMulti);
@@ -2455,6 +2853,8 @@
             var btnArchive = $('<div class="vk-tv-btn selector">' + ICON_ARCHIVE + '<span>Архив Hikvision</span></div>');
             tvScroll.bindFocus(btnArchive, true, function (e) { lastFocused = e.target; });
             btnArchive.on('hover:enter', function () {
+                clearRefreshTimer();
+                abortAllDirectRequests();
                 Lampa.Activity.push({ url: '', title: 'Архив Hikvision', component: 'vektor_cctv_archive', page: 1 });
             });
             toolbar.append(btnArchive);
@@ -2462,9 +2862,21 @@
             var btnDevices = $('<div class="vk-tv-btn selector">' + ICON_SCAN + '<span>Сканер и DVR</span></div>');
             tvScroll.bindFocus(btnDevices, true, function (e) { lastFocused = e.target; });
             btnDevices.on('hover:enter', function () {
+                clearRefreshTimer();
+                abortAllDirectRequests();
                 Lampa.Activity.push({ url: '', title: 'Устройства и сканер сети', component: 'vektor_cctv_devices', page: 1 });
             });
             toolbar.append(btnDevices);
+
+            if (cameras.length > 0) {
+                var btnReload = $('<div class="vk-tv-btn selector"><span>Обновить кадры</span></div>');
+                tvScroll.bindFocus(btnReload, true, function (e) { lastFocused = e.target; });
+                btnReload.on('hover:enter', function () {
+                    notify('Обновляю стоп-кадры камер...');
+                    startSnapshotSchedule(cameras, true);
+                });
+                toolbar.append(btnReload);
+            }
 
             var btnGrid = $('<div class="vk-tv-btn selector"><span>Сетка ' + cols + '×</span></div>');
             tvScroll.bindFocus(btnGrid, true, function (e) { lastFocused = e.target; });
@@ -2480,6 +2892,7 @@
             var btnSettings = $('<div class="vk-tv-btn selector">' + ICON_SETTINGS + '<span>Настройки</span></div>');
             tvScroll.bindFocus(btnSettings, true, function (e) { lastFocused = e.target; });
             btnSettings.on('hover:enter', function () {
+                clearRefreshTimer();
                 openQuickSettingsModal(function () {
                     checkBridgeHealth(true, function () {
                         if (!destroyed) {
@@ -2555,6 +2968,8 @@
                     });
 
                     card.on('hover:enter', function () {
+                        clearRefreshTimer();
+                        abortAllDirectRequests();
                         playLiveCamera(cam, cameras);
                     });
 
@@ -2589,7 +3004,7 @@
                 if (!destroyed) tvScroll.syncBar(lastFocused);
             }, 60);
 
-            startSnapshotLoop(cameras);
+            startSnapshotSchedule(cameras, true);
         }
 
         function bindController() {
@@ -2644,8 +3059,8 @@
                 lastFocused = null;
                 tvScroll.scrollToTop();
                 renderContent();
-            } else if (!refreshTimer && lastCameras.length > 0) {
-                startSnapshotLoop(lastCameras);
+            } else if (lastCameras.length > 0 && getPreviewMode() !== 'once' && getPreviewMode() !== '0' && !refreshTimer) {
+                startSnapshotSchedule(lastCameras, false);
             }
             bindController();
         };
@@ -2725,123 +3140,174 @@
         var tvScroll = createTvScrollHelper(scroll, html);
         var layoutCount = 4;
         var pageIndex = 0;
-        var tickTimer = null;
-        var tileBlobs = {};
-        var multiBusy = false;
+        var multiQuality = getDefaultQuality();
+        var paused = false;
+        var loopTimer = null;
+        var activeCancel = null;
+        var tileState = {}; // camKey -> { activeIdx: 0|1, blobs: ['', ''] }
         var multiGen = 0;
+        var loopActive = false;
         var lastSlice = [];
         var destroyed = false;
 
-        function revokeTileBlobs() {
-            if (!window.URL || typeof window.URL.revokeObjectURL !== 'function') {
-                tileBlobs = {};
-                return;
-            }
-            for (var k in tileBlobs) {
-                if (tileBlobs.hasOwnProperty(k) && tileBlobs[k]) {
-                    try { window.URL.revokeObjectURL(tileBlobs[k]); } catch (e) {}
+        function revokeAllTileBlobs() {
+            for (var k in tileState) {
+                if (tileState.hasOwnProperty(k) && tileState[k] && tileState[k].blobs) {
+                    safeRevokeBlobUrl(tileState[k].blobs[0], 400);
+                    safeRevokeBlobUrl(tileState[k].blobs[1], 400);
                 }
             }
-            tileBlobs = {};
+            tileState = {};
         }
 
-        function stopTick() {
+        function stopLoop() {
+            loopActive = false;
             multiGen += 1;
-            multiBusy = false;
-            if (tickTimer) {
-                clearTrackedInterval(tickTimer);
-                tickTimer = null;
+            if (loopTimer) {
+                clearTimeout(loopTimer);
+                loopTimer = null;
+            }
+            if (activeCancel) {
+                try { activeCancel(); } catch (e) {}
+                activeCancel = null;
             }
         }
 
-        function applyMultiImage(camKey, imgUrl, isBlob) {
+        function setTileStatus(camKey, msg) {
+            var safeKey = String(camKey || '').replace(/"/g, '');
+            var el = html.find('.vk-multi-status[data-status-key="' + safeKey + '"]');
+            if (el.length) el.text(msg);
+        }
+
+        function commitTileImage(camKey, imgUrl, isBlob, onDone) {
             if (destroyed || !imgUrl) {
-                if (isBlob && imgUrl && window.URL && typeof window.URL.revokeObjectURL === 'function') {
-                    try { window.URL.revokeObjectURL(imgUrl); } catch (e0) {}
-                }
+                if (isBlob) safeRevokeBlobUrl(imgUrl, 50);
+                if (onDone) onDone();
                 return;
             }
             var safeKey = String(camKey || '').replace(/"/g, '');
-            var imgEl = html.find('img[data-multi-key="' + safeKey + '"]');
-            if (!imgEl.length) {
-                if (isBlob && window.URL && typeof window.URL.revokeObjectURL === 'function') {
-                    try { window.URL.revokeObjectURL(imgUrl); } catch (e1) {}
-                }
+            var thumbEl = html.find('.vk-tv-thumb[data-multi-thumb="' + safeKey + '"]');
+            if (!thumbEl.length) {
+                if (isBlob) safeRevokeBlobUrl(imgUrl, 50);
+                if (onDone) onDone();
                 return;
             }
-            var prevBlob = tileBlobs[camKey];
-            if (isBlob) tileBlobs[camKey] = imgUrl;
-            else delete tileBlobs[camKey];
-            imgEl.attr('src', imgUrl).show();
-            imgEl.siblings('.vk-tv-thumb-placeholder').hide();
-            if (prevBlob && prevBlob !== imgUrl && window.URL && typeof window.URL.revokeObjectURL === 'function') {
-                setTimeout(function () {
-                    try { window.URL.revokeObjectURL(prevBlob); } catch (e2) {}
-                }, 250);
+            if (!tileState[camKey]) {
+                tileState[camKey] = { activeIdx: 0, blobs: ['', ''] };
             }
+            var st = tileState[camKey];
+            var nextIdx = 1 - st.activeIdx;
+            var layers = thumbEl.find('.vk-tile-layer');
+            var nextImg = layers[nextIdx];
+            var prevImg = layers[st.activeIdx];
+            if (!nextImg || !prevImg) {
+                if (isBlob) safeRevokeBlobUrl(imgUrl, 50);
+                if (onDone) onDone();
+                return;
+            }
+            var oldBlob = st.blobs[nextIdx];
+
+            nextImg.onload = function () {
+                nextImg.onload = null;
+                nextImg.onerror = null;
+                if (destroyed) {
+                    if (isBlob) safeRevokeBlobUrl(imgUrl, 50);
+                    return;
+                }
+                var raf = window.requestAnimationFrame || function (fn) { setTimeout(fn, 16); };
+                raf(function () {
+                    if (destroyed) {
+                        if (isBlob) safeRevokeBlobUrl(imgUrl, 50);
+                        return;
+                    }
+                    st.blobs[nextIdx] = isBlob ? imgUrl : '';
+                    if (oldBlob && oldBlob !== imgUrl) {
+                        safeRevokeBlobUrl(oldBlob, 1500);
+                    }
+                    nextImg.className = 'vk-tile-layer vk-visible';
+                    prevImg.className = 'vk-tile-layer';
+                    st.activeIdx = nextIdx;
+                    thumbEl.find('.vk-tv-thumb-placeholder').hide();
+                    if (onDone) onDone();
+                });
+            };
+            nextImg.onerror = function () {
+                nextImg.onload = null;
+                nextImg.onerror = null;
+                if (isBlob) safeRevokeBlobUrl(imgUrl, 100);
+                if (onDone) onDone();
+            };
+            nextImg.src = imgUrl;
         }
 
-        function refreshPageFrames(slice) {
-            if (destroyed || !slice || !slice.length) return;
-            if (shouldUseBridge()) {
-                for (var i = 0; i < slice.length; i++) {
-                    (function (cam) {
-                        getSnapshotUrlForCamera(cam, 'sub', function (snapUrl) {
-                            if (destroyed || !snapUrl) return;
-                            var probe = new Image();
-                            probe.onload = function () {
-                                if (destroyed) return;
-                                applyMultiImage(cam.key, snapUrl, false);
-                            };
-                            probe.src = snapUrl;
-                        });
-                    })(slice[i]);
-                }
-                return;
-            }
-
-            if (multiBusy) return;
-            multiBusy = true;
+        function startAdaptiveLoop(slice) {
+            stopLoop();
+            if (destroyed || paused || !slice || !slice.length) return;
+            abortAllDirectRequests();
+            loopActive = true;
             var myGen = multiGen;
             var idx = 0;
 
-            function nextCell() {
-                if (destroyed || myGen !== multiGen || idx >= slice.length) {
-                    multiBusy = false;
+            function stepNext() {
+                if (destroyed || paused || myGen !== multiGen) {
+                    loopActive = false;
+                    return;
+                }
+                if (idx >= slice.length) {
+                    idx = 0;
+                    // Brief pause between full rounds so DVR stays responsive
+                    var roundPause = shouldUseBridge() ? 900 : 350;
+                    loopTimer = setTimeout(stepNext, roundPause);
                     return;
                 }
                 var cam = slice[idx];
                 idx += 1;
-                fetchDirectCameraFrame(cam, 'sub', 2800, function (res) {
-                    if (destroyed || myGen !== multiGen) {
-                        if (res && res.isBlob && res.url && window.URL && typeof window.URL.revokeObjectURL === 'function') {
-                            try { window.URL.revokeObjectURL(res.url); } catch (e) {}
+
+                if (shouldUseBridge()) {
+                    getSnapshotUrlForCamera(cam, multiQuality, function (snapUrl) {
+                        if (destroyed || paused || myGen !== multiGen) return;
+                        if (snapUrl) {
+                            commitTileImage(cam.key, snapUrl, false, function () {
+                                if (!destroyed && !paused && myGen === multiGen) {
+                                    loopTimer = setTimeout(stepNext, 60);
+                                }
+                            });
+                        } else {
+                            setTileStatus(cam.key, 'Нет кадра со шлюза');
+                            loopTimer = setTimeout(stepNext, 80);
                         }
-                        multiBusy = false;
+                    });
+                    return;
+                }
+
+                activeCancel = fetchDirectCameraFrameSmart(cam, multiQuality, 4500, function (res) {
+                    activeCancel = null;
+                    if (destroyed || paused || myGen !== multiGen) {
+                        if (res && res.isBlob && res.url) safeRevokeBlobUrl(res.url, 50);
                         return;
                     }
                     if (res && res.ok && res.url) {
-                        applyMultiImage(cam.key, res.url, Boolean(res.isBlob));
+                        commitTileImage(cam.key, res.url, Boolean(res.isBlob), function () {
+                            if (!destroyed && !paused && myGen === multiGen) {
+                                loopTimer = setTimeout(stepNext, 80);
+                            }
+                        });
+                    } else {
+                        var errMsg = (res && res.authFailed)
+                            ? 'Ошибка пароля (401)'
+                            : ((res && res.timeout) ? 'Нет ответа камеры' : 'Нет сигнала');
+                        setTileStatus(cam.key, errMsg);
+                        loopTimer = setTimeout(stepNext, 120);
                     }
-                    setTimeout(nextCell, 90);
                 });
             }
-            nextCell();
-        }
 
-        function startTick(slice) {
-            stopTick();
-            if (!slice || !slice.length) return;
-            refreshPageFrames(slice);
-            var intervalMs = shouldUseBridge() ? 1400 : 2500;
-            tickTimer = trackInterval(setInterval(function () {
-                refreshPageFrames(slice);
-            }, intervalMs));
+            stepNext();
         }
 
         function renderMulti() {
-            stopTick();
-            revokeTileBlobs();
+            stopLoop();
+            revokeAllTileBlobs();
             html.empty();
             var cameras = getAllCameras();
             var totalPages = Math.max(1, Math.ceil(cameras.length / layoutCount));
@@ -2855,7 +3321,7 @@
                 '<div class="vk-tv-header">' +
                     '<div class="vk-tv-title-group">' +
                         '<div class="vk-tv-title">Мультиэкран · ' + (layoutCount === 4 ? '2×2' : '3×2') + '</div>' +
-                        '<div class="vk-tv-subtitle">Страница ' + (pageIndex + 1) + ' из ' + totalPages + ' · Нажмите OK на камере для полноэкранного просмотра</div>' +
+                        '<div class="vk-tv-subtitle">Страница ' + (pageIndex + 1) + ' из ' + totalPages + ' · Поток ' + (multiQuality === 'main' ? 'HD' : 'SD') + ' · OK — открыть камеру на весь экран</div>' +
                     '</div>' +
                     '<div class="vk-tv-toolbar"></div>' +
                 '</div>'
@@ -2872,6 +3338,25 @@
             b6.on('hover:enter', function () { layoutCount = 6; pageIndex = 0; renderMulti(); bindCtrl(); });
             tb.append(b6);
 
+            var bQual = $('<div class="vk-tv-btn selector"><span>Поток: ' + (multiQuality === 'main' ? 'HD' : 'SD') + '</span></div>');
+            tvScroll.bindFocus(bQual, true);
+            bQual.on('hover:enter', function () {
+                multiQuality = multiQuality === 'main' ? 'sub' : 'main';
+                renderMulti();
+                bindCtrl();
+            });
+            tb.append(bQual);
+
+            var bPause = $('<div class="vk-tv-btn selector"><span>' + (paused ? 'Старт' : 'Пауза') + '</span></div>');
+            tvScroll.bindFocus(bPause, true);
+            bPause.on('hover:enter', function () {
+                paused = !paused;
+                bPause.find('span').text(paused ? 'Старт' : 'Пауза');
+                if (paused) stopLoop();
+                else startAdaptiveLoop(lastSlice);
+            });
+            tb.append(bPause);
+
             if (totalPages > 1) {
                 var bNext = $('<div class="vk-tv-btn selector"><span>Следующие каналы</span></div>');
                 tvScroll.bindFocus(bNext, true);
@@ -2881,8 +3366,9 @@
 
             html.append(header);
 
-            if (!shouldUseBridge()) {
-                html.append('<div class="vk-tv-notice">Прямой режим (без ПК): кадры обновляются напрямую с Hikvision. Нажмите OK на любой плитке для полноэкранного живого просмотра.</div>');
+            if (slice.length === 0) {
+                html.append('<div class="vk-tv-empty"><h2>Камеры не добавлены</h2><p>Добавьте регистратор Hikvision в разделе «Сканер и DVR».</p></div>');
+                return;
             }
 
             var grid = $('<div class="vk-tv-multi-grid"></div>');
@@ -2893,9 +3379,14 @@
                     var cell = $('<div class="' + cellCls + '"></div>');
                     var card = $(
                         '<div class="vk-tv-card selector">' +
-                            '<div class="vk-tv-thumb">' +
-                                '<img data-multi-key="' + escHtml(cam.key) + '" alt="' + escHtml(cam.name) + '" style="display:none;" />' +
-                                '<div class="vk-tv-thumb-placeholder">' + ICON_PLAY + '<span>' + escHtml(cam.name) + '</span></div>' +
+                            '<div class="vk-tv-thumb" data-multi-thumb="' + escHtml(cam.key) + '">' +
+                                '<img class="vk-tile-layer" alt="' + escHtml(cam.name) + '" />' +
+                                '<img class="vk-tile-layer" alt="' + escHtml(cam.name) + '" />' +
+                                '<div class="vk-tv-thumb-placeholder">' +
+                                    ICON_PLAY +
+                                    '<span>' + escHtml(cam.name) + '</span>' +
+                                    '<span class="vk-multi-status" data-status-key="' + escHtml(cam.key) + '" style="font-size:0.85em;color:#94A3B8;">Загрузка кадра...</span>' +
+                                '</div>' +
                                 '<div class="vk-tv-thumb-osd">' +
                                     '<span>' + escHtml(cam.name) + '</span>' +
                                     '<span>CH ' + escHtml(pad2(cam.channelNumber)) + '</span>' +
@@ -2905,6 +3396,8 @@
                     );
                     tvScroll.bindFocus(card, false);
                     card.on('hover:enter', function () {
+                        stopLoop();
+                        abortAllDirectRequests();
                         playLiveCamera(cam, cameras);
                     });
                     cell.append(card);
@@ -2914,7 +3407,7 @@
 
             html.append(grid);
             setTimeout(function () { if (!destroyed) tvScroll.syncBar(null); }, 60);
-            startTick(slice);
+            startAdaptiveLoop(slice);
         }
 
         function bindCtrl() {
@@ -2946,16 +3439,16 @@
             return this.render();
         };
         this.start = function () {
-            if (!tickTimer && lastSlice.length > 0) startTick(lastSlice);
+            if (!loopActive && !paused && lastSlice.length > 0) startAdaptiveLoop(lastSlice);
             bindCtrl();
         };
-        this.pause = function () { stopTick(); };
-        this.stop = function () { stopTick(); };
+        this.pause = function () { stopLoop(); };
+        this.stop = function () { stopLoop(); };
         this.render = function () { return scroll.render(); };
         this.destroy = function () {
             destroyed = true;
-            stopTick();
-            revokeTileBlobs();
+            stopLoop();
+            revokeAllTileBlobs();
             tvScroll.destroy();
             scroll.destroy();
             html.remove();
@@ -3785,8 +4278,22 @@
                 }, render);
             });
 
-            addRow('Поток по умолчанию', 'Качество видео при открытии камеры', getDefaultQuality() === 'sub' ? 'SD (Лёгкий)' : 'HD (Основной)', function () {
+            addRow('Поток по умолчанию', 'HD (основной поток X01) даёт лучшую чёткость без шумов доп. потока', getDefaultQuality() === 'sub' ? 'SD (Лёгкий)' : 'HD (Основной)', function () {
                 setPref(KEYS.QUALITY, getDefaultQuality() === 'main' ? 'sub' : 'main');
+                Lampa.Modal.close();
+                render();
+            });
+
+            addRow('Пропорции изображения', '16:9 исправляет горизонтальное сжатие Hikvision 1080p-Lite (960×1080)', getAspectRatioLabel(getAspectRatioMode()), function () {
+                var a = getAspectRatioMode();
+                var nextA = a === '16:9' ? 'original' : (a === 'original' ? '4:3' : '16:9');
+                setPref(KEYS.ASPECT_RATIO, nextA);
+                Lampa.Modal.close();
+                render();
+            });
+
+            addRow('Фильтр «Анти-рябь» (деинтерлейс)', 'Убирает чересстрочные полосы и рябь на аналоговых / TurboHD камерах', isDeinterlaceEnabled() ? 'Вкл' : 'Выкл', function () {
+                setPref(KEYS.DEINTERLACE, isDeinterlaceEnabled() ? '0' : '1');
                 Lampa.Modal.close();
                 render();
             });
@@ -3798,10 +4305,10 @@
                 render();
             });
 
-            addRow('Обновление кадров на плитках', 'Интервал автообновления превью в списке камер', getPreviewIntervalSec() === 0 ? 'Выкл' : (getPreviewIntervalSec() + ' сек'), function () {
-                var opts = [3, 5, 10, 0];
-                var idx = opts.indexOf(getPreviewIntervalSec());
-                setPref(KEYS.PREVIEW_SEC, String(opts[(idx + 1) % opts.length]));
+            addRow('Превью на главном экране', '«Один кадр при входе» не перегружает процессор регистратора', getPreviewModeLabel(getPreviewMode()), function () {
+                var opts = ['once', '10', '15', '0'];
+                var idx = opts.indexOf(getPreviewMode());
+                setPref(KEYS.PREVIEW_SEC, opts[(idx + 1) % opts.length]);
                 Lampa.Modal.close();
                 render();
             });
@@ -3909,7 +4416,35 @@
                 },
                 field: {
                     name: 'Качество видео по умолчанию',
-                    description: 'Можно также переключать прямо во время просмотра'
+                    description: 'Основной поток HD (X01) обеспечивает лучшую чёткость без артефактов'
+                }
+            });
+
+            Lampa.SettingsApi.addParam({
+                component: 'vektor_cctv_settings',
+                param: {
+                    name: KEYS.ASPECT_RATIO,
+                    type: 'select',
+                    values: { '16:9': '16:9 (Широкоэкранный)', original: 'Оригинал', '4:3': '4:3' },
+                    default: '16:9'
+                },
+                field: {
+                    name: 'Пропорции видео',
+                    description: '16:9 выравнивает узкие кадры Hikvision 1080p-Lite (960×1080)'
+                }
+            });
+
+            Lampa.SettingsApi.addParam({
+                component: 'vektor_cctv_settings',
+                param: {
+                    name: KEYS.DEINTERLACE,
+                    type: 'select',
+                    values: { '0': 'Выкл', '1': 'Вкл (Анти-рябь)' },
+                    default: '0'
+                },
+                field: {
+                    name: 'Фильтр «Анти-рябь»',
+                    description: 'Убирает чересстрочные полосы и рябь на аналоговых камерах'
                 }
             });
 
@@ -4049,6 +4584,7 @@
     }
 
     function destroyPlugin() {
+        abortAllDirectRequests();
         for (var i = 0; i < runtimeState.activeTimers.length; i++) {
             try { clearInterval(runtimeState.activeTimers[i]); } catch (e) {}
         }
