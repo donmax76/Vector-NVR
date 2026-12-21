@@ -348,6 +348,10 @@ function buildLampaSimulatorSrcDoc(originUrl: string): string {
       this.append = function (el) { box.append(el); };
       this.render = function () { return box; };
       this.update = function () {};
+      this.minus = function () {};
+      this.reset = function () {
+        if (box.els && box.els[0]) box.els[0].scrollTop = 0;
+      };
       this.destroy = function () { box.remove(); };
     },
     Controller: {

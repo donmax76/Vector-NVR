@@ -7,7 +7,7 @@
 (function () {
     'use strict';
 
-    var PLUGIN_VERSION = '2.2.0';
+    var PLUGIN_VERSION = '2.3.0';
     var PLUGIN_ID = 'vektor_lampa';
 
     function parseSemver(v) {
@@ -67,8 +67,13 @@
         bridgeFfmpeg: false,
         bridgeCameras: [],
         deviceTokens: {},
+        digestChallenges: {},
         lastArchiveCamKey: '',
         lastArchiveDate: '',
+        activeLiveCamKey: '',
+        activeLiveCameras: [],
+        homeActiveCount: 0,
+        devicesDirty: false,
         booted: false,
         bootFallbackTimer: null,
         activeTimers: []
@@ -214,6 +219,102 @@
         try { scrollObj.update(el, true); } catch (e) {}
     }
 
+    function createTvScrollHelper(scrollObj, rootEl) {
+        var barTrack = $('<div class="vk-tv-scrollbar"><div class="vk-tv-scrollbar-thumb"></div></div>');
+        var barThumb = barTrack.find('.vk-tv-scrollbar-thumb');
+        var mountedBar = false;
+
+        function ensureBar() {
+            if (mountedBar) return;
+            try {
+                var host = scrollObj && scrollObj.render ? scrollObj.render() : null;
+                if (host && host.length) {
+                    host.append(barTrack);
+                    mountedBar = true;
+                }
+            } catch (e) {}
+        }
+
+        function initMinus() {
+            ensureBar();
+            if (scrollObj && typeof scrollObj.minus === 'function') {
+                try { scrollObj.minus(); } catch (e) {}
+            }
+        }
+
+        function syncBar(focusedEl) {
+            ensureBar();
+            try {
+                var rootNode = rootEl && rootEl[0] ? rootEl[0] : null;
+                if (!rootNode) return;
+                var totalH = rootNode.scrollHeight || rootNode.offsetHeight || 1;
+                var viewH = window.innerHeight ? (window.innerHeight - 90) : 620;
+                if (totalH <= viewH + 40) {
+                    barTrack.hide();
+                    return;
+                }
+                barTrack.show();
+                var ratio = Math.max(0.12, Math.min(0.85, viewH / totalH));
+                var thumbPct = ratio * 100;
+                var posRatio = 0;
+                var focusNode = focusedEl && focusedEl[0] ? focusedEl[0] : focusedEl;
+                if (focusNode && focusNode.getBoundingClientRect && rootNode.getBoundingClientRect) {
+                    var relTop = focusNode.getBoundingClientRect().top - rootNode.getBoundingClientRect().top;
+                    var maxScroll = Math.max(1, totalH - viewH);
+                    posRatio = Math.max(0, Math.min(1, relTop / maxScroll));
+                }
+                var topPct = posRatio * (100 - thumbPct);
+                barThumb[0].style.height = thumbPct.toFixed(1) + '%';
+                barThumb[0].style.top = topPct.toFixed(1) + '%';
+            } catch (e) {}
+        }
+
+        function scrollToTop() {
+            if (scrollObj) {
+                if (typeof scrollObj.reset === 'function') {
+                    try { scrollObj.reset(); } catch (e) {}
+                }
+                try {
+                    var body = scrollObj.render().find('.scroll__body');
+                    if (body && body[0]) {
+                        body[0].style.transform = 'translate3d(0, 0, 0)';
+                        body[0].style.webkitTransform = 'translate3d(0, 0, 0)';
+                    }
+                    var content = scrollObj.render()[0];
+                    if (content) content.scrollTop = 0;
+                } catch (e2) {}
+            }
+            syncBar(null);
+        }
+
+        function bindFocus(el, isTopHeader, extraFn) {
+            if (!el || !el.on) return;
+            el.on('hover:focus', function (evt) {
+                if (isTopHeader) {
+                    scrollToTop();
+                    safeScrollUpdate(scrollObj, el);
+                } else {
+                    safeScrollUpdate(scrollObj, el);
+                    syncBar(el);
+                }
+                if (extraFn) extraFn(evt);
+            });
+        }
+
+        function destroy() {
+            try { barTrack.remove(); } catch (e) {}
+            mountedBar = false;
+        }
+
+        return {
+            initMinus: initMinus,
+            syncBar: syncBar,
+            scrollToTop: scrollToTop,
+            bindFocus: bindFocus,
+            destroy: destroy
+        };
+    }
+
     function openModalInput(opts, onApply, onReopen) {
         try { Lampa.Modal.close(); } catch (e) {}
         setTimeout(function () {
@@ -303,34 +404,87 @@
         return s;
     }
 
+    function normalizeDeviceIp(ip) {
+        return String(ip || '').trim();
+    }
+
+    function dedupeDeviceList(list) {
+        if (Object.prototype.toString.call(list) !== '[object Array]') return [];
+        var byIp = {};
+        var order = [];
+        for (var i = 0; i < list.length; i++) {
+            var item = list[i];
+            if (!item || !item.ip) continue;
+            var ipKey = normalizeDeviceIp(item.ip) + ':' + String(item.rtspPort || 554);
+            if (!byIp[ipKey]) {
+                order.push(ipKey);
+            }
+            byIp[ipKey] = item;
+        }
+        var out = [];
+        for (var j = 0; j < order.length; j++) {
+            out.push(byIp[order[j]]);
+        }
+        return out;
+    }
+
     function getLocalDevices() {
         var raw = getPref(KEYS.DEVICES, '[]');
-        if (Object.prototype.toString.call(raw) === '[object Array]') return raw;
-        try {
-            var parsed = JSON.parse(String(raw || '[]'));
-            return Object.prototype.toString.call(parsed) === '[object Array]' ? parsed : [];
-        } catch (e) {
-            return [];
+        var list = [];
+        if (Object.prototype.toString.call(raw) === '[object Array]') {
+            list = raw;
+        } else {
+            try {
+                var parsed = JSON.parse(String(raw || '[]'));
+                list = Object.prototype.toString.call(parsed) === '[object Array]' ? parsed : [];
+            } catch (e) {
+                list = [];
+            }
         }
+        var cleaned = dedupeDeviceList(list);
+        if (cleaned.length !== list.length) {
+            saveLocalDevices(cleaned);
+        }
+        return cleaned;
     }
 
     function saveLocalDevices(list) {
-        setPref(KEYS.DEVICES, JSON.stringify(list || []));
+        var cleaned = dedupeDeviceList(list || []);
+        setPref(KEYS.DEVICES, JSON.stringify(cleaned));
+        runtimeState.devicesDirty = true;
+        return cleaned;
+    }
+
+    function findLocalDeviceByIp(ip) {
+        var target = normalizeDeviceIp(ip);
+        if (!target) return null;
+        var list = getLocalDevices();
+        for (var i = 0; i < list.length; i++) {
+            if (normalizeDeviceIp(list[i].ip) === target) return list[i];
+        }
+        return null;
     }
 
     function upsertLocalDevice(dev) {
         var list = getLocalDevices();
+        var targetIp = normalizeDeviceIp(dev.ip);
+        dev.ip = targetIp;
         var found = false;
         for (var i = 0; i < list.length; i++) {
-            if (list[i].id === dev.id) {
+            if (list[i].id === dev.id || normalizeDeviceIp(list[i].ip) === targetIp) {
+                dev.id = list[i].id || dev.id;
                 list[i] = dev;
                 found = true;
                 break;
             }
         }
         if (!found) list.push(dev);
-        saveLocalDevices(list);
-        return list;
+        // Clear cached digest auth for this IP when credentials change
+        var prefix = targetIp + ':';
+        for (var ck in runtimeState.digestChallenges) {
+            if (ck.indexOf(prefix) === 0) delete runtimeState.digestChallenges[ck];
+        }
+        return saveLocalDevices(list);
     }
 
     function removeLocalDevice(id) {
@@ -339,8 +493,341 @@
         for (var i = 0; i < list.length; i++) {
             if (list[i].id !== id) out.push(list[i]);
         }
-        saveLocalDevices(out);
-        return out;
+        return saveLocalDevices(out);
+    }
+
+    // -------------------------------------------------------------------------
+    // Pure ES5 MD5 + HTTP Digest Auth Engine (Direct Hikvision ISAPI on WebOS)
+    // -------------------------------------------------------------------------
+
+    function md5Hex(input) {
+        var str = '';
+        try { str = unescape(encodeURIComponent(String(input || ''))); } catch (e) { str = String(input || ''); }
+        function add32(a, b) { return (a + b) & 0xFFFFFFFF; }
+        function cmn(q, a, b, x, s, t) {
+            a = add32(add32(a, q), add32(x, t));
+            return add32((a << s) | (a >>> (32 - s)), b);
+        }
+        function ff(a, b, c, d, x, s, t) { return cmn((b & c) | ((~b) & d), a, b, x, s, t); }
+        function gg(a, b, c, d, x, s, t) { return cmn((b & d) | (c & (~d)), a, b, x, s, t); }
+        function hh(a, b, c, d, x, s, t) { return cmn(b ^ c ^ d, a, b, x, s, t); }
+        function ii(a, b, c, d, x, s, t) { return cmn(c ^ (b | (~d)), a, b, x, s, t); }
+        function md5blk(s) {
+            var out = [];
+            for (var i = 0; i < 64; i += 4) {
+                out[i >> 2] = s.charCodeAt(i) + (s.charCodeAt(i + 1) << 8) + (s.charCodeAt(i + 2) << 16) + (s.charCodeAt(i + 3) << 24);
+            }
+            return out;
+        }
+        function md5cycle(x, k) {
+            var a = x[0], b = x[1], c = x[2], d = x[3];
+            a = ff(a, b, c, d, k[0], 7, -680876936); d = ff(d, a, b, c, k[1], 12, -389564586); c = ff(c, d, a, b, k[2], 17, 606105819); b = ff(b, c, d, a, k[3], 22, -1044525330);
+            a = ff(a, b, c, d, k[4], 7, -176418897); d = ff(d, a, b, c, k[5], 12, 1200080426); c = ff(c, d, a, b, k[6], 17, -1473231341); b = ff(b, c, d, a, k[7], 22, -45705983);
+            a = ff(a, b, c, d, k[8], 7, 1770035416); d = ff(d, a, b, c, k[9], 12, -1958414417); c = ff(c, d, a, b, k[10], 17, -42063); b = ff(b, c, d, a, k[11], 22, -1990404162);
+            a = ff(a, b, c, d, k[12], 7, 1804603682); d = ff(d, a, b, c, k[13], 12, -40341101); c = ff(c, d, a, b, k[14], 17, -1502002290); b = ff(b, c, d, a, k[15], 22, 1236535329);
+            a = gg(a, b, c, d, k[1], 5, -165796510); d = gg(d, a, b, c, k[6], 9, -1069501632); c = gg(c, d, a, b, k[11], 14, 643717713); b = gg(b, c, d, a, k[0], 20, -373897302);
+            a = gg(a, b, c, d, k[5], 5, -701558691); d = gg(d, a, b, c, k[10], 9, 38016083); c = gg(c, d, a, b, k[15], 14, -660478335); b = gg(b, c, d, a, k[4], 20, -405537848);
+            a = gg(a, b, c, d, k[9], 5, 568446438); d = gg(d, a, b, c, k[14], 9, -1019803690); c = gg(c, d, a, b, k[3], 14, -187363961); b = gg(b, c, d, a, k[8], 20, 1163531501);
+            a = gg(a, b, c, d, k[13], 5, -1444681467); d = gg(d, a, b, c, k[2], 9, -51403784); c = gg(c, d, a, b, k[7], 14, 1735328473); b = gg(b, c, d, a, k[12], 20, -1926607734);
+            a = hh(a, b, c, d, k[5], 4, -378558); d = hh(d, a, b, c, k[8], 11, -2022574463); c = hh(c, d, a, b, k[11], 16, 1839030562); b = hh(b, c, d, a, k[14], 23, -35309556);
+            a = hh(a, b, c, d, k[1], 4, -1530992060); d = hh(d, a, b, c, k[4], 11, 1272893353); c = hh(c, d, a, b, k[7], 16, -155497632); b = hh(b, c, d, a, k[10], 23, -1094730640);
+            a = hh(a, b, c, d, k[13], 4, 681279174); d = hh(d, a, b, c, k[0], 11, -358537222); c = hh(c, d, a, b, k[3], 16, -722521979); b = hh(b, c, d, a, k[6], 23, 76029189);
+            a = hh(a, b, c, d, k[9], 4, -640364487); d = hh(d, a, b, c, k[12], 11, -421815835); c = hh(c, d, a, b, k[15], 16, 530742520); b = hh(b, c, d, a, k[2], 23, -995338651);
+            a = ii(a, b, c, d, k[0], 6, -198630844); d = ii(d, a, b, c, k[7], 10, 1126891415); c = ii(c, d, a, b, k[14], 15, -1416354905); b = ii(b, c, d, a, k[5], 21, -57434055);
+            a = ii(a, b, c, d, k[12], 6, 1700485571); d = ii(d, a, b, c, k[3], 10, -1894986606); c = ii(c, d, a, b, k[10], 15, -1051523); b = ii(b, c, d, a, k[1], 21, -2054922799);
+            a = ii(a, b, c, d, k[8], 6, 1873313359); d = ii(d, a, b, c, k[15], 10, -30611744); c = ii(c, d, a, b, k[6], 15, -1560198380); b = ii(b, c, d, a, k[13], 21, 1309151649);
+            a = ii(a, b, c, d, k[4], 6, -145523070); d = ii(d, a, b, c, k[11], 10, -1120210379); c = ii(c, d, a, b, k[2], 15, 718787259); b = ii(b, c, d, a, k[9], 21, -343485551);
+            x[0] = add32(a, x[0]); x[1] = add32(b, x[1]); x[2] = add32(c, x[2]); x[3] = add32(d, x[3]);
+        }
+        var n = str.length;
+        var state = [1732584193, -271733879, -1732584194, 271733878];
+        var i;
+        for (i = 64; i <= n; i += 64) {
+            md5cycle(state, md5blk(str.substring(i - 64, i)));
+        }
+        str = str.substring(i - 64);
+        var tail = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        for (i = 0; i < str.length; i++) {
+            tail[i >> 2] |= str.charCodeAt(i) << ((i % 4) << 3);
+        }
+        tail[i >> 2] |= 0x80 << ((i % 4) << 3);
+        if (i > 55) {
+            md5cycle(state, tail);
+            for (i = 0; i < 16; i++) tail[i] = 0;
+        }
+        tail[14] = n * 8;
+        md5cycle(state, tail);
+        var hexChars = '0123456789abcdef';
+        var res = '';
+        for (i = 0; i < 4; i++) {
+            for (var j = 0; j < 4; j++) {
+                res += hexChars.charAt((state[i] >> (j * 8 + 4)) & 0x0F) + hexChars.charAt((state[i] >> (j * 8)) & 0x0F);
+            }
+        }
+        return res;
+    }
+
+    function parseDigestHeader(hdr) {
+        if (!hdr || !/digest/i.test(hdr)) return null;
+        var out = {};
+        var re = /([a-zA-Z0-9_-]+)=(?:"([^"]+)"|([^\s,]+))/g;
+        var m;
+        while ((m = re.exec(hdr)) !== null) {
+            out[m[1].toLowerCase()] = m[2] !== undefined ? m[2] : m[3];
+        }
+        return out.realm && out.nonce ? out : null;
+    }
+
+    function buildDigestAuthHeader(method, uri, user, pass, ch) {
+        ch.nc = (ch.nc || 0) + 1;
+        var ncHex = ('00000000' + ch.nc.toString(16)).slice(-8);
+        var cnonce = md5Hex(String(Date.now()) + ':' + String(Math.random())).slice(0, 16);
+        var ha1 = md5Hex(user + ':' + ch.realm + ':' + pass);
+        var ha2 = md5Hex(method + ':' + uri);
+        var qopVal = ch.qop ? (ch.qop.indexOf('auth') >= 0 ? 'auth' : ch.qop.split(',')[0]) : '';
+        var respHash = qopVal
+            ? md5Hex(ha1 + ':' + ch.nonce + ':' + ncHex + ':' + cnonce + ':' + qopVal + ':' + ha2)
+            : md5Hex(ha1 + ':' + ch.nonce + ':' + ha2);
+
+        var header = 'Digest username="' + user + '", realm="' + ch.realm + '", nonce="' + ch.nonce + '", uri="' + uri + '", response="' + respHash + '"';
+        if (qopVal) {
+            header += ', qop=' + qopVal + ', nc=' + ncHex + ', cnonce="' + cnonce + '"';
+        }
+        if (ch.opaque) {
+            header += ', opaque="' + ch.opaque + '"';
+        }
+        return header;
+    }
+
+    function buildBasicAuthHeader(user, pass) {
+        try {
+            return 'Basic ' + btoa(unescape(encodeURIComponent(String(user || '') + ':' + String(pass || ''))));
+        } catch (e) {
+            try { return 'Basic ' + btoa(String(user || '') + ':' + String(pass || '')); } catch (e2) { return ''; }
+        }
+    }
+
+    function xhrHikvisionDirect(method, cam, pathWithQuery, opts, cb) {
+        opts = opts || {};
+        var httpPort = cam.httpPort || 80;
+        var user = cam.username || 'admin';
+        var pass = cam.password || '';
+        var url = 'http://' + cam.ip + ':' + httpPort + pathWithQuery;
+        var cacheKey = cam.ip + ':' + httpPort + ':' + user;
+        var timeoutMs = opts.timeoutMs || 4500;
+
+        function sendReq(authHeader, attempt) {
+            var xhr = new XMLHttpRequest();
+            var settled = false;
+            xhr.open(method, url, true);
+            xhr.timeout = timeoutMs;
+            if (opts.responseType) {
+                try { xhr.responseType = opts.responseType; } catch (e) {}
+            }
+            if (opts.contentType) {
+                try { xhr.setRequestHeader('Content-Type', opts.contentType); } catch (e2) {}
+            }
+            if (authHeader) {
+                try { xhr.setRequestHeader('Authorization', authHeader); } catch (e3) {}
+            }
+
+            xhr.onreadystatechange = function () {
+                if (xhr.readyState !== 4 || settled) return;
+                settled = true;
+
+                if (xhr.status >= 200 && xhr.status < 300) {
+                    cb({
+                        ok: true,
+                        status: xhr.status,
+                        blob: opts.responseType === 'blob' ? xhr.response : null,
+                        text: opts.responseType === 'blob' ? '' : String(xhr.responseText || ''),
+                        authMode: authHeader ? (authHeader.indexOf('Digest') === 0 ? 'digest' : 'basic') : 'open'
+                    });
+                    return;
+                }
+
+                if (xhr.status === 401 && attempt < 2) {
+                    var wwwAuth = '';
+                    try { wwwAuth = xhr.getResponseHeader('WWW-Authenticate') || ''; } catch (e4) {}
+                    var parsed = parseDigestHeader(wwwAuth);
+                    if (parsed) {
+                        parsed.nc = 0;
+                        runtimeState.digestChallenges[cacheKey] = parsed;
+                        sendReq(buildDigestAuthHeader(method, pathWithQuery, user, pass, parsed), attempt + 1);
+                        return;
+                    }
+                    if (!authHeader || authHeader.indexOf('Basic') !== 0) {
+                        var basicHdr = buildBasicAuthHeader(user, pass);
+                        if (basicHdr) {
+                            sendReq(basicHdr, attempt + 1);
+                            return;
+                        }
+                    }
+                }
+
+                if (xhr.status === 401) {
+                    delete runtimeState.digestChallenges[cacheKey];
+                    cb({ ok: false, status: 401, authFailed: true, corsBlocked: false, error: 'Неверный логин или пароль Hikvision (HTTP 401)' });
+                    return;
+                }
+
+                if (xhr.status === 0) {
+                    cb({ ok: false, status: 0, authFailed: false, corsBlocked: true, error: 'Нет прямого XHR-ответа (CORS или недоступен HTTP :' + httpPort + ')' });
+                    return;
+                }
+
+                cb({ ok: false, status: xhr.status, authFailed: false, corsBlocked: false, error: 'Ответ регистратора HTTP ' + xhr.status });
+            };
+
+            xhr.ontimeout = function () {
+                if (settled) return;
+                settled = true;
+                cb({ ok: false, status: 0, timeout: true, corsBlocked: false, error: 'Таймаут ответа от ' + cam.ip + ':' + httpPort });
+            };
+            xhr.onerror = function () {
+                if (settled) return;
+                settled = true;
+                cb({ ok: false, status: 0, corsBlocked: true, error: 'Ошибка сети/CORS при обращении к ' + cam.ip + ':' + httpPort });
+            };
+            try {
+                xhr.send(opts.body !== undefined ? opts.body : null);
+            } catch (err) {
+                if (!settled) {
+                    settled = true;
+                    cb({ ok: false, status: 0, corsBlocked: true, error: String(err) });
+                }
+            }
+        }
+
+        var cached = runtimeState.digestChallenges[cacheKey];
+        if (cached) {
+            sendReq(buildDigestAuthHeader(method, pathWithQuery, user, pass, cached), 1);
+        } else {
+            sendReq('', 0);
+        }
+    }
+
+    function buildDirectHttpAuthPrefix(cam) {
+        if (!cam.username) return '';
+        return cam.password
+            ? (encodeCred(cam.username) + ':' + encodeCred(cam.password) + '@')
+            : (encodeCred(cam.username) + '@');
+    }
+
+    function buildHikvisionPicturePath(cam, quality) {
+        var ch = cam.channelNumber || 1;
+        var streamDigit = quality === 'main' ? '1' : '2';
+        return '/ISAPI/Streaming/channels/' + ch + '0' + streamDigit + '/picture';
+    }
+
+    function buildHikvisionMjpegUrl(cam, quality, withCreds) {
+        var ch = cam.channelNumber || 1;
+        var streamDigit = quality === 'main' ? '1' : '2';
+        var auth = withCreds ? buildDirectHttpAuthPrefix(cam) : '';
+        return 'http://' + auth + cam.ip + ':' + (cam.httpPort || 80) + '/ISAPI/Streaming/channels/' + ch + '0' + streamDigit + '/httpPreview';
+    }
+
+    function buildHikvisionPictureUrl(cam, quality, withCreds) {
+        var auth = withCreds ? buildDirectHttpAuthPrefix(cam) : '';
+        return 'http://' + auth + cam.ip + ':' + (cam.httpPort || 80) + buildHikvisionPicturePath(cam, quality) + '?t=' + Date.now();
+    }
+
+    function fetchDirectCameraFrame(cam, quality, timeoutMs, cb) {
+        var picPath = buildHikvisionPicturePath(cam, quality);
+        xhrHikvisionDirect('GET', cam, picPath + '?t=' + Date.now(), {
+            responseType: 'blob',
+            timeoutMs: timeoutMs || 3800
+        }, function (res) {
+            if (res && res.ok && res.blob && res.blob.size > 100 && window.URL && typeof window.URL.createObjectURL === 'function') {
+                var blobUrl = window.URL.createObjectURL(res.blob);
+                cb({ ok: true, url: blobUrl, isBlob: true, mode: res.authMode === 'digest' ? 'HTTP Digest' : 'HTTP Direct' });
+                return;
+            }
+            if (res && res.authFailed) {
+                cb({ ok: false, authFailed: true, error: res.error });
+                return;
+            }
+            // Fallback for CORS-restricted browsers: try direct <img> with credentials, then without credentials
+            var tryUrls = [
+                buildHikvisionPictureUrl(cam, quality, true),
+                buildHikvisionPictureUrl(cam, quality, false)
+            ];
+            function tryImg(idx) {
+                if (idx >= tryUrls.length) {
+                    cb({
+                        ok: false,
+                        corsBlocked: Boolean(res && res.corsBlocked),
+                        timeout: Boolean(res && res.timeout),
+                        error: (res && res.error) ? res.error : 'Не удалось получить кадр с Hikvision'
+                    });
+                    return;
+                }
+                var testUrl = tryUrls[idx];
+                var probe = new Image();
+                var done = false;
+                var tmr = setTimeout(function () {
+                    if (done) return;
+                    done = true;
+                    probe.onload = null;
+                    probe.onerror = null;
+                    tryImg(idx + 1);
+                }, Math.min(2600, timeoutMs || 2600));
+                probe.onload = function () {
+                    if (done) return;
+                    done = true;
+                    clearTimeout(tmr);
+                    if (probe.naturalWidth > 0) {
+                        cb({ ok: true, url: testUrl, isBlob: false, mode: 'Прямой JPEG' });
+                    } else {
+                        tryImg(idx + 1);
+                    }
+                };
+                probe.onerror = function () {
+                    if (done) return;
+                    done = true;
+                    clearTimeout(tmr);
+                    tryImg(idx + 1);
+                };
+                probe.src = testUrl;
+            }
+            tryImg(0);
+        });
+    }
+
+    function inspectHikvisionDirect(dev, cb) {
+        xhrHikvisionDirect('GET', dev, '/ISAPI/System/deviceInfo', {
+            responseType: 'text',
+            timeoutMs: 4500
+        }, function (res) {
+            if (!res || !res.ok) {
+                cb({ ok: false, error: (res && res.error) ? res.error : 'Нет ответа ISAPI' });
+                return;
+            }
+            var xml = res.text || '';
+            var model = (xml.match(/<model[^>]*>([^<]+)<\/model>/i) || [])[1] || '';
+            var devName = (xml.match(/<deviceName[^>]*>([^<]+)<\/deviceName>/i) || [])[1] || '';
+            // Try to fetch video input channels count & names
+            xhrHikvisionDirect('GET', dev, '/ISAPI/System/Video/inputs/channels', {
+                responseType: 'text',
+                timeoutMs: 4500
+            }, function (chRes) {
+                var chNames = [];
+                if (chRes && chRes.ok && chRes.text) {
+                    var blocks = chRes.text.match(/<VideoInputChannel\b[\s\S]*?<\/VideoInputChannel>/gi) || [];
+                    for (var i = 0; i < blocks.length; i++) {
+                        var nm = (blocks[i].match(/<name[^>]*>([^<]+)<\/name>/i) || [])[1] || ('Канал ' + pad2(i + 1));
+                        chNames.push(nm);
+                    }
+                }
+                cb({
+                    ok: true,
+                    model: model || 'Hikvision DVR/NVR',
+                    deviceName: devName || '',
+                    channelCount: chNames.length > 0 ? chNames.length : (dev.channelCount || 8),
+                    channelNames: chNames
+                });
+            });
+        });
     }
 
     // -------------------------------------------------------------------------
@@ -599,39 +1086,62 @@
     // Playback Launcher (Live & Hikvision Archive -> Lampa.Player)
     // -------------------------------------------------------------------------
 
-    function playLiveCamera(cam, allCameras) {
+    function launchDirectRtspPlayer(cam, allCameras) {
         var prefQuality = getDefaultQuality();
-        var playerMode = getPlayerMode();
-        var useHls = shouldUseBridge() && playerMode !== 'rtsp';
-
-        if (!useHls) {
-            var mainRtsp = buildDirectLiveRtsp(cam, 'main');
-            var subRtsp = buildDirectLiveRtsp(cam, 'sub');
-            var primaryUrl = prefQuality === 'sub' ? subRtsp : mainRtsp;
-            var playlist = [];
-            for (var i = 0; i < allCameras.length; i++) {
-                var c = allCameras[i];
-                playlist.push({
-                    title: c.name,
-                    url: buildDirectLiveRtsp(c, prefQuality),
-                    quality: {
-                        'HD (Основной)': buildDirectLiveRtsp(c, 'main'),
-                        'SD (Лёгкий)': buildDirectLiveRtsp(c, 'sub')
-                    }
-                });
-            }
-            notify('Запуск RTSP: ' + cam.name);
-            Lampa.Player.play({
-                title: cam.name + ' · Live',
-                url: primaryUrl,
+        var mainRtsp = buildDirectLiveRtsp(cam, 'main');
+        var subRtsp = buildDirectLiveRtsp(cam, 'sub');
+        var primaryUrl = prefQuality === 'sub' ? subRtsp : mainRtsp;
+        var playlist = [];
+        for (var i = 0; i < (allCameras || []).length; i++) {
+            var c = allCameras[i];
+            playlist.push({
+                title: c.name,
+                url: buildDirectLiveRtsp(c, prefQuality),
                 quality: {
-                    'HD (Основной)': mainRtsp,
-                    'SD (Лёгкий)': subRtsp
+                    'HD (Основной)': buildDirectLiveRtsp(c, 'main'),
+                    'SD (Лёгкий)': buildDirectLiveRtsp(c, 'sub')
                 }
             });
-            if (playlist.length > 1 && Lampa.Player.playlist) {
-                Lampa.Player.playlist(playlist);
+        }
+        notify('Запуск RTSP: ' + cam.name);
+        Lampa.Player.play({
+            title: cam.name + ' · Live',
+            url: primaryUrl,
+            quality: {
+                'HD (Основной)': mainRtsp,
+                'SD (Лёгкий)': subRtsp
             }
+        });
+        if (playlist.length > 1 && Lampa.Player.playlist) {
+            Lampa.Player.playlist(playlist);
+        }
+    }
+
+    function openDirectLiveViewer(cam, allCameras) {
+        runtimeState.activeLiveCamKey = cam.key;
+        runtimeState.activeLiveCameras = (allCameras && allCameras.length) ? allCameras : getAllCameras();
+        Lampa.Activity.push({
+            url: '',
+            title: cam.name,
+            component: 'vektor_cctv_live',
+            camKey: cam.key,
+            page: 1
+        });
+    }
+
+    function playLiveCamera(cam, allCameras, forceMode) {
+        var prefQuality = getDefaultQuality();
+        var playerMode = getPlayerMode();
+        var useHls = shouldUseBridge() && playerMode !== 'rtsp' && forceMode !== 'direct_live' && forceMode !== 'rtsp';
+
+        if (forceMode === 'rtsp' || (!useHls && playerMode === 'rtsp')) {
+            launchDirectRtspPlayer(cam, allCameras);
+            return;
+        }
+
+        if (!useHls) {
+            // Direct mode on LG WebOS / Tizen / Browser without PC: open built-in HTTP Digest / MJPEG Live Viewer
+            openDirectLiveViewer(cam, allCameras);
             return;
         }
 
@@ -741,11 +1251,38 @@
     // Direct Mode Hikvision Archive Search (fallback via Lampa.Reguest / XML)
     // -------------------------------------------------------------------------
 
-    function searchHikvisionArchiveDirect(cam, dateYmd, cb) {
-        if (!window.Lampa || !Lampa.Reguest) {
-            cb({ ok: false, corsBlocked: true, items: [], error: 'В прямом режиме браузер/Smart TV блокирует XML-запросы к Hikvision ISAPI. Укажите локальный шлюз Vektor NVR или используйте «Перейти к ЧЧ:ММ».' });
-            return;
+    function parseHikvisionSearchXml(xmlText, trackId, channelNumber, dayStartMs) {
+        var items = [];
+        var regex = /<searchMatchItem\b[\s\S]*?<\/searchMatchItem>/gi;
+        var m;
+        while ((m = regex.exec(String(xmlText || ''))) !== null) {
+            var blk = m[0];
+            var st = (blk.match(/<startTime[^>]*>([^<]+)<\/startTime>/i) || [])[1] || '';
+            var et = (blk.match(/<endTime[^>]*>([^<]+)<\/endTime>/i) || [])[1] || '';
+            var uri = ((blk.match(/<playbackURI[^>]*>([^<]+)<\/playbackURI>/i) || [])[1] || '').replace(/&amp;/g, '&');
+            if (!st || !et || !uri) continue;
+            var sMs = Date.parse(st);
+            var eMs = Date.parse(et);
+            if (isNaN(sMs) || isNaN(eMs)) continue;
+            var sizeM = uri.match(/[?&]size=(\d+)/i);
+            items.push({
+                id: 'direct-' + sMs + '-' + items.length,
+                trackId: trackId,
+                channelNumber: channelNumber || 1,
+                startTime: new Date(sMs).toISOString(),
+                endTime: new Date(eMs).toISOString(),
+                startMinute: Math.max(0, Math.min(1439, Math.floor((sMs - dayStartMs) / 60000))),
+                endMinute: Math.max(1, Math.min(1440, Math.ceil((eMs - dayStartMs) / 60000))),
+                durationSec: Math.max(1, Math.round((eMs - sMs) / 1000)),
+                sizeBytes: sizeM ? parseInt(sizeM[1], 10) : 0,
+                recordType: /motion|vmd/i.test(blk) ? 'motion' : (/alarm/i.test(blk) ? 'alarm' : 'continuous'),
+                playbackUri: uri
+            });
         }
+        return items;
+    }
+
+    function searchHikvisionArchiveDirect(cam, dateYmd, cb) {
         var parts = dateYmd.split('-');
         var yr = parseInt(parts[0], 10);
         var mo = parseInt(parts[1], 10) - 1;
@@ -755,6 +1292,7 @@
         var startIso = startDt.toISOString().replace(/\.\d{3}Z$/, 'Z');
         var endIso = endDt.toISOString().replace(/\.\d{3}Z$/, 'Z');
         var trackId = String(cam.channelNumber || 1) + '01';
+        var dayStartMs = startDt.getTime();
 
         var xmlBody =
             '<?xml version="1.0" encoding="utf-8"?>' +
@@ -767,61 +1305,62 @@
             '<metadataList><metadataDescriptor>//recordType.meta.std-cgi.com</metadataDescriptor></metadataList>' +
             '</CMSearchDescription>';
 
-        var authBasic = '';
-        try {
-            authBasic = 'Basic ' + btoa((cam.username || 'admin') + ':' + (cam.password || ''));
-        } catch (e) {}
-
-        var net = new Lampa.Reguest();
-        net.timeout(6000);
-        var targetUrl = 'http://' + cam.ip + ':' + (cam.httpPort || 80) + '/ISAPI/ContentMgmt/search';
-        net.native(
-            targetUrl,
-            function (xmlText) {
-                var items = [];
-                var regex = /<searchMatchItem\b[\s\S]*?<\/searchMatchItem>/gi;
-                var m;
-                var dayStartMs = startDt.getTime();
-                while ((m = regex.exec(String(xmlText || ''))) !== null) {
-                    var blk = m[0];
-                    var st = (blk.match(/<startTime[^>]*>([^<]+)<\/startTime>/i) || [])[1] || '';
-                    var et = (blk.match(/<endTime[^>]*>([^<]+)<\/endTime>/i) || [])[1] || '';
-                    var uri = ((blk.match(/<playbackURI[^>]*>([^<]+)<\/playbackURI>/i) || [])[1] || '').replace(/&amp;/g, '&');
-                    if (!st || !et || !uri) continue;
-                    var sMs = Date.parse(st);
-                    var eMs = Date.parse(et);
-                    if (isNaN(sMs) || isNaN(eMs)) continue;
-                    var sizeM = uri.match(/[?&]size=(\d+)/i);
-                    items.push({
-                        id: 'direct-' + sMs + '-' + items.length,
-                        trackId: trackId,
-                        channelNumber: cam.channelNumber || 1,
-                        startTime: new Date(sMs).toISOString(),
-                        endTime: new Date(eMs).toISOString(),
-                        startMinute: Math.max(0, Math.min(1439, Math.floor((sMs - dayStartMs) / 60000))),
-                        endMinute: Math.max(1, Math.min(1440, Math.ceil((eMs - dayStartMs) / 60000))),
-                        durationSec: Math.max(1, Math.round((eMs - sMs) / 1000)),
-                        sizeBytes: sizeM ? parseInt(sizeM[1], 10) : 0,
-                        recordType: /motion|vmd/i.test(blk) ? 'motion' : (/alarm/i.test(blk) ? 'alarm' : 'continuous'),
-                        playbackUri: uri
-                    });
-                }
-                cb({ ok: true, items: items, trackIdUsed: trackId });
-            },
-            function () {
+        // First try direct XHR with full HTTP Digest MD5 authentication
+        xhrHikvisionDirect('POST', cam, '/ISAPI/ContentMgmt/search', {
+            responseType: 'text',
+            contentType: 'application/xml',
+            body: xmlBody,
+            timeoutMs: 6500
+        }, function (res) {
+            if (res && res.ok) {
+                cb({
+                    ok: true,
+                    items: parseHikvisionSearchXml(res.text, trackId, cam.channelNumber, dayStartMs),
+                    trackIdUsed: trackId
+                });
+                return;
+            }
+            if (res && res.authFailed) {
+                cb({ ok: false, items: [], error: res.error });
+                return;
+            }
+            if (!window.Lampa || !Lampa.Reguest) {
                 cb({
                     ok: false,
                     corsBlocked: true,
                     items: [],
-                    error: 'Прямой ISAPI-запрос с ТВ ограничен (Digest/CORS). Используйте шлюз Vektor NVR или быстрый переход по времени ниже.'
+                    error: 'Прямой ISAPI-запрос архива заблокирован браузером ТВ (CORS). Используйте быстрый переход по часам ниже или локальный шлюз Vektor NVR.'
                 });
-            },
-            xmlBody,
-            {
-                dataType: 'text',
-                headers: authBasic ? { 'Content-Type': 'application/xml', Authorization: authBasic } : { 'Content-Type': 'application/xml' }
+                return;
             }
-        );
+            var authBasic = buildBasicAuthHeader(cam.username || 'admin', cam.password || '');
+            var net = new Lampa.Reguest();
+            net.timeout(6000);
+            var targetUrl = 'http://' + cam.ip + ':' + (cam.httpPort || 80) + '/ISAPI/ContentMgmt/search';
+            net.native(
+                targetUrl,
+                function (xmlText) {
+                    cb({
+                        ok: true,
+                        items: parseHikvisionSearchXml(xmlText, trackId, cam.channelNumber, dayStartMs),
+                        trackIdUsed: trackId
+                    });
+                },
+                function () {
+                    cb({
+                        ok: false,
+                        corsBlocked: true,
+                        items: [],
+                        error: 'Прямой ISAPI-запрос с ТВ ограничен (Digest/CORS). Используйте быстрый переход по часам ниже или локальный шлюз Vektor NVR.'
+                    });
+                },
+                xmlBody,
+                {
+                    dataType: 'text',
+                    headers: authBasic ? { 'Content-Type': 'application/xml', Authorization: authBasic } : { 'Content-Type': 'application/xml' }
+                }
+            );
+        });
     }
 
     function queryHikvisionArchive(cam, dateYmd, cb) {
@@ -1140,7 +1679,21 @@
             '.vk-tv-multi-grid { display: flex; flex-wrap: wrap; margin: -0.35em; }' +
             '.vk-tv-multi-cell-4 { width: 50%; padding: 0.35em; box-sizing: border-box; }' +
             '.vk-tv-multi-cell-6 { width: 33.3333%; padding: 0.35em; box-sizing: border-box; }' +
-            '.vk-tv-notice { background: #151C28; border: 1px solid #263449; border-radius: 0.5em; padding: 0.9em 1.15em; margin-bottom: 1.1em; color: #CBD5E1; font-size: 0.92em; line-height: 1.45; }';
+            '.vk-tv-notice { background: #151C28; border: 1px solid #263449; border-radius: 0.5em; padding: 0.9em 1.15em; margin-bottom: 1.1em; color: #CBD5E1; font-size: 0.92em; line-height: 1.45; }' +
+            '.vk-tv-backtop-wrap { display: flex; justify-content: center; margin-top: 1.6em; }' +
+            '.vk-tv-scrollbar { position: fixed; top: 5.5em; right: 0.8em; bottom: 2.5em; width: 6px; background: rgba(31,42,60,0.75); border-radius: 4px; z-index: 40; pointer-events: none; display: none; }' +
+            '.vk-tv-scrollbar-thumb { position: absolute; left: 0; right: 0; top: 0; height: 24%; background: #3B82F6; border-radius: 4px; transition: top 0.16s ease, height 0.16s ease; }' +
+
+            '.vk-live-wrap { position: fixed; top: 0; right: 0; bottom: 0; left: 0; background: #04060A; z-index: 30; display: flex; flex-direction: column; padding: 1.2em 3em 1.5em 3em; box-sizing: border-box; color: #E2E8F0; }' +
+            '.vk-live-top { display: flex; align-items: center; justify-content: space-between; gap: 1em; padding-bottom: 0.8em; }' +
+            '.vk-live-title { font-size: 1.45em; font-weight: 700; color: #FFFFFF; }' +
+            '.vk-live-meta { font-size: 0.9em; color: #94A3B8; font-variant-numeric: tabular-nums; }' +
+            '.vk-live-stage { flex: 1; min-height: 0; position: relative; background: #080B10; border: 1px solid #1F2A3C; border-radius: 0.55em; overflow: hidden; display: flex; align-items: center; justify-content: center; }' +
+            '.vk-live-img { width: 100%; height: 100%; object-fit: contain; display: none; background: #000; }' +
+            '.vk-live-diag { max-width: 44em; padding: 1.8em 2em; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 0.8em; }' +
+            '.vk-live-diag-title { font-size: 1.25em; font-weight: 700; color: #FFFFFF; }' +
+            '.vk-live-diag-text { font-size: 0.95em; color: #94A3B8; line-height: 1.5; }' +
+            '.vk-live-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 0.65em; padding-top: 1em; }';
 
         var style = document.createElement('style');
         style.id = 'vektor-cctv-styles';
@@ -1236,21 +1789,28 @@
                 });
             }
 
-            addField('Порты (HTTP / RTSP)', dev.httpPort + ' / ' + dev.rtspPort, function () {
-                openModalInput({ title: 'RTSP порт (обычно 554)', value: String(dev.rtspPort), free: true, nosave: true }, function (v) {
+            addField('HTTP-порт (для фотопотока / MJPEG)', String(dev.httpPort), function () {
+                openModalInput({ title: 'HTTP порт Hikvision (обычно 80 или 8080)', value: String(dev.httpPort), free: true, nosave: true }, function (v) {
+                    var p = parseInt(v, 10);
+                    if (p > 0 && p <= 65535) dev.httpPort = p;
+                }, renderModal);
+            });
+
+            addField('RTSP-порт (для плеера RTSP)', String(dev.rtspPort), function () {
+                openModalInput({ title: 'RTSP порт Hikvision (обычно 554)', value: String(dev.rtspPort), free: true, nosave: true }, function (v) {
                     var p = parseInt(v, 10);
                     if (p > 0 && p <= 65535) dev.rtspPort = p;
                 }, renderModal);
             });
 
-            if (shouldUseBridge()) {
-                var probeBtn = $('<div class="vk-tv-row selector"><div class="vk-tv-row-main"><div class="vk-tv-row-title">Автоопределить модель и каналы (ISAPI)</div><div class="vk-tv-row-sub">Проверить логин/пароль и получить имена камер с Hikvision</div></div><div class="vk-tv-row-right">Проверить</div></div>');
-                probeBtn.on('hover:enter', function () {
-                    if (!isValidPrivateIp(dev.ip)) {
-                        notify('Введите корректный локальный IP (192.168.x.x / 10.x.x.x)');
-                        return;
-                    }
-                    notify('Опрос Hikvision ISAPI ' + dev.ip + '...');
+            var probeBtn = $('<div class="vk-tv-row selector"><div class="vk-tv-row-main"><div class="vk-tv-row-title">Проверить пароль и автоопределить каналы (ISAPI)</div><div class="vk-tv-row-sub">Опросить Hikvision напрямую (HTTP Digest) или через шлюз</div></div><div class="vk-tv-row-right">Проверить</div></div>');
+            probeBtn.on('hover:enter', function () {
+                if (!isValidPrivateIp(dev.ip)) {
+                    notify('Введите корректный локальный IP (192.168.x.x / 10.x.x.x)');
+                    return;
+                }
+                notify('Опрос Hikvision ISAPI ' + dev.ip + '...');
+                if (shouldUseBridge()) {
                     httpJson('POST', getBridgeUrl() + '/api/lampa/hikvision/inspect', {
                         ip: dev.ip,
                         httpPort: dev.httpPort,
@@ -1278,11 +1838,26 @@
                     }, function (err) {
                         notify('Ошибка проверки: ' + err);
                     });
-                });
-                wrap.append(probeBtn);
-            }
+                } else {
+                    inspectHikvisionDirect(dev, function (info) {
+                        if (info && info.ok) {
+                            dev.model = info.model || dev.model;
+                            if (info.deviceName) dev.name = info.deviceName;
+                            dev.channelCount = info.channelCount || dev.channelCount;
+                            dev.deviceKind = dev.channelCount > 1 ? 'dvr' : 'camera';
+                            if (info.channelNames && info.channelNames.length) dev.channelNames = info.channelNames;
+                            notify('Подключено: ' + dev.model + ' (' + dev.channelCount + ' кан.)');
+                            Lampa.Modal.close();
+                            renderModal();
+                        } else {
+                            notify('Проверка ISAPI: ' + (info && info.error ? info.error : 'нет ответа (можно сохранить и открыть камеру)'));
+                        }
+                    });
+                }
+            });
+            wrap.append(probeBtn);
 
-            var saveRow = $('<div class="vk-tv-row selector" style="background:#2563EB;border-color:#3B82F6;"><div class="vk-tv-row-main"><div class="vk-tv-row-title">Сохранить устройство</div></div><div class="vk-tv-row-right">Готово</div></div>');
+            var saveRow = $('<div class="vk-tv-row selector" style="background:#2563EB;border-color:#3B82F6;"><div class="vk-tv-row-main"><div class="vk-tv-row-title">Сохранить и открыть камеры</div></div><div class="vk-tv-row-right">Готово</div></div>');
             saveRow.on('hover:enter', function () {
                 if (!isValidPrivateIp(dev.ip)) {
                     notify('Укажите корректный локальный IP-адрес');
@@ -1291,7 +1866,7 @@
                 upsertLocalDevice(dev);
                 Lampa.Modal.close();
                 notify('Сохранено: ' + dev.name);
-                if (onSaved) onSaved(dev);
+                if (onSaved) onSaved(dev, 'saved');
             });
             wrap.append(saveRow);
 
@@ -1301,7 +1876,7 @@
                     removeLocalDevice(dev.id);
                     Lampa.Modal.close();
                     notify('Устройство удалено');
-                    if (onSaved) onSaved(null);
+                    if (onSaved) onSaved(null, 'deleted');
                 });
                 wrap.append(delRow);
             }
@@ -1320,6 +1895,405 @@
         renderModal();
     }
 
+    function navigateToCamerasHome() {
+        runtimeState.devicesDirty = true;
+        if (runtimeState.homeActiveCount > 0 && window.Lampa && Lampa.Activity && typeof Lampa.Activity.backward === 'function') {
+            Lampa.Activity.backward();
+            return;
+        }
+        openHomeScreen();
+    }
+
+    // -------------------------------------------------------------------------
+    // Component 0: Fullscreen Direct Live Viewer (LG WebOS / Tizen / Browser)
+    // -------------------------------------------------------------------------
+
+    function VektorLiveComponent(object) {
+        var root = $('<div class="vk-live-wrap"></div>');
+        var cameras = (runtimeState.activeLiveCameras && runtimeState.activeLiveCameras.length)
+            ? runtimeState.activeLiveCameras
+            : getAllCameras();
+        var currentIndex = 0;
+        var targetKey = (object && object.camKey) || runtimeState.activeLiveCamKey || '';
+        for (var ci = 0; ci < cameras.length; ci++) {
+            if (cameras[ci].key === targetKey) {
+                currentIndex = ci;
+                break;
+            }
+        }
+        var quality = getDefaultQuality();
+        var streamMode = 'auto'; // 'auto' | 'mjpeg' | 'snapshot'
+        var destroyed = false;
+        var runningToken = 0;
+        var nextFrameTimer = null;
+        var activeBlobUrl = '';
+        var frameCount = 0;
+        var fpsWindowStart = Date.now();
+        var currentFps = 0;
+        var lastLatencyMs = 0;
+        var activeProtocolLabel = 'Подключение...';
+
+        function revokeBlob() {
+            if (activeBlobUrl && window.URL && typeof window.URL.revokeObjectURL === 'function') {
+                try { window.URL.revokeObjectURL(activeBlobUrl); } catch (e) {}
+            }
+            activeBlobUrl = '';
+        }
+
+        function stopStream() {
+            runningToken += 1;
+            if (nextFrameTimer) {
+                clearTimeout(nextFrameTimer);
+                nextFrameTimer = null;
+            }
+            var imgEl = root.find('.vk-live-img')[0];
+            if (imgEl) {
+                imgEl.onload = null;
+                imgEl.onerror = null;
+                imgEl.src = '';
+            }
+            revokeBlob();
+        }
+
+        function getCurrentCam() {
+            if (!cameras.length) return null;
+            if (currentIndex < 0) currentIndex = cameras.length - 1;
+            if (currentIndex >= cameras.length) currentIndex = 0;
+            return cameras[currentIndex];
+        }
+
+        function updateHeaderMeta(cam) {
+            var qLbl = quality === 'main' ? 'HD' : 'SD';
+            var fpsText = currentFps > 0 ? (' · ' + currentFps.toFixed(1) + ' к/с') : '';
+            var latText = lastLatencyMs > 0 ? (' · ' + lastLatencyMs + ' мс') : '';
+            root.find('.vk-live-title').text(cam.name + ' · CH ' + pad2(cam.channelNumber));
+            root.find('.vk-live-meta').text(
+                cam.ip + ':' + (cam.httpPort || 80) + ' · ' + qLbl + ' · ' + activeProtocolLabel + fpsText + latText
+            );
+        }
+
+        function showDiag(title, text, showEditHint) {
+            var diag = root.find('.vk-live-diag');
+            root.find('.vk-live-img').hide();
+            diag.find('.vk-live-diag-title').text(title);
+            diag.find('.vk-live-diag-text').text(text);
+            diag.show();
+            if (showEditHint) {
+                root.find('#vk-live-edit-btn').show();
+            }
+        }
+
+        function startMjpegDirect(cam, myToken, onFail) {
+            var urls = [
+                buildHikvisionMjpegUrl(cam, quality, true),
+                buildHikvisionMjpegUrl(cam, quality, false)
+            ];
+            var img = root.find('.vk-live-img')[0];
+            if (!img) return;
+
+            function tryIdx(i) {
+                if (destroyed || myToken !== runningToken) return;
+                if (i >= urls.length) {
+                    if (onFail) onFail();
+                    return;
+                }
+                var settled = false;
+                var timer = setTimeout(function () {
+                    if (settled || destroyed || myToken !== runningToken) return;
+                    settled = true;
+                    img.onload = null;
+                    img.onerror = null;
+                    tryIdx(i + 1);
+                }, 4000);
+
+                img.onload = function () {
+                    if (destroyed || myToken !== runningToken) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    activeProtocolLabel = 'MJPEG поток';
+                    root.find('.vk-live-diag').hide();
+                    img.style.display = 'block';
+                    updateHeaderMeta(cam);
+                };
+                img.onerror = function () {
+                    if (settled || destroyed || myToken !== runningToken) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    tryIdx(i + 1);
+                };
+                img.src = urls[i];
+            }
+            tryIdx(0);
+        }
+
+        function startSnapshotLoop(cam, myToken) {
+            var failStreak = 0;
+
+            function pullNext() {
+                if (destroyed || myToken !== runningToken) return;
+                var t0 = Date.now();
+                fetchDirectCameraFrame(cam, quality, 4200, function (res) {
+                    if (destroyed || myToken !== runningToken) return;
+                    if (res && res.ok && res.url) {
+                        failStreak = 0;
+                        lastLatencyMs = Date.now() - t0;
+                        activeProtocolLabel = res.mode || 'Фотопоток';
+                        var img = root.find('.vk-live-img')[0];
+                        if (!img) {
+                            if (res.isBlob && window.URL) try { window.URL.revokeObjectURL(res.url); } catch (e) {}
+                            return;
+                        }
+                        var preload = new Image();
+                        preload.onload = function () {
+                            if (destroyed || myToken !== runningToken) {
+                                if (res.isBlob && window.URL) try { window.URL.revokeObjectURL(res.url); } catch (e2) {}
+                                return;
+                            }
+                            var oldBlob = activeBlobUrl;
+                            activeBlobUrl = res.isBlob ? res.url : '';
+                            img.src = res.url;
+                            img.style.display = 'block';
+                            root.find('.vk-live-diag').hide();
+                            if (oldBlob && oldBlob !== activeBlobUrl && window.URL && typeof window.URL.revokeObjectURL === 'function') {
+                                try { window.URL.revokeObjectURL(oldBlob); } catch (e3) {}
+                            }
+                            frameCount += 1;
+                            var elapsed = (Date.now() - fpsWindowStart) / 1000;
+                            if (elapsed >= 2.0) {
+                                currentFps = frameCount / elapsed;
+                                frameCount = 0;
+                                fpsWindowStart = Date.now();
+                            }
+                            updateHeaderMeta(cam);
+                            var delay = Math.max(90, Math.min(450, Math.round(lastLatencyMs * 0.25)));
+                            nextFrameTimer = setTimeout(pullNext, delay);
+                        };
+                        preload.onerror = function () {
+                            if (res.isBlob && window.URL) try { window.URL.revokeObjectURL(res.url); } catch (e4) {}
+                            nextFrameTimer = setTimeout(pullNext, 800);
+                        };
+                        preload.src = res.url;
+                        return;
+                    }
+
+                    failStreak += 1;
+                    if (res && res.authFailed) {
+                        activeProtocolLabel = 'Ошибка 401';
+                        updateHeaderMeta(cam);
+                        showDiag(
+                            'Неверный логин или пароль Hikvision (HTTP 401)',
+                            'Регистратор ' + cam.ip + ':' + (cam.httpPort || 80) + ' отклонил учётные данные (' + (cam.username || 'admin') + '). Нажмите «Настроить DVR» ниже и проверьте пароль.',
+                            true
+                        );
+                        return;
+                    }
+
+                    if (failStreak === 1 && streamMode === 'auto') {
+                        activeProtocolLabel = 'Пробуем MJPEG...';
+                        updateHeaderMeta(cam);
+                        startMjpegDirect(cam, myToken, function () {
+                            if (destroyed || myToken !== runningToken) return;
+                            activeProtocolLabel = 'Нет прямого HTTP';
+                            updateHeaderMeta(cam);
+                            var hintMsg = (res && res.corsBlocked)
+                                ? ('Браузер LG WebOS блокирует прямой HTTP-запрос с авторизацией к ' + cam.ip + ':' + (cam.httpPort || 80) + ' (CORS / Digest). Решение на выбор: 1) в веб-настройках Hikvision включите ISAPI и «digest/basic» (Система → Безопасность → Проверка подлинности); 2) либо запустите Vektor NVR на ПК в той же сети — плагин сам найдёт шлюз и покажет плавное видео HLS.')
+                                : ('Регистратор ' + cam.ip + ':' + (cam.httpPort || 80) + ' не отвечает по HTTP (' + ((res && res.error) || 'таймаут') + '). Проверьте IP, HTTP-порт (80/8080) и что телевизор в той же Wi-Fi сети.');
+                            showDiag('Нет изображения в прямом режиме LG WebOS', hintMsg, true);
+                        });
+                        return;
+                    }
+
+                    if (failStreak >= 2) {
+                        activeProtocolLabel = 'Нет связи';
+                        updateHeaderMeta(cam);
+                        showDiag(
+                            'Не удалось загрузить кадр с ' + cam.ip,
+                            ((res && res.error) || 'Нет ответа регистратора') + '. Проверьте пароль, HTTP-порт или нажмите «Повторить».',
+                            true
+                        );
+                        return;
+                    }
+
+                    nextFrameTimer = setTimeout(pullNext, 1000);
+                });
+            }
+
+            pullNext();
+        }
+
+        function startCurrentCamera() {
+            stopStream();
+            var cam = getCurrentCam();
+            if (!cam) return;
+            runtimeState.activeLiveCamKey = cam.key;
+            var myToken = runningToken;
+            frameCount = 0;
+            fpsWindowStart = Date.now();
+            currentFps = 0;
+            lastLatencyMs = 0;
+            activeProtocolLabel = streamMode === 'mjpeg' ? 'MJPEG...' : 'Загрузка кадра...';
+            updateHeaderMeta(cam);
+            showDiag('Подключение к ' + cam.name + '...', 'Запрос канала CH ' + pad2(cam.channelNumber) + ' с ' + cam.ip + ':' + (cam.httpPort || 80) + '...', false);
+
+            if (streamMode === 'mjpeg') {
+                startMjpegDirect(cam, myToken, function () {
+                    if (destroyed || myToken !== runningToken) return;
+                    showDiag(
+                        'MJPEG поток недоступен на этом канале',
+                        'Попробуйте переключить режим на «Авто (Фотопоток)» или выберите поток SD — у большинства Hikvision MJPEG/JPEG быстрее работает на доп. потоке (SD).',
+                        true
+                    );
+                });
+            } else {
+                startSnapshotLoop(cam, myToken);
+            }
+        }
+
+        function renderViewer() {
+            root.empty();
+            var cam = getCurrentCam();
+            if (!cam) {
+                root.append('<div class="vk-tv-empty"><h2>Камера не найдена</h2></div>');
+                return;
+            }
+
+            root.append(
+                '<div class="vk-live-top">' +
+                    '<div class="vk-live-title">' + escHtml(cam.name) + '</div>' +
+                    '<div class="vk-live-meta">Подключение...</div>' +
+                '</div>' +
+                '<div class="vk-live-stage">' +
+                    '<img class="vk-live-img" alt="' + escHtml(cam.name) + '" />' +
+                    '<div class="vk-live-diag">' +
+                        '<div class="vk-live-diag-title">Подключение...</div>' +
+                        '<div class="vk-live-diag-text"></div>' +
+                    '</div>' +
+                '</div>' +
+                '<div class="vk-live-bar"></div>'
+            );
+
+            var bar = root.find('.vk-live-bar');
+
+            if (cameras.length > 1) {
+                var btnPrev = $('<div class="vk-tv-btn selector"><span>◀ Пред.</span></div>');
+                btnPrev.on('hover:enter', function () {
+                    currentIndex = (currentIndex - 1 + cameras.length) % cameras.length;
+                    startCurrentCamera();
+                });
+                bar.append(btnPrev);
+
+                var btnNext = $('<div class="vk-tv-btn selector"><span>След. ▶</span></div>');
+                btnNext.on('hover:enter', function () {
+                    currentIndex = (currentIndex + 1) % cameras.length;
+                    startCurrentCamera();
+                });
+                bar.append(btnNext);
+            }
+
+            var btnQual = $('<div class="vk-tv-btn vk-active selector"><span>Поток: ' + (quality === 'main' ? 'HD' : 'SD') + '</span></div>');
+            btnQual.on('hover:enter', function () {
+                quality = quality === 'main' ? 'sub' : 'main';
+                setPref(KEYS.QUALITY, quality);
+                btnQual.find('span').text('Поток: ' + (quality === 'main' ? 'HD' : 'SD'));
+                startCurrentCamera();
+            });
+            bar.append(btnQual);
+
+            var modeLbl = streamMode === 'auto' ? 'Авто (Фото+MJPEG)' : (streamMode === 'mjpeg' ? 'MJPEG' : 'Фотопоток');
+            var btnMode = $('<div class="vk-tv-btn selector"><span>Режим: ' + modeLbl + '</span></div>');
+            btnMode.on('hover:enter', function () {
+                streamMode = streamMode === 'auto' ? 'mjpeg' : (streamMode === 'mjpeg' ? 'snapshot' : 'auto');
+                var nextLbl = streamMode === 'auto' ? 'Авто (Фото+MJPEG)' : (streamMode === 'mjpeg' ? 'MJPEG' : 'Фотопоток');
+                btnMode.find('span').text('Режим: ' + nextLbl);
+                startCurrentCamera();
+            });
+            bar.append(btnMode);
+
+            var btnRetry = $('<div class="vk-tv-btn selector"><span>Обновить</span></div>');
+            btnRetry.on('hover:enter', function () { startCurrentCamera(); });
+            bar.append(btnRetry);
+
+            var btnArch = $('<div class="vk-tv-btn selector"><span>Архив</span></div>');
+            btnArch.on('hover:enter', function () {
+                var activeCam = getCurrentCam();
+                if (!activeCam) return;
+                stopStream();
+                runtimeState.lastArchiveCamKey = activeCam.key;
+                Lampa.Activity.push({ url: '', title: 'Архив Hikvision', component: 'vektor_cctv_archive', page: 1 });
+            });
+            bar.append(btnArch);
+
+            var btnRtsp = $('<div class="vk-tv-btn selector"><span>RTSP-плеер</span></div>');
+            btnRtsp.on('hover:enter', function () {
+                var activeCam = getCurrentCam();
+                if (!activeCam) return;
+                stopStream();
+                launchDirectRtspPlayer(activeCam, cameras);
+            });
+            bar.append(btnRtsp);
+
+            var btnEdit = $('<div class="vk-tv-btn selector" id="vk-live-edit-btn"><span>Настроить DVR</span></div>');
+            btnEdit.on('hover:enter', function () {
+                var activeCam = getCurrentCam();
+                if (!activeCam) return;
+                var existing = findLocalDeviceByIp(activeCam.ip);
+                if (!existing) {
+                    notify('Устройство синхронизировано с сервера Vektor NVR');
+                    return;
+                }
+                stopStream();
+                openDeviceWizard(existing, function () {
+                    cameras = getAllCameras();
+                    startCurrentCamera();
+                    bindLiveCtrl();
+                });
+            });
+            bar.append(btnEdit);
+
+            var btnBack = $('<div class="vk-tv-btn vk-danger selector"><span>Назад</span></div>');
+            btnBack.on('hover:enter', function () {
+                Lampa.Activity.backward();
+            });
+            bar.append(btnBack);
+        }
+
+        function bindLiveCtrl() {
+            Lampa.Controller.add('content', {
+                toggle: function () {
+                    Lampa.Controller.collectionSet(root);
+                    Lampa.Controller.collectionFocus(false, root);
+                },
+                left: function () { if (navCanMove('left')) navMove('left'); },
+                right: function () { if (navCanMove('right')) navMove('right'); },
+                up: function () { if (navCanMove('up')) navMove('up'); },
+                down: function () { if (navCanMove('down')) navMove('down'); },
+                back: function () { Lampa.Activity.backward(); }
+            });
+            Lampa.Controller.toggle('content');
+        }
+
+        this.create = function () {
+            renderViewer();
+            this.activity.toggle();
+            startCurrentCamera();
+            return this.render();
+        };
+        this.start = function () {
+            bindLiveCtrl();
+            if (!destroyed && !activeBlobUrl) {
+                startCurrentCamera();
+            }
+        };
+        this.pause = function () { stopStream(); };
+        this.stop = function () { stopStream(); };
+        this.render = function () { return root; };
+        this.destroy = function () {
+            destroyed = true;
+            stopStream();
+            root.remove();
+        };
+    }
+
     // -------------------------------------------------------------------------
     // Component 1: Home / Cameras Grid (vektor_cctv_home)
     // -------------------------------------------------------------------------
@@ -1327,46 +2301,137 @@
     function VektorHomeComponent() {
         var scroll = new Lampa.Scroll({ mask: true, over: true, step: 250 });
         var html = $('<div class="vk-tv-root"></div>');
+        var tvScroll = createTvScrollHelper(scroll, html);
         var refreshTimer = null;
         var lastFocused = null;
+        var lastCameras = [];
+        var tileBlobs = {};
+        var snapshotQueueBusy = false;
+        var snapshotGen = 0;
         var destroyed = false;
 
+        function revokeTileBlobs() {
+            if (!window.URL || typeof window.URL.revokeObjectURL !== 'function') {
+                tileBlobs = {};
+                return;
+            }
+            for (var k in tileBlobs) {
+                if (tileBlobs.hasOwnProperty(k) && tileBlobs[k]) {
+                    try { window.URL.revokeObjectURL(tileBlobs[k]); } catch (e) {}
+                }
+            }
+            tileBlobs = {};
+        }
+
         function clearRefreshTimer() {
+            snapshotGen += 1;
+            snapshotQueueBusy = false;
             if (refreshTimer) {
                 clearTrackedInterval(refreshTimer);
                 refreshTimer = null;
             }
         }
 
-        function refreshSnapshots(cameras) {
-            if (destroyed || !shouldUseBridge()) return;
-            for (var i = 0; i < cameras.length; i++) {
-                (function (cam) {
-                    getSnapshotUrlForCamera(cam, 'sub', function (snapUrl) {
-                        if (destroyed || !snapUrl) return;
-                        var imgEl = html.find('img[data-cam-key="' + cam.key.replace(/"/g, '') + '"]');
-                        if (!imgEl.length) return;
-                        var probe = new Image();
-                        probe.onload = function () {
-                            if (destroyed) return;
-                            imgEl.attr('src', snapUrl).show();
-                            imgEl.siblings('.vk-tv-thumb-placeholder').hide();
-                        };
-                        probe.src = snapUrl;
-                    });
-                })(cameras[i]);
+        function applyTileImage(camKey, imgUrl, isBlob) {
+            if (destroyed || !imgUrl) {
+                if (isBlob && imgUrl && window.URL && typeof window.URL.revokeObjectURL === 'function') {
+                    try { window.URL.revokeObjectURL(imgUrl); } catch (e0) {}
+                }
+                return;
             }
+            var safeKey = String(camKey || '').replace(/"/g, '');
+            var imgEl = html.find('img[data-cam-key="' + safeKey + '"]');
+            if (!imgEl.length) {
+                if (isBlob && window.URL && typeof window.URL.revokeObjectURL === 'function') {
+                    try { window.URL.revokeObjectURL(imgUrl); } catch (e1) {}
+                }
+                return;
+            }
+            var prevBlob = tileBlobs[camKey];
+            if (isBlob) tileBlobs[camKey] = imgUrl;
+            else delete tileBlobs[camKey];
+            imgEl.attr('src', imgUrl).show();
+            imgEl.siblings('.vk-tv-thumb-placeholder').hide();
+            if (prevBlob && prevBlob !== imgUrl && window.URL && typeof window.URL.revokeObjectURL === 'function') {
+                setTimeout(function () {
+                    try { window.URL.revokeObjectURL(prevBlob); } catch (e2) {}
+                }, 250);
+            }
+        }
+
+        function refreshSnapshots(cameras) {
+            if (destroyed || !cameras || !cameras.length) return;
+            if (shouldUseBridge()) {
+                for (var i = 0; i < cameras.length; i++) {
+                    (function (cam) {
+                        getSnapshotUrlForCamera(cam, 'sub', function (snapUrl) {
+                            if (destroyed || !snapUrl) return;
+                            var probe = new Image();
+                            probe.onload = function () {
+                                if (destroyed) return;
+                                applyTileImage(cam.key, snapUrl, false);
+                            };
+                            probe.src = snapUrl;
+                        });
+                    })(cameras[i]);
+                }
+                return;
+            }
+
+            // Direct mode without PC: fetch Hikvision ISAPI JPEG snapshots sequentially so the DVR is not flooded
+            if (snapshotQueueBusy) return;
+            snapshotQueueBusy = true;
+            var myGen = snapshotGen;
+            var idx = 0;
+
+            function nextCam() {
+                if (destroyed || myGen !== snapshotGen || idx >= cameras.length) {
+                    snapshotQueueBusy = false;
+                    return;
+                }
+                var cam = cameras[idx];
+                idx += 1;
+                fetchDirectCameraFrame(cam, 'sub', 3200, function (res) {
+                    if (destroyed || myGen !== snapshotGen) {
+                        if (res && res.isBlob && res.url && window.URL && typeof window.URL.revokeObjectURL === 'function') {
+                            try { window.URL.revokeObjectURL(res.url); } catch (e) {}
+                        }
+                        snapshotQueueBusy = false;
+                        return;
+                    }
+                    if (res && res.ok && res.url) {
+                        applyTileImage(cam.key, res.url, Boolean(res.isBlob));
+                    }
+                    setTimeout(nextCam, 120);
+                });
+            }
+            nextCam();
+        }
+
+        function startSnapshotLoop(cameras) {
+            clearRefreshTimer();
+            var intervalSec = getPreviewIntervalSec();
+            if (!cameras || !cameras.length || intervalSec <= 0) return;
+            refreshSnapshots(cameras);
+            var periodMs = shouldUseBridge()
+                ? Math.max(2000, intervalSec * 1000)
+                : Math.max(4000, intervalSec * 1000);
+            refreshTimer = trackInterval(setInterval(function () {
+                refreshSnapshots(cameras);
+            }, periodMs));
         }
 
         function renderContent() {
             clearRefreshTimer();
+            revokeTileBlobs();
             html.empty();
 
             var cameras = getAllCameras();
+            lastCameras = cameras;
             var cols = getGridCols();
             var modeLabel = shouldUseBridge()
                 ? ('Шлюз Vektor NVR активен · ' + (runtimeState.bridgeFfmpeg ? 'HLS готов' : 'Без FFmpeg'))
-                : (getConnectionMode() === 'direct' ? 'Прямой режим RTSP (без ПК)' : 'Автономный режим (шлюз не в сети)');
+                : (getConnectionMode() === 'direct' ? 'Прямой режим (без ПК · Фотопоток/MJPEG)' : 'Прямой режим (шлюз не в сети)');
 
             var header = $(
                 '<div class="vk-tv-header">' +
@@ -1381,33 +2446,39 @@
             var toolbar = header.find('.vk-tv-toolbar');
 
             var btnMulti = $('<div class="vk-tv-btn selector">' + ICON_GRID + '<span>Мультиэкран</span></div>');
+            tvScroll.bindFocus(btnMulti, true, function (e) { lastFocused = e.target; });
             btnMulti.on('hover:enter', function () {
                 Lampa.Activity.push({ url: '', title: 'Мультиэкран', component: 'vektor_cctv_multi', page: 1 });
             });
             toolbar.append(btnMulti);
 
             var btnArchive = $('<div class="vk-tv-btn selector">' + ICON_ARCHIVE + '<span>Архив Hikvision</span></div>');
+            tvScroll.bindFocus(btnArchive, true, function (e) { lastFocused = e.target; });
             btnArchive.on('hover:enter', function () {
                 Lampa.Activity.push({ url: '', title: 'Архив Hikvision', component: 'vektor_cctv_archive', page: 1 });
             });
             toolbar.append(btnArchive);
 
             var btnDevices = $('<div class="vk-tv-btn selector">' + ICON_SCAN + '<span>Сканер и DVR</span></div>');
+            tvScroll.bindFocus(btnDevices, true, function (e) { lastFocused = e.target; });
             btnDevices.on('hover:enter', function () {
                 Lampa.Activity.push({ url: '', title: 'Устройства и сканер сети', component: 'vektor_cctv_devices', page: 1 });
             });
             toolbar.append(btnDevices);
 
             var btnGrid = $('<div class="vk-tv-btn selector"><span>Сетка ' + cols + '×</span></div>');
+            tvScroll.bindFocus(btnGrid, true, function (e) { lastFocused = e.target; });
             btnGrid.on('hover:enter', function () {
                 var nextCols = cols === 2 ? 3 : (cols === 3 ? 4 : 2);
                 setPref(KEYS.GRID_COLS, String(nextCols));
+                lastFocused = null;
                 renderContent();
                 bindController();
             });
             toolbar.append(btnGrid);
 
             var btnSettings = $('<div class="vk-tv-btn selector">' + ICON_SETTINGS + '<span>Настройки</span></div>');
+            tvScroll.bindFocus(btnSettings, true, function (e) { lastFocused = e.target; });
             btnSettings.on('hover:enter', function () {
                 openQuickSettingsModal(function () {
                     checkBridgeHealth(true, function () {
@@ -1432,18 +2503,22 @@
                 );
                 var actions = emptyBox.find('.vk-tv-empty-actions');
                 var addBtn = $('<div class="vk-tv-btn vk-primary selector">' + ICON_SCAN + '<span>Сканировать сеть / Добавить DVR</span></div>');
+                tvScroll.bindFocus(addBtn, true);
                 addBtn.on('hover:enter', function () {
                     Lampa.Activity.push({ url: '', title: 'Устройства и сканер сети', component: 'vektor_cctv_devices', page: 1 });
                 });
                 var manualBtn = $('<div class="vk-tv-btn selector"><span>Добавить вручную по IP</span></div>');
+                tvScroll.bindFocus(manualBtn, true);
                 manualBtn.on('hover:enter', function () {
                     openDeviceWizard(null, function () {
+                        lastFocused = null;
                         renderContent();
                         bindController();
                     });
                 });
                 actions.append(addBtn).append(manualBtn);
                 html.append(emptyBox);
+                tvScroll.scrollToTop();
                 return;
             }
 
@@ -1475,9 +2550,8 @@
                         '</div>'
                     );
 
-                    card.on('hover:focus', function (e) {
+                    tvScroll.bindFocus(card, false, function (e) {
                         lastFocused = e.target;
-                        safeScrollUpdate(scroll, card);
                     });
 
                     card.on('hover:enter', function () {
@@ -1498,13 +2572,24 @@
 
             html.append(grid);
 
-            var intervalSec = getPreviewIntervalSec();
-            if (shouldUseBridge() && intervalSec > 0) {
-                refreshSnapshots(cameras);
-                refreshTimer = trackInterval(setInterval(function () {
-                    refreshSnapshots(cameras);
-                }, Math.max(2000, intervalSec * 1000)));
+            if (cameras.length > 6) {
+                var backTopWrap = $('<div class="vk-tv-backtop-wrap"></div>');
+                var backTopBtn = $('<div class="vk-tv-btn selector"><span>▲ Наверх к меню</span></div>');
+                tvScroll.bindFocus(backTopBtn, false);
+                backTopBtn.on('hover:enter', function () {
+                    tvScroll.scrollToTop();
+                    lastFocused = null;
+                    Lampa.Controller.collectionFocus(false, scroll.render());
+                });
+                backTopWrap.append(backTopBtn);
+                html.append(backTopWrap);
             }
+
+            setTimeout(function () {
+                if (!destroyed) tvScroll.syncBar(lastFocused);
+            }, 60);
+
+            startSnapshotLoop(cameras);
         }
 
         function bindController() {
@@ -1522,7 +2607,10 @@
                 },
                 up: function () {
                     if (navCanMove('up')) navMove('up');
-                    else Lampa.Controller.toggle('head');
+                    else {
+                        tvScroll.scrollToTop();
+                        Lampa.Controller.toggle('head');
+                    }
                 },
                 down: function () {
                     if (navCanMove('down')) navMove('down');
@@ -1536,10 +2624,13 @@
 
         this.create = function () {
             var self = this;
+            runtimeState.homeActiveCount += 1;
             this.activity.loader(true);
             scroll.append(html);
+            tvScroll.initMinus();
             checkBridgeHealth(true, function () {
                 if (destroyed) return;
+                runtimeState.devicesDirty = false;
                 renderContent();
                 self.activity.loader(false);
                 self.activity.toggle();
@@ -1547,13 +2638,26 @@
             return this.render();
         };
 
-        this.start = function () { bindController(); };
+        this.start = function () {
+            if (runtimeState.devicesDirty) {
+                runtimeState.devicesDirty = false;
+                lastFocused = null;
+                tvScroll.scrollToTop();
+                renderContent();
+            } else if (!refreshTimer && lastCameras.length > 0) {
+                startSnapshotLoop(lastCameras);
+            }
+            bindController();
+        };
         this.pause = function () { clearRefreshTimer(); };
         this.stop = function () { clearRefreshTimer(); };
         this.render = function () { return scroll.render(); };
         this.destroy = function () {
             destroyed = true;
+            runtimeState.homeActiveCount = Math.max(0, runtimeState.homeActiveCount - 1);
             clearRefreshTimer();
+            revokeTileBlobs();
+            tvScroll.destroy();
             scroll.destroy();
             html.remove();
         };
@@ -1618,40 +2722,126 @@
     function VektorMultiComponent() {
         var scroll = new Lampa.Scroll({ mask: true, over: true, step: 250 });
         var html = $('<div class="vk-tv-root"></div>');
+        var tvScroll = createTvScrollHelper(scroll, html);
         var layoutCount = 4;
         var pageIndex = 0;
         var tickTimer = null;
+        var tileBlobs = {};
+        var multiBusy = false;
+        var multiGen = 0;
+        var lastSlice = [];
         var destroyed = false;
 
+        function revokeTileBlobs() {
+            if (!window.URL || typeof window.URL.revokeObjectURL !== 'function') {
+                tileBlobs = {};
+                return;
+            }
+            for (var k in tileBlobs) {
+                if (tileBlobs.hasOwnProperty(k) && tileBlobs[k]) {
+                    try { window.URL.revokeObjectURL(tileBlobs[k]); } catch (e) {}
+                }
+            }
+            tileBlobs = {};
+        }
+
         function stopTick() {
+            multiGen += 1;
+            multiBusy = false;
             if (tickTimer) {
                 clearTrackedInterval(tickTimer);
                 tickTimer = null;
             }
         }
 
-        function refreshPageFrames(slice) {
-            if (destroyed || !shouldUseBridge()) return;
-            for (var i = 0; i < slice.length; i++) {
-                (function (cam) {
-                    getSnapshotUrlForCamera(cam, 'sub', function (snapUrl) {
-                        if (destroyed || !snapUrl) return;
-                        var imgEl = html.find('img[data-multi-key="' + cam.key.replace(/"/g, '') + '"]');
-                        if (!imgEl.length) return;
-                        var probe = new Image();
-                        probe.onload = function () {
-                            if (destroyed) return;
-                            imgEl.attr('src', snapUrl).show();
-                            imgEl.siblings('.vk-tv-thumb-placeholder').hide();
-                        };
-                        probe.src = snapUrl;
-                    });
-                })(slice[i]);
+        function applyMultiImage(camKey, imgUrl, isBlob) {
+            if (destroyed || !imgUrl) {
+                if (isBlob && imgUrl && window.URL && typeof window.URL.revokeObjectURL === 'function') {
+                    try { window.URL.revokeObjectURL(imgUrl); } catch (e0) {}
+                }
+                return;
             }
+            var safeKey = String(camKey || '').replace(/"/g, '');
+            var imgEl = html.find('img[data-multi-key="' + safeKey + '"]');
+            if (!imgEl.length) {
+                if (isBlob && window.URL && typeof window.URL.revokeObjectURL === 'function') {
+                    try { window.URL.revokeObjectURL(imgUrl); } catch (e1) {}
+                }
+                return;
+            }
+            var prevBlob = tileBlobs[camKey];
+            if (isBlob) tileBlobs[camKey] = imgUrl;
+            else delete tileBlobs[camKey];
+            imgEl.attr('src', imgUrl).show();
+            imgEl.siblings('.vk-tv-thumb-placeholder').hide();
+            if (prevBlob && prevBlob !== imgUrl && window.URL && typeof window.URL.revokeObjectURL === 'function') {
+                setTimeout(function () {
+                    try { window.URL.revokeObjectURL(prevBlob); } catch (e2) {}
+                }, 250);
+            }
+        }
+
+        function refreshPageFrames(slice) {
+            if (destroyed || !slice || !slice.length) return;
+            if (shouldUseBridge()) {
+                for (var i = 0; i < slice.length; i++) {
+                    (function (cam) {
+                        getSnapshotUrlForCamera(cam, 'sub', function (snapUrl) {
+                            if (destroyed || !snapUrl) return;
+                            var probe = new Image();
+                            probe.onload = function () {
+                                if (destroyed) return;
+                                applyMultiImage(cam.key, snapUrl, false);
+                            };
+                            probe.src = snapUrl;
+                        });
+                    })(slice[i]);
+                }
+                return;
+            }
+
+            if (multiBusy) return;
+            multiBusy = true;
+            var myGen = multiGen;
+            var idx = 0;
+
+            function nextCell() {
+                if (destroyed || myGen !== multiGen || idx >= slice.length) {
+                    multiBusy = false;
+                    return;
+                }
+                var cam = slice[idx];
+                idx += 1;
+                fetchDirectCameraFrame(cam, 'sub', 2800, function (res) {
+                    if (destroyed || myGen !== multiGen) {
+                        if (res && res.isBlob && res.url && window.URL && typeof window.URL.revokeObjectURL === 'function') {
+                            try { window.URL.revokeObjectURL(res.url); } catch (e) {}
+                        }
+                        multiBusy = false;
+                        return;
+                    }
+                    if (res && res.ok && res.url) {
+                        applyMultiImage(cam.key, res.url, Boolean(res.isBlob));
+                    }
+                    setTimeout(nextCell, 90);
+                });
+            }
+            nextCell();
+        }
+
+        function startTick(slice) {
+            stopTick();
+            if (!slice || !slice.length) return;
+            refreshPageFrames(slice);
+            var intervalMs = shouldUseBridge() ? 1400 : 2500;
+            tickTimer = trackInterval(setInterval(function () {
+                refreshPageFrames(slice);
+            }, intervalMs));
         }
 
         function renderMulti() {
             stopTick();
+            revokeTileBlobs();
             html.empty();
             var cameras = getAllCameras();
             var totalPages = Math.max(1, Math.ceil(cameras.length / layoutCount));
@@ -1659,12 +2849,13 @@
 
             var start = pageIndex * layoutCount;
             var slice = cameras.slice(start, start + layoutCount);
+            lastSlice = slice;
 
             var header = $(
                 '<div class="vk-tv-header">' +
                     '<div class="vk-tv-title-group">' +
                         '<div class="vk-tv-title">Мультиэкран · ' + (layoutCount === 4 ? '2×2' : '3×2') + '</div>' +
-                        '<div class="vk-tv-subtitle">Страница ' + (pageIndex + 1) + ' из ' + totalPages + ' · Нажмите OK на камере для полноэкранного HD</div>' +
+                        '<div class="vk-tv-subtitle">Страница ' + (pageIndex + 1) + ' из ' + totalPages + ' · Нажмите OK на камере для полноэкранного просмотра</div>' +
                     '</div>' +
                     '<div class="vk-tv-toolbar"></div>' +
                 '</div>'
@@ -1672,15 +2863,18 @@
             var tb = header.find('.vk-tv-toolbar');
 
             var b4 = $('<div class="vk-tv-btn selector ' + (layoutCount === 4 ? 'vk-active' : '') + '"><span>4 камеры (2×2)</span></div>');
+            tvScroll.bindFocus(b4, true);
             b4.on('hover:enter', function () { layoutCount = 4; pageIndex = 0; renderMulti(); bindCtrl(); });
             tb.append(b4);
 
             var b6 = $('<div class="vk-tv-btn selector ' + (layoutCount === 6 ? 'vk-active' : '') + '"><span>6 камер (3×2)</span></div>');
+            tvScroll.bindFocus(b6, true);
             b6.on('hover:enter', function () { layoutCount = 6; pageIndex = 0; renderMulti(); bindCtrl(); });
             tb.append(b6);
 
             if (totalPages > 1) {
                 var bNext = $('<div class="vk-tv-btn selector"><span>Следующие каналы</span></div>');
+                tvScroll.bindFocus(bNext, true);
                 bNext.on('hover:enter', function () { pageIndex = (pageIndex + 1) % totalPages; renderMulti(); bindCtrl(); });
                 tb.append(bNext);
             }
@@ -1688,7 +2882,7 @@
             html.append(header);
 
             if (!shouldUseBridge()) {
-                html.append('<div class="vk-tv-notice">Для живого обновления кадров в мультиэкране подключите локальный шлюз Vektor NVR. В прямом режиме выберите любую плитку для мгновенного открытия RTSP на весь экран.</div>');
+                html.append('<div class="vk-tv-notice">Прямой режим (без ПК): кадры обновляются напрямую с Hikvision. Нажмите OK на любой плитке для полноэкранного живого просмотра.</div>');
             }
 
             var grid = $('<div class="vk-tv-multi-grid"></div>');
@@ -1709,6 +2903,7 @@
                             '</div>' +
                         '</div>'
                     );
+                    tvScroll.bindFocus(card, false);
                     card.on('hover:enter', function () {
                         playLiveCamera(cam, cameras);
                     });
@@ -1718,13 +2913,8 @@
             }
 
             html.append(grid);
-
-            if (shouldUseBridge() && slice.length > 0) {
-                refreshPageFrames(slice);
-                tickTimer = trackInterval(setInterval(function () {
-                    refreshPageFrames(slice);
-                }, 1400));
-            }
+            setTimeout(function () { if (!destroyed) tvScroll.syncBar(null); }, 60);
+            startTick(slice);
         }
 
         function bindCtrl() {
@@ -1735,7 +2925,13 @@
                 },
                 left: function () { if (navCanMove('left')) navMove('left'); else Lampa.Controller.toggle('menu'); },
                 right: function () { if (navCanMove('right')) navMove('right'); },
-                up: function () { if (navCanMove('up')) navMove('up'); else Lampa.Controller.toggle('head'); },
+                up: function () {
+                    if (navCanMove('up')) navMove('up');
+                    else {
+                        tvScroll.scrollToTop();
+                        Lampa.Controller.toggle('head');
+                    }
+                },
                 down: function () { if (navCanMove('down')) navMove('down'); },
                 back: function () { Lampa.Activity.backward(); }
             });
@@ -1744,15 +2940,26 @@
 
         this.create = function () {
             scroll.append(html);
+            tvScroll.initMinus();
             renderMulti();
             this.activity.toggle();
             return this.render();
         };
-        this.start = function () { bindCtrl(); };
+        this.start = function () {
+            if (!tickTimer && lastSlice.length > 0) startTick(lastSlice);
+            bindCtrl();
+        };
         this.pause = function () { stopTick(); };
         this.stop = function () { stopTick(); };
         this.render = function () { return scroll.render(); };
-        this.destroy = function () { destroyed = true; stopTick(); scroll.destroy(); html.remove(); };
+        this.destroy = function () {
+            destroyed = true;
+            stopTick();
+            revokeTileBlobs();
+            tvScroll.destroy();
+            scroll.destroy();
+            html.remove();
+        };
     }
 
     // -------------------------------------------------------------------------
@@ -1762,6 +2969,7 @@
     function VektorArchiveComponent() {
         var scroll = new Lampa.Scroll({ mask: true, over: true, step: 250 });
         var html = $('<div class="vk-tv-root"></div>');
+        var tvScroll = createTvScrollHelper(scroll, html);
         var cameras = [];
         var selectedCam = null;
         var selectedDate = runtimeState.lastArchiveDate || formatLocalDateYmd(new Date());
@@ -1939,18 +3147,22 @@
             var tb = header.find('.vk-tv-toolbar');
 
             var btnCam = $('<div class="vk-tv-btn vk-primary selector"><span>Камера: ' + escHtml(selectedCam ? selectedCam.name : 'Нет') + '</span></div>');
+            tvScroll.bindFocus(btnCam, true);
             btnCam.on('hover:enter', openCameraPicker);
             tb.append(btnCam);
 
             var btnDate = $('<div class="vk-tv-btn selector"><span>Дата: ' + escHtml(formatDisplayDate(selectedDate)) + '</span></div>');
+            tvScroll.bindFocus(btnDate, true);
             btnDate.on('hover:enter', openDatePicker);
             tb.append(btnDate);
 
             var btnJump = $('<div class="vk-tv-btn selector"><span>Перейти к ЧЧ:ММ</span></div>');
+            tvScroll.bindFocus(btnJump, true);
             btnJump.on('hover:enter', openTimeJumpPrompt);
             tb.append(btnJump);
 
             var btnRefresh = $('<div class="vk-tv-btn selector"><span>Обновить</span></div>');
+            tvScroll.bindFocus(btnRefresh, true);
             btnRefresh.on('hover:enter', loadSegments);
             tb.append(btnRefresh);
 
@@ -1958,6 +3170,7 @@
 
             if (!selectedCam) {
                 html.append('<div class="vk-tv-empty"><h2>Нет доступных камер</h2><p>Добавьте регистратор Hikvision в разделе «Сканер и DVR», чтобы просматривать записи с его диска.</p></div>');
+                tvScroll.scrollToTop();
                 return;
             }
 
@@ -1970,6 +3183,7 @@
             for (var fi = 0; fi < filters.length; fi++) {
                 (function (f) {
                     var fb = $('<div class="vk-tv-btn selector ' + (filterType === f.id ? 'vk-active' : '') + '"><span>' + escHtml(f.label) + '</span></div>');
+                    tvScroll.bindFocus(fb, true);
                     fb.on('hover:enter', function () { filterType = f.id; renderArchive(); bindCtrl(); });
                     filterRow.append(fb);
                 })(filters[fi]);
@@ -2008,11 +3222,13 @@
                 html.append('<div class="vk-tv-section-label">Быстрый запуск записи с регистратора по часам (прямой трек Hikvision)</div>');
                 var hourList = $('<div class="vk-tv-list"></div>');
                 var dParts = selectedDate.split('-');
+                var hourCount = 0;
                 for (var hr = 23; hr >= 0; hr--) {
                     (function (h) {
                         var hStart = new Date(parseInt(dParts[0], 10), parseInt(dParts[1], 10) - 1, parseInt(dParts[2], 10), h, 0, 0);
                         var hEnd = new Date(hStart.getTime() + 3600000);
                         if (hStart.getTime() > Date.now()) return;
+                        hourCount += 1;
                         var hRow = $(
                             '<div class="vk-tv-row selector">' +
                                 '<div class="vk-tv-row-main">' +
@@ -2022,6 +3238,7 @@
                                 '<div class="vk-tv-row-right">Воспроизвести</div>' +
                             '</div>'
                         );
+                        tvScroll.bindFocus(hRow, false);
                         hRow.on('hover:enter', function () {
                             playHikvisionArchiveSegment(selectedCam, {
                                 id: 'hr-' + h,
@@ -2037,11 +3254,24 @@
                     })(hr);
                 }
                 html.append(hourList);
+                if (hourCount > 6) {
+                    var hTopWrap = $('<div class="vk-tv-backtop-wrap"></div>');
+                    var hTopBtn = $('<div class="vk-tv-btn selector"><span>▲ Наверх к меню</span></div>');
+                    tvScroll.bindFocus(hTopBtn, false);
+                    hTopBtn.on('hover:enter', function () {
+                        tvScroll.scrollToTop();
+                        Lampa.Controller.collectionFocus(false, scroll.render());
+                    });
+                    hTopWrap.append(hTopBtn);
+                    html.append(hTopWrap);
+                }
+                setTimeout(function () { if (!destroyed) tvScroll.syncBar(null); }, 60);
                 return;
             }
 
             if (filtered.length === 0) {
                 html.append('<div class="vk-tv-empty"><h2>Записей за выбранную дату не найдено</h2><p>На жёстком диске регистратора Hikvision нет отрезков по каналу ' + escHtml(pad2(selectedCam.channelNumber)) + ' за ' + escHtml(formatDisplayDate(selectedDate)) + '. Выберите другую дату или нажмите «Перейти к ЧЧ:ММ».</p></div>');
+                setTimeout(function () { if (!destroyed) tvScroll.syncBar(null); }, 60);
                 return;
             }
 
@@ -2065,7 +3295,7 @@
                             '<div class="vk-tv-row-right">' + ICON_PLAY + '</div>' +
                         '</div>'
                     );
-                    row.on('hover:focus', function () { safeScrollUpdate(scroll, row); });
+                    tvScroll.bindFocus(row, false);
                     row.on('hover:enter', function () {
                         playHikvisionArchiveSegment(selectedCam, segItem, filtered);
                     });
@@ -2073,6 +3303,19 @@
                 })(displayList[si]);
             }
             html.append(listEl);
+
+            if (displayList.length > 6) {
+                var aTopWrap = $('<div class="vk-tv-backtop-wrap"></div>');
+                var aTopBtn = $('<div class="vk-tv-btn selector"><span>▲ Наверх к меню</span></div>');
+                tvScroll.bindFocus(aTopBtn, false);
+                aTopBtn.on('hover:enter', function () {
+                    tvScroll.scrollToTop();
+                    Lampa.Controller.collectionFocus(false, scroll.render());
+                });
+                aTopWrap.append(aTopBtn);
+                html.append(aTopWrap);
+            }
+            setTimeout(function () { if (!destroyed) tvScroll.syncBar(null); }, 60);
         }
 
         function bindCtrl() {
@@ -2083,7 +3326,13 @@
                 },
                 left: function () { if (navCanMove('left')) navMove('left'); else Lampa.Controller.toggle('menu'); },
                 right: function () { if (navCanMove('right')) navMove('right'); },
-                up: function () { if (navCanMove('up')) navMove('up'); else Lampa.Controller.toggle('head'); },
+                up: function () {
+                    if (navCanMove('up')) navMove('up');
+                    else {
+                        tvScroll.scrollToTop();
+                        Lampa.Controller.toggle('head');
+                    }
+                },
                 down: function () { if (navCanMove('down')) navMove('down'); },
                 back: function () { Lampa.Activity.backward(); }
             });
@@ -2094,6 +3343,7 @@
             var self = this;
             this.activity.loader(true);
             scroll.append(html);
+            tvScroll.initMinus();
             checkBridgeHealth(false, function () {
                 if (destroyed) return;
                 cameras = getAllCameras();
@@ -2116,7 +3366,7 @@
         };
         this.start = function () { bindCtrl(); };
         this.render = function () { return scroll.render(); };
-        this.destroy = function () { destroyed = true; scroll.destroy(); html.remove(); };
+        this.destroy = function () { destroyed = true; tvScroll.destroy(); scroll.destroy(); html.remove(); };
     }
 
     // -------------------------------------------------------------------------
@@ -2126,6 +3376,7 @@
     function VektorDevicesComponent() {
         var scroll = new Lampa.Scroll({ mask: true, over: true, step: 250 });
         var html = $('<div class="vk-tv-root"></div>');
+        var tvScroll = createTvScrollHelper(scroll, html);
         var scanning = false;
         var scanProgressText = '';
         var discovered = [];
@@ -2273,16 +3524,26 @@
             var tb = header.find('.vk-tv-toolbar');
 
             var btnScan = $('<div class="vk-tv-btn ' + (scanning ? 'vk-danger' : 'vk-primary') + ' selector">' + ICON_SCAN + '<span>' + (scanning ? 'Стоп' : 'Сканировать сеть') + '</span></div>');
+            tvScroll.bindFocus(btnScan, true);
             btnScan.on('hover:enter', function () { startScan(''); });
             tb.append(btnScan);
 
             var btnAddDvr = $('<div class="vk-tv-btn selector"><span>+ Добавить DVR / IP-камеру</span></div>');
+            tvScroll.bindFocus(btnAddDvr, true);
             btnAddDvr.on('hover:enter', function () {
-                openDeviceWizard(null, function () { renderDevices(); bindCtrl(); });
+                openDeviceWizard(null, function (savedDev, action) {
+                    if (action === 'saved') {
+                        navigateToCamerasHome();
+                        return;
+                    }
+                    renderDevices();
+                    bindCtrl();
+                });
             });
             tb.append(btnAddDvr);
 
             var btnSubnet = $('<div class="vk-tv-btn selector"><span>Подсеть: ' + escHtml(activeSubnet) + '.x</span></div>');
+            tvScroll.bindFocus(btnSubnet, true);
             btnSubnet.on('hover:enter', function () {
                 Lampa.Input.edit({
                     title: 'Префикс подсети (например 192.168.1, 192.168.0 или 192.168.100)',
@@ -2294,10 +3555,10 @@
                     if (/^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(clean)) {
                         setPref(KEYS.SCAN_SUBNET, clean);
                         renderDevices();
-                        bindCtrl();
                     } else if (clean) {
                         notify('Введите первые 3 числа IP, например 192.168.0');
                     }
+                    bindCtrl();
                 });
             });
             tb.append(btnSubnet);
@@ -2310,6 +3571,7 @@
             for (var pi = 0; pi < quickPresets.length; pi++) {
                 (function (pfx) {
                     var pb = $('<div class="vk-tv-btn selector ' + (activeSubnet === pfx ? 'vk-active' : '') + '"><span>Скан ' + escHtml(pfx) + '.x</span></div>');
+                    tvScroll.bindFocus(pb, true);
                     pb.on('hover:enter', function () {
                         if (scanning) stopScan();
                         startScan(pfx);
@@ -2329,18 +3591,28 @@
                 for (var di = 0; di < discovered.length; di++) {
                     (function (item) {
                         var isBridge = Boolean(item.isVektorBridge);
+                        var existingDev = isBridge ? null : findLocalDeviceByIp(item.ip);
+                        var rowStyle = isBridge
+                            ? 'border-color:#2563EB;background:#13203A;'
+                            : (existingDev ? 'border-color:#22C55E;background:#11261B;' : '');
+                        var rightHtml = isBridge
+                            ? 'Подключить шлюз'
+                            : (existingDev ? '<span class="vk-tv-status-ok">Подключено ✓</span>' : 'Подключить');
+                        var subText = isBridge
+                            ? ('Шлюз Vektor NVR · камер на сервере: ' + (item.cameraCount || 0) + ' · HLS и архив Hikvision')
+                            : (existingDev
+                                ? ('Уже подключено (' + existingDev.name + ', ' + (existingDev.channelCount || 4) + ' кан.) · Нажмите OK для настройки')
+                                : ((item.discoveryMethod || 'LAN') + (item.mac ? ' · MAC ' + item.mac : '') + ' · Каналов: ' + (item.defaultChannels || 8)));
                         var row = $(
-                            '<div class="vk-tv-row selector" style="' + (isBridge ? 'border-color:#2563EB;background:#13203A;' : '') + '">' +
+                            '<div class="vk-tv-row selector" style="' + rowStyle + '">' +
                                 '<div class="vk-tv-row-main">' +
                                     '<div class="vk-tv-row-title">' + escHtml(item.ip + ' · ' + (item.manufacturer || 'Устройство') + ' ' + (item.model || '')) + '</div>' +
-                                    '<div class="vk-tv-row-sub">' + escHtml(isBridge
-                                        ? ('Шлюз Vektor NVR · камер на сервере: ' + (item.cameraCount || 0) + ' · HLS и архив Hikvision')
-                                        : ((item.discoveryMethod || 'LAN') + (item.mac ? ' · MAC ' + item.mac : '') + ' · Каналов: ' + (item.defaultChannels || 8))) + '</div>' +
+                                    '<div class="vk-tv-row-sub">' + escHtml(subText) + '</div>' +
                                 '</div>' +
-                                '<div class="vk-tv-row-right">' + (isBridge ? 'Подключить шлюз' : 'Подключить') + '</div>' +
+                                '<div class="vk-tv-row-right">' + rightHtml + '</div>' +
                             '</div>'
                         );
-                        row.on('hover:focus', function () { safeScrollUpdate(scroll, row); });
+                        tvScroll.bindFocus(row, false);
                         row.on('hover:enter', function () {
                             if (isBridge && item.bridgeUrl) {
                                 setPref(KEYS.BRIDGE, item.bridgeUrl);
@@ -2348,12 +3620,17 @@
                                 notify('Подключение к Vektor NVR (' + item.bridgeUrl + ')...');
                                 checkBridgeHealth(true, function (ok) {
                                     notify(ok ? 'Шлюз Vektor NVR подключён!' : 'Не удалось подключиться к шлюзу');
-                                    renderDevices();
-                                    bindCtrl();
+                                    if (ok) {
+                                        runtimeState.devicesDirty = true;
+                                        navigateToCamerasHome();
+                                    } else {
+                                        renderDevices();
+                                        bindCtrl();
+                                    }
                                 });
                                 return;
                             }
-                            openDeviceWizard({
+                            var targetDev = existingDev || {
                                 id: 'dev-' + Date.now(),
                                 name: (item.manufacturer && item.manufacturer !== 'Локальное устройство' ? item.manufacturer : 'Hikvision') + ' (' + item.ip + ')',
                                 deviceKind: item.deviceKind === 'camera' ? 'camera' : 'dvr',
@@ -2365,7 +3642,12 @@
                                 channelCount: item.defaultChannels || 8,
                                 model: item.model || 'Hikvision',
                                 channelNames: []
-                            }, function () {
+                            };
+                            openDeviceWizard(targetDev, function (savedDev, action) {
+                                if (action === 'saved') {
+                                    navigateToCamerasHome();
+                                    return;
+                                }
                                 renderDevices();
                                 bindCtrl();
                             });
@@ -2387,14 +3669,21 @@
                             '<div class="vk-tv-row selector">' +
                                 '<div class="vk-tv-row-main">' +
                                     '<div class="vk-tv-row-title">' + escHtml(d.name) + '</div>' +
-                                    '<div class="vk-tv-row-sub">' + escHtml(d.ip + ':' + (d.rtspPort || 554) + ' · ' + (d.deviceKind === 'dvr' ? ('DVR/NVR · ' + (d.channelCount || 4) + ' кан.') : 'IP-камера') + ' · Логин: ' + (d.username || 'admin')) + '</div>' +
+                                    '<div class="vk-tv-row-sub">' + escHtml(d.ip + ' · HTTP :' + (d.httpPort || 80) + ' / RTSP :' + (d.rtspPort || 554) + ' · ' + (d.deviceKind === 'dvr' ? ('DVR/NVR · ' + (d.channelCount || 4) + ' кан.') : 'IP-камера') + ' · Логин: ' + (d.username || 'admin')) + '</div>' +
                                 '</div>' +
                                 '<div class="vk-tv-row-right">Настроить</div>' +
                             '</div>'
                         );
-                        row.on('hover:focus', function () { safeScrollUpdate(scroll, row); });
+                        tvScroll.bindFocus(row, false);
                         row.on('hover:enter', function () {
-                            openDeviceWizard(d, function () { renderDevices(); bindCtrl(); });
+                            openDeviceWizard(d, function (savedDev, action) {
+                                if (action === 'saved') {
+                                    navigateToCamerasHome();
+                                    return;
+                                }
+                                renderDevices();
+                                bindCtrl();
+                            });
                         });
                         savedList.append(row);
                     })(localDevs[si]);
@@ -2406,6 +3695,19 @@
                 html.append('<div class="vk-tv-section-label">Камеры, синхронизированные с сервера Vektor NVR (' + runtimeState.bridgeCameras.length + ')</div>');
                 html.append('<div class="vk-tv-notice">Дополнительно загружено ' + runtimeState.bridgeCameras.length + ' камер из программы Vektor NVR по адресу ' + escHtml(getBridgeUrl()) + '.</div>');
             }
+
+            if (discovered.length + localDevs.length > 6) {
+                var dTopWrap = $('<div class="vk-tv-backtop-wrap"></div>');
+                var dTopBtn = $('<div class="vk-tv-btn selector"><span>▲ Наверх к меню</span></div>');
+                tvScroll.bindFocus(dTopBtn, false);
+                dTopBtn.on('hover:enter', function () {
+                    tvScroll.scrollToTop();
+                    Lampa.Controller.collectionFocus(false, scroll.render());
+                });
+                dTopWrap.append(dTopBtn);
+                html.append(dTopWrap);
+            }
+            setTimeout(function () { if (!destroyed) tvScroll.syncBar(null); }, 60);
         }
 
         function bindCtrl() {
@@ -2416,7 +3718,13 @@
                 },
                 left: function () { if (navCanMove('left')) navMove('left'); else Lampa.Controller.toggle('menu'); },
                 right: function () { if (navCanMove('right')) navMove('right'); },
-                up: function () { if (navCanMove('up')) navMove('up'); else Lampa.Controller.toggle('head'); },
+                up: function () {
+                    if (navCanMove('up')) navMove('up');
+                    else {
+                        tvScroll.scrollToTop();
+                        Lampa.Controller.toggle('head');
+                    }
+                },
                 down: function () { if (navCanMove('down')) navMove('down'); },
                 back: function () { Lampa.Activity.backward(); }
             });
@@ -2425,6 +3733,7 @@
 
         this.create = function () {
             scroll.append(html);
+            tvScroll.initMinus();
             renderDevices();
             this.activity.toggle();
             return this.render();
@@ -2434,6 +3743,7 @@
         this.destroy = function () {
             destroyed = true;
             if (cancelDirectScan) cancelDirectScan();
+            tvScroll.destroy();
             scroll.destroy();
             html.remove();
         };
@@ -2447,9 +3757,9 @@
         function render() {
             var wrap = $('<div class="vk-tv-list"></div>');
             var mode = getConnectionMode();
-            var modeName = mode === 'auto' ? 'Авто (Шлюз + Прямой)' : (mode === 'bridge' ? 'Через шлюз Vektor NVR' : 'Напрямую к Hikvision (RTSP)');
+            var modeName = mode === 'auto' ? 'Авто (Шлюз + Прямой)' : (mode === 'bridge' ? 'Через шлюз Vektor NVR' : 'Напрямую к Hikvision (без ПК)');
             var pMode = getPlayerMode();
-            var pModeName = pMode === 'auto' ? 'Авто (HLS при шлюзе)' : (pMode === 'hls' ? 'Встроенный HLS-плеер' : 'Прямой RTSP (внешний плеер)');
+            var pModeName = pMode === 'auto' ? 'Авто (Фотопоток/MJPEG или HLS)' : (pMode === 'hls' ? 'Встроенный HLS-плеер' : 'Прямой RTSP (внешний плеер)');
 
             function addRow(title, sub, val, fn) {
                 var r = $(
@@ -2462,7 +3772,7 @@
                 wrap.append(r);
             }
 
-            addRow('Режим подключения', 'Для Smart TV (Tizen/WebOS) и браузера рекомендуется Авто/Шлюз', modeName, function () {
+            addRow('Режим подключения', 'Авто работает напрямую с Hikvision (WebOS/Tizen) или через шлюз Vektor NVR', modeName, function () {
                 var next = mode === 'auto' ? 'direct' : (mode === 'direct' ? 'bridge' : 'auto');
                 setPref(KEYS.MODE, next);
                 Lampa.Modal.close();
@@ -2481,7 +3791,7 @@
                 render();
             });
 
-            addRow('Режим видеоплеера', 'HLS для встроенного плеера или RTSP для VLC/ExoPlayer', pModeName, function () {
+            addRow('Режим видеоплеера', 'Авто: прямой просмотр для LG WebOS/Smart TV (или HLS со шлюзом); RTSP для VLC', pModeName, function () {
                 var nextP = pMode === 'auto' ? 'hls' : (pMode === 'hls' ? 'rtsp' : 'auto');
                 setPref(KEYS.PLAYER_MODE, nextP);
                 Lampa.Modal.close();
@@ -2564,14 +3874,14 @@
                     type: 'select',
                     values: {
                         auto: 'Авто (Шлюз + Прямой)',
-                        direct: 'Напрямую к Hikvision (RTSP)',
+                        direct: 'Напрямую к Hikvision (без ПК)',
                         bridge: 'Только шлюз Vektor NVR (HLS)'
                     },
                     default: 'auto'
                 },
                 field: {
                     name: 'Режим подключения',
-                    description: 'Авто использует локальный шлюз Vektor NVR для Smart TV/браузера или прямой RTSP'
+                    description: 'Авто показывает камеры напрямую на LG WebOS/Smart TV (фотопоток/MJPEG) или через шлюз Vektor NVR'
                 }
             });
 
@@ -2599,7 +3909,7 @@
                 },
                 field: {
                     name: 'Качество видео по умолчанию',
-                    description: 'Можно также переключать прямо во время просмотра в плеере Lampa'
+                    description: 'Можно также переключать прямо во время просмотра'
                 }
             });
 
@@ -2608,12 +3918,12 @@
                 param: {
                     name: KEYS.PLAYER_MODE,
                     type: 'select',
-                    values: { auto: 'Авто', hls: 'Встроенный HLS-плеер', rtsp: 'Прямой RTSP (внешний плеер)' },
+                    values: { auto: 'Авто (Фотопоток/MJPEG или HLS)', hls: 'Встроенный HLS-плеер', rtsp: 'Прямой RTSP (внешний плеер)' },
                     default: 'auto'
                 },
                 field: {
                     name: 'Способ воспроизведения',
-                    description: 'Для Tizen/WebOS/браузера используйте Авто или HLS; для VLC на Android TV можно выбрать RTSP'
+                    description: 'Для LG WebOS/Tizen используйте Авто; для VLC на Android TV можно выбрать RTSP'
                 }
             });
 
@@ -2779,6 +4089,7 @@
         }
 
         Lampa.Component.add('vektor_cctv_home', VektorHomeComponent);
+        Lampa.Component.add('vektor_cctv_live', VektorLiveComponent);
         Lampa.Component.add('vektor_cctv_multi', VektorMultiComponent);
         Lampa.Component.add('vektor_cctv_archive', VektorArchiveComponent);
         Lampa.Component.add('vektor_cctv_devices', VektorDevicesComponent);
