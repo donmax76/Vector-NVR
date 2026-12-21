@@ -537,12 +537,16 @@ export async function searchHikvisionRecordings(params: {
 // On-Demand Read-Only HLS Remuxer for Lampa TV (Zero Permanent Recording!)
 // ---------------------------------------------------------------------------
 
+export type LampaHlsProcessingMode = 'hd169' | 'original';
+
 interface HlsSession {
   token: string;
   kind: 'live' | 'playback';
   label: string;
   rtspUrl: string;
   maskedUrl: string;
+  quality: 'main' | 'sub';
+  processing: LampaHlsProcessingMode;
   dir: string;
   createdAt: number;
   lastTouchAt: number;
@@ -556,8 +560,15 @@ export const LAMPA_HLS_TMP_DIR = path.resolve(os.tmpdir(), 'vektor-lampa-hls');
 const TOKEN_REGEX = /^[a-f0-9]{24,64}$/;
 const SEG_REGEX = /^seg_\d{1,6}\.ts$/;
 
+interface CachedRtspSnap {
+  buffer: Buffer;
+  at: number;
+}
+
 export class LampaHlsManager {
   private sessions = new Map<string, HlsSession>();
+  private snapCache = new Map<string, CachedRtspSnap>();
+  private snapInFlight = new Map<string, Promise<Buffer | null>>();
   private ffmpegResolver: () => { bin: string; available: boolean };
   private cleanupTimer: NodeJS.Timeout | null = null;
 
@@ -581,7 +592,9 @@ export class LampaHlsManager {
     kind: 'live' | 'playback';
     label: string;
     rtspUrl: string;
-  }): { token: string; playlistPath: string; maskedUrl: string } {
+    quality?: 'main' | 'sub';
+    processing?: LampaHlsProcessingMode;
+  }): { token: string; playlistPath: string; maskedUrl: string; processing: LampaHlsProcessingMode } {
     // Limit concurrent TV streams to 8 to protect DVR & PC
     if (this.sessions.size >= 8) {
       let oldestKey: string | null = null;
@@ -602,6 +615,10 @@ export class LampaHlsManager {
     }
     fs.mkdirSync(dir, { recursive: true });
 
+    const quality: 'main' | 'sub' = params.quality === 'sub' ? 'sub' : 'main';
+    const processing: LampaHlsProcessingMode =
+      params.processing === 'original' ? 'original' : 'hd169';
+
     const maskedUrl = maskCredentialsInText(params.rtspUrl);
     const session: HlsSession = {
       token,
@@ -609,6 +626,8 @@ export class LampaHlsManager {
       label: params.label,
       rtspUrl: params.rtspUrl,
       maskedUrl,
+      quality,
+      processing,
       dir,
       createdAt: Date.now(),
       lastTouchAt: Date.now(),
@@ -623,10 +642,11 @@ export class LampaHlsManager {
       token,
       playlistPath: `/api/lampa/hls/${token}/index.m3u8`,
       maskedUrl,
+      processing,
     };
   }
 
-  private startFfmpeg(session: HlsSession, transcodeVideo = false): { ok: boolean; error?: string } {
+  private startFfmpeg(session: HlsSession, forceTranscode = false): { ok: boolean; error?: string } {
     const ff = this.ffmpegResolver();
     if (!ff.available) {
       session.lastError = 'FFmpeg не найден на сервере Vektor NVR';
@@ -646,9 +666,47 @@ export class LampaHlsManager {
     const segPattern = path.resolve(session.dir, 'seg_%05d.ts');
 
     const isLive = session.kind === 'live';
-    const videoArgs = transcodeVideo
-      ? ['-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-pix_fmt', 'yuv420p', '-g', '30']
-      : ['-c:v', 'copy'];
+    const shouldTranscode = forceTranscode || session.processing === 'hd169';
+
+    let videoArgs: string[];
+    if (shouldTranscode) {
+      // Real yadif deinterlace + 16:9 square-pixel Lanczos upscale + subtle sharpening for LG TV
+      const vfFilter =
+        session.quality === 'sub'
+          ? 'yadif=0:-1:0,scale=960:540:flags=lanczos,setsar=1,unsharp=3:3:0.35:3:3:0.0'
+          : 'yadif=0:-1:0,scale=1920:1080:flags=lanczos,setsar=1,unsharp=3:3:0.5:3:3:0.0';
+      const bitrateArgs =
+        session.quality === 'sub'
+          ? ['-b:v', '1200k', '-maxrate', '1600k', '-bufsize', '2400k']
+          : ['-b:v', '4000k', '-maxrate', '5200k', '-bufsize', '8000k'];
+
+      videoArgs = [
+        '-vf',
+        vfFilter,
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-tune',
+        'zerolatency',
+        '-profile:v',
+        'high',
+        '-level',
+        '4.1',
+        '-pix_fmt',
+        'yuv420p',
+        ...bitrateArgs,
+        '-g',
+        '50',
+        '-keyint_min',
+        '25',
+        '-sc_threshold',
+        '0',
+      ];
+    } else {
+      // Zero-CPU original stream copy with 16:9 display aspect ratio hint for 960x1080 1080p-Lite
+      videoArgs = ['-c:v', 'copy', '-aspect', '16:9'];
+    }
 
     // Drop audio on copy-first pass to prevent G.711 pcm_mulaw mux failures in MPEG-TS on Hikvision DVRs
     const args: string[] = [
@@ -657,9 +715,13 @@ export class LampaHlsManager {
       'warning',
       '-rtsp_transport',
       'tcp',
+      '-rw_timeout',
+      '15000000',
       '-fflags',
       isLive ? '+genpts+nobuffer+discardcorrupt' : '+genpts+discardcorrupt',
-      ...(isLive ? ['-flags', 'low_delay', '-analyzeduration', '1800000', '-probesize', '1800000'] : ['-analyzeduration', '3000000', '-probesize', '3000000']),
+      ...(isLive
+        ? ['-flags', 'low_delay', '-analyzeduration', '2500000', '-probesize', '2500000']
+        : ['-analyzeduration', '3500000', '-probesize', '3500000']),
       '-i',
       session.rtspUrl,
       '-map',
@@ -689,7 +751,7 @@ export class LampaHlsManager {
     session.proc = proc;
 
     nvrLog.info('FFMPEG', `Lampa TV HLS (${session.kind}) запущен: ${session.label}`, {
-      detail: `${session.maskedUrl}${transcodeVideo ? ' [transcode]' : ' [copy]'}`,
+      detail: `${session.maskedUrl} [${shouldTranscode ? (session.quality === 'sub' ? 'SD 16:9 deint' : 'HD 16:9 deint') : 'original copy'}]`,
     });
 
     proc.stderr?.on('data', (chunk: Buffer) => {
@@ -709,7 +771,7 @@ export class LampaHlsManager {
       if (
         code !== 0 &&
         !hasPlaylist &&
-        !transcodeVideo &&
+        !shouldTranscode &&
         !session.fallbackTranscode &&
         this.sessions.has(session.token) &&
         !/401|unauthorized|404|not found|refused/i.test(session.lastError)
@@ -720,6 +782,119 @@ export class LampaHlsManager {
     });
 
     return { ok: true };
+  }
+
+  async captureRtspJpeg(params: {
+    cacheKey: string;
+    rtspUrl: string;
+    quality: 'main' | 'sub';
+    deinterlace169?: boolean;
+    timeoutMs?: number;
+  }): Promise<Buffer | null> {
+    const ff = this.ffmpegResolver();
+    if (!ff.available) return null;
+
+    const now = Date.now();
+    const cached = this.snapCache.get(params.cacheKey);
+    if (cached && now - cached.at < 2500) {
+      return cached.buffer;
+    }
+
+    const existingPromise = this.snapInFlight.get(params.cacheKey);
+    if (existingPromise) {
+      return existingPromise;
+    }
+
+    const promise = new Promise<Buffer | null>((resolve) => {
+      const vf =
+        params.deinterlace169 === false
+          ? 'scale=iw:ih'
+          : params.quality === 'sub'
+          ? 'yadif=0:-1:0,scale=960:540:flags=lanczos,setsar=1,unsharp=3:3:0.35:3:3:0.0'
+          : 'yadif=0:-1:0,scale=1920:1080:flags=lanczos,setsar=1,unsharp=3:3:0.45:3:3:0.0';
+
+      const args = [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-rtsp_transport',
+        'tcp',
+        '-rw_timeout',
+        '6000000',
+        '-analyzeduration',
+        '1500000',
+        '-probesize',
+        '1500000',
+        '-i',
+        params.rtspUrl,
+        '-frames:v',
+        '1',
+        '-an',
+        '-vf',
+        vf,
+        '-q:v',
+        params.quality === 'sub' ? '5' : '3',
+        '-f',
+        'image2pipe',
+        '-vcodec',
+        'mjpeg',
+        'pipe:1',
+      ];
+
+      const proc = spawn(ff.bin, args, {
+        stdio: ['ignore', 'pipe', 'ignore'],
+        shell: false,
+        windowsHide: true,
+      });
+
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      let settled = false;
+
+      const finish = (buf: Buffer | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (buf && buf.length > 512 && buf[0] === 0xff && buf[1] === 0xd8) {
+          this.snapCache.set(params.cacheKey, { buffer: buf, at: Date.now() });
+          if (this.snapCache.size > 64) {
+            const first = this.snapCache.keys().next().value;
+            if (first) this.snapCache.delete(first);
+          }
+          resolve(buf);
+        } else {
+          resolve(null);
+        }
+      };
+
+      const timer = setTimeout(() => {
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        finish(null);
+      }, params.timeoutMs || 5500);
+
+      proc.stdout?.on('data', (chunk: Buffer) => {
+        totalBytes += chunk.length;
+        if (totalBytes <= 4 * 1024 * 1024) {
+          chunks.push(chunk);
+        }
+      });
+
+      proc.on('error', () => finish(null));
+      proc.on('close', () => {
+        finish(chunks.length > 0 ? Buffer.concat(chunks) : null);
+      });
+    });
+
+    this.snapInFlight.set(params.cacheKey, promise);
+    try {
+      return await promise;
+    } finally {
+      this.snapInFlight.delete(params.cacheKey);
+    }
   }
 
   async getPlaylist(token: string): Promise<{ ok: boolean; content?: string; status: number; error?: string }> {
@@ -740,7 +915,7 @@ export class LampaHlsManager {
     }
 
     const playlistFile = path.resolve(session.dir, 'index.m3u8');
-    const deadline = Date.now() + 9500;
+    const deadline = Date.now() + 12_500;
 
     while (Date.now() < deadline) {
       if (fs.existsSync(playlistFile)) {
@@ -776,7 +951,7 @@ export class LampaHlsManager {
     return {
       ok: false,
       status: 502,
-      error: session.lastError || 'Не удалось получить видеопоток с Hikvision DVR за 9 сек',
+      error: session.lastError || 'Не удалось получить видеопоток с Hikvision DVR за 12 сек',
     };
   }
 

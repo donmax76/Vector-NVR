@@ -28,6 +28,8 @@ interface PersistedState {
   events: SecurityEvent[];
   snapshots: SnapshotItem[];
   settings: NvrSystemSettings;
+  lampaRemoteKeySalt?: string;
+  lampaRemoteKeyHash?: string;
   migrations?: {
     directRtspMainV1?: boolean;
     disableAutoRecordV1?: boolean;
@@ -143,6 +145,10 @@ function createInitialState(): PersistedState {
     defaultUsername: 'admin',
     scanSubnetDefault: '192.168.1.0/24',
     scanAllInterfaces: true,
+    lampaRemoteEnabled: false,
+    lampaRemoteRequireKeyOnLan: false,
+    lampaRemotePublicUrl: '',
+    lampaDefaultProcessing: 'hd169',
   };
 
   return {
@@ -297,7 +303,17 @@ class NvrStore {
             defaultUsername: parsed.settings?.defaultUsername || defaults.settings.defaultUsername,
             scanSubnetDefault: parsed.settings?.scanSubnetDefault || defaults.settings.scanSubnetDefault,
             scanAllInterfaces: parsed.settings?.scanAllInterfaces ?? defaults.settings.scanAllInterfaces,
+            lampaRemoteEnabled: parsed.settings?.lampaRemoteEnabled ?? false,
+            lampaRemoteRequireKeyOnLan: parsed.settings?.lampaRemoteRequireKeyOnLan ?? false,
+            lampaRemotePublicUrl:
+              typeof parsed.settings?.lampaRemotePublicUrl === 'string'
+                ? parsed.settings.lampaRemotePublicUrl
+                : '',
+            lampaDefaultProcessing:
+              parsed.settings?.lampaDefaultProcessing === 'original' ? 'original' : 'hd169',
           },
+          lampaRemoteKeySalt: typeof parsed.lampaRemoteKeySalt === 'string' ? parsed.lampaRemoteKeySalt : undefined,
+          lampaRemoteKeyHash: typeof parsed.lampaRemoteKeyHash === 'string' ? parsed.lampaRemoteKeyHash : undefined,
         };
 
         if (
@@ -338,7 +354,66 @@ class NvrStore {
       clips: this.state.clips,
       events: this.state.events,
       snapshots: this.state.snapshots,
-      settings: this.state.settings,
+      settings: {
+        ...this.state.settings,
+        lampaRemoteHasKey: this.hasLampaRemoteKey(),
+      },
+    };
+  }
+
+  hasLampaRemoteKey(): boolean {
+    const envKey = String(process.env.VEKTOR_LAMPA_ACCESS_KEY || '').trim();
+    if (envKey.length > 0) return true;
+    return Boolean(this.state.lampaRemoteKeySalt && this.state.lampaRemoteKeyHash);
+  }
+
+  setLampaRemoteKey(plainKey: string): void {
+    const clean = String(plainKey || '').trim();
+    if (!clean) {
+      this.state.lampaRemoteKeySalt = undefined;
+      this.state.lampaRemoteKeyHash = undefined;
+      this.save();
+      return;
+    }
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = crypto.scryptSync(clean, salt, 32).toString('hex');
+    this.state.lampaRemoteKeySalt = salt;
+    this.state.lampaRemoteKeyHash = hash;
+    this.save();
+  }
+
+  verifyLampaRemoteKey(candidate: string): boolean {
+    const raw = String(candidate || '').trim();
+    if (!raw) return false;
+    const envKey = String(process.env.VEKTOR_LAMPA_ACCESS_KEY || '').trim();
+    if (envKey.length > 0) {
+      const a = crypto.createHash('sha256').update(raw).digest();
+      const b = crypto.createHash('sha256').update(envKey).digest();
+      return crypto.timingSafeEqual(a, b);
+    }
+    if (!this.state.lampaRemoteKeySalt || !this.state.lampaRemoteKeyHash) {
+      return false;
+    }
+    try {
+      const derived = crypto.scryptSync(raw, this.state.lampaRemoteKeySalt, 32);
+      const expected = Buffer.from(this.state.lampaRemoteKeyHash, 'hex');
+      if (derived.length !== expected.length) return false;
+      return crypto.timingSafeEqual(derived, expected);
+    } catch {
+      return false;
+    }
+  }
+
+  getLampaRemoteConfig() {
+    const envKeyActive = String(process.env.VEKTOR_LAMPA_ACCESS_KEY || '').trim().length > 0;
+    return {
+      enabled: Boolean(this.state.settings.lampaRemoteEnabled) || envKeyActive,
+      requireKeyOnLan: Boolean(this.state.settings.lampaRemoteRequireKeyOnLan),
+      publicUrl: this.state.settings.lampaRemotePublicUrl || '',
+      hasKey: this.hasLampaRemoteKey(),
+      envKeyActive,
+      defaultProcessing:
+        this.state.settings.lampaDefaultProcessing === 'original' ? 'original' : ('hd169' as const),
     };
   }
 

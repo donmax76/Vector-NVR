@@ -261,6 +261,11 @@ export interface NvrSystemSettings {
   defaultUsername: string;
   scanSubnetDefault: string;
   scanAllInterfaces: boolean;
+  lampaRemoteEnabled?: boolean;
+  lampaRemoteRequireKeyOnLan?: boolean;
+  lampaRemotePublicUrl?: string;
+  lampaRemoteHasKey?: boolean;
+  lampaDefaultProcessing?: 'hd169' | 'original';
 }
 
 export interface NvrBootstrapResponse {

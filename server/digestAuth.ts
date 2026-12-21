@@ -1290,11 +1290,19 @@ export async function fetchHikvisionIsapiPicture(params: {
   const pathCacheKey = `${params.ip}:${port}:${ch}:${params.quality}`;
   const cachedPath = picturePathCache.get(pathCacheKey);
 
-  const defaultPaths = [
-    `/ISAPI/Streaming/channels/${primaryId}/picture`,
-    `/ISAPI/Streaming/channels/${fallbackId}/picture`,
-    `/ISAPI/Streaming/channels/${ch}/picture`,
-  ];
+  const defaultPaths =
+    params.quality === 'main'
+      ? [
+          `/ISAPI/Streaming/channels/${primaryId}/picture?snapShotImageType=JPEG&videoResolutionWidth=1920&videoResolutionHeight=1080`,
+          `/ISAPI/Streaming/channels/${primaryId}/picture`,
+          `/ISAPI/Streaming/channels/${fallbackId}/picture`,
+          `/ISAPI/Streaming/channels/${ch}/picture`,
+        ]
+      : [
+          `/ISAPI/Streaming/channels/${primaryId}/picture`,
+          `/ISAPI/Streaming/channels/${fallbackId}/picture`,
+          `/ISAPI/Streaming/channels/${ch}/picture`,
+        ];
   const paths = cachedPath
     ? [cachedPath, ...defaultPaths.filter((p) => p !== cachedPath)]
     : defaultPaths;

@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowLeft,
@@ -8,11 +8,15 @@ import {
   Copy,
   CornerUpLeft,
   Download,
+  Globe,
   HardDrive,
+  KeyRound,
   Menu,
   Play,
   RefreshCw,
   Search,
+  Shield,
+  Sliders,
   Tv,
 } from 'lucide-react';
 import type { Camera, NetworkInterfaceInfo } from '../types/nvr';
@@ -691,6 +695,88 @@ export const LampaTvPluginView: React.FC<LampaTvPluginViewProps> = ({
     trackIdUsed?: string;
   } | null>(null);
 
+  // Remote access & HLS processing config for Lampa TV clients
+  const [remoteEnabled, setRemoteEnabled] = useState(false);
+  const [remoteRequireLan, setRemoteRequireLan] = useState(false);
+  const [remotePublicUrl, setRemotePublicUrl] = useState('');
+  const [remoteHasKey, setRemoteHasKey] = useState(false);
+  const [remoteEnvKeyActive, setRemoteEnvKeyActive] = useState(false);
+  const [remoteNewKey, setRemoteNewKey] = useState('');
+  const [defaultProcessing, setDefaultProcessing] = useState<'hd169' | 'original'>('hd169');
+  const [savingRemote, setSavingRemote] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/lampa/remote-config')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!active || !data?.ok || !data.config) return;
+        setRemoteEnabled(Boolean(data.config.enabled));
+        setRemoteRequireLan(Boolean(data.config.requireKeyOnLan));
+        setRemotePublicUrl(String(data.config.publicUrl || ''));
+        setRemoteHasKey(Boolean(data.config.hasKey));
+        setRemoteEnvKeyActive(Boolean(data.config.envKeyActive));
+        setDefaultProcessing(data.config.defaultProcessing === 'original' ? 'original' : 'hd169');
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleGenerateRemoteKey = () => {
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    const bytes = new Uint8Array(10);
+    window.crypto.getRandomValues(bytes);
+    let out = '';
+    for (let i = 0; i < bytes.length; i++) {
+      out += alphabet[bytes[i] % alphabet.length];
+    }
+    setRemoteNewKey(out);
+    setRemoteEnabled(true);
+  };
+
+  const handleSaveRemoteConfig = async (clearKey = false) => {
+    setSavingRemote(true);
+    try {
+      const payload: Record<string, unknown> = {
+        enabled: remoteEnabled,
+        requireKeyOnLan: remoteRequireLan,
+        publicUrl: remotePublicUrl.trim(),
+        defaultProcessing,
+      };
+      if (clearKey) {
+        payload.clearKey = true;
+      } else if (remoteNewKey.trim()) {
+        payload.accessKey = remoteNewKey.trim();
+      }
+      const res = await fetch('/api/lampa/remote-config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        onNotify(data.error || 'Не удалось сохранить настройки удалённого доступа');
+        return;
+      }
+      setRemoteEnabled(Boolean(data.config.enabled));
+      setRemoteRequireLan(Boolean(data.config.requireKeyOnLan));
+      setRemotePublicUrl(String(data.config.publicUrl || ''));
+      setRemoteHasKey(Boolean(data.config.hasKey));
+      setRemoteEnvKeyActive(Boolean(data.config.envKeyActive));
+      setDefaultProcessing(data.config.defaultProcessing === 'original' ? 'original' : 'hd169');
+      if (clearKey || remoteNewKey.trim()) {
+        setRemoteNewKey('');
+      }
+      onNotify(clearKey ? 'Ключ удалённого доступа удалён' : 'Настройки ТВ-шлюза и удалённого доступа сохранены');
+    } catch (err) {
+      onNotify(`Ошибка сохранения: ${String(err)}`);
+    } finally {
+      setSavingRemote(false);
+    }
+  };
+
   const displayGhUser = ghUser.trim() || 'donmax76';
   const displayGhRepo = ghRepo.trim() || 'Vector-NVR';
   const githubPagesUrl = `https://${displayGhUser}.github.io/${displayGhRepo}/lampa.js`;
@@ -926,6 +1012,173 @@ export const LampaTvPluginView: React.FC<LampaTvPluginViewProps> = ({
               Загрузчик сам проверяет свежий коммит и подменяет версию на лету — также в настройках плагина на ТВ есть
               кнопка «Проверить обновление».
             </p>
+          </div>
+        </div>
+      </section>
+
+      {/* Remote Access (Outside LAN) & HD 16:9 Gateway Video Processing */}
+      <section className="bg-[#0F141D] border border-[#1F2A3C] rounded-lg p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-[#1F2A3C]">
+          <div>
+            <div className="flex items-center gap-2">
+              <Shield className="w-4 h-4 text-[#4ADE80]" />
+              <h2 className="text-sm font-semibold text-white">
+                Качество HD 16:9 и удалённый доступ для ТВ из другой сети
+              </h2>
+            </div>
+            <p className="text-xs text-[#8B9BB4] mt-1 max-w-3xl leading-relaxed">
+              Настройте обработку видеопотока Hikvision перед отправкой на LG TV и защитите шлюз паролем, если
+              подключаетесь с телевизора из другой сети (через внешний HTTPS-адрес или туннель без белого IP).
+            </p>
+          </div>
+          <div className="text-xs font-medium">
+            {remoteHasKey ? (
+              <span className="text-[#4ADE80]">Защита ключом активна</span>
+            ) : (
+              <span className="text-[#F59E0B]">Пароль удалённого шлюза не задан</span>
+            )}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {/* HLS Video Processing Mode */}
+          <div className="bg-[#080B10] border border-[#1F2A3C] rounded-md p-4 space-y-3">
+            <div className="flex items-center gap-2 text-xs font-semibold text-white">
+              <Sliders className="w-3.5 h-3.5 text-[#60A5FA]" />
+              Обработка видеопотока на шлюзе (по умолчанию для ТВ)
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setDefaultProcessing('hd169')}
+                className={`text-left p-3 rounded-md border text-xs transition-colors ${
+                  defaultProcessing === 'hd169'
+                    ? 'bg-[#1E3A8A]/40 border-[#3B82F6] text-white'
+                    : 'bg-[#0F141D] border-[#1F2A3C] text-[#94A3B8] hover:border-[#263449]'
+                }`}
+              >
+                <div className="font-semibold text-white">Чёткий HD 16:9 (деинтерлейс)</div>
+                <div className="text-[11px] text-[#94A3B8] mt-1 leading-snug">
+                  Убирает гребёнку yadif, исправляет 960×1080 в честные 1920×1080 16:9 и добавляет резкость.
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setDefaultProcessing('original')}
+                className={`text-left p-3 rounded-md border text-xs transition-colors ${
+                  defaultProcessing === 'original'
+                    ? 'bg-[#1E3A8A]/40 border-[#3B82F6] text-white'
+                    : 'bg-[#0F141D] border-[#1F2A3C] text-[#94A3B8] hover:border-[#263449]'
+                }`}
+              >
+                <div className="font-semibold text-white">Оригинал (без нагрузки на ПК)</div>
+                <div className="text-[11px] text-[#94A3B8] mt-1 leading-snug">
+                  Прямая передача H.264 с DVR без перекодировки с флагом пропорций 16:9.
+                </div>
+              </button>
+            </div>
+            <p className="text-[11px] text-[#64748B] leading-relaxed">
+              Переключать «Чёткий HD 16:9 / Оригинал» также можно прямо с пульта телевизора в настройках плагина.
+            </p>
+          </div>
+
+          {/* Remote Access Protection */}
+          <div className="bg-[#080B10] border border-[#1F2A3C] rounded-md p-4 space-y-3">
+            <div className="flex items-center gap-2 text-xs font-semibold text-white">
+              <KeyRound className="w-3.5 h-3.5 text-[#4ADE80]" />
+              Пароль / ключ удалённого доступа к Vektor NVR
+            </div>
+
+            <div className="flex flex-wrap items-center gap-4 text-xs">
+              <label className="inline-flex items-center gap-2 text-[#E2E8F0] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={remoteEnabled}
+                  onChange={(e) => setRemoteEnabled(e.target.checked)}
+                  className="rounded border-[#263449] bg-[#0F141D] accent-[#2563EB]"
+                />
+                Включить защиту удалённого входа
+              </label>
+              <label className="inline-flex items-center gap-2 text-[#94A3B8] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={remoteRequireLan}
+                  onChange={(e) => setRemoteRequireLan(e.target.checked)}
+                  className="rounded border-[#263449] bg-[#0F141D] accent-[#2563EB]"
+                />
+                Требовать ключ и в локальной сети
+              </label>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={remoteNewKey}
+                onChange={(e) => setRemoteNewKey(e.target.value)}
+                disabled={remoteEnvKeyActive}
+                placeholder={
+                  remoteEnvKeyActive
+                    ? 'Задан через переменную окружения VEKTOR_LAMPA_ACCESS_KEY'
+                    : remoteHasKey
+                    ? 'Новый ключ (оставьте пустым, чтобы не менять)'
+                    : 'Введите пароль (4–64 символа) или нажмите «Сгенерировать»'
+                }
+                className="flex-1 px-3 py-2 text-xs font-mono bg-[#0F141D] border border-[#1F2A3C] rounded-md text-white focus:outline-none focus:border-[#2563EB] disabled:opacity-60"
+              />
+              {!remoteEnvKeyActive && (
+                <button
+                  type="button"
+                  onClick={handleGenerateRemoteKey}
+                  className="px-2.5 py-2 text-xs font-medium bg-[#151C28] hover:bg-[#1F2A3C] border border-[#263449] text-[#CBD5E1] rounded-md whitespace-nowrap"
+                >
+                  Сгенерировать
+                </button>
+              )}
+            </div>
+
+            <div>
+              <label className="block text-[11px] text-[#8B9BB4] mb-1">
+                Внешний HTTPS-адрес шлюза (опционально, например Cloudflare Tunnel или ваш домен)
+              </label>
+              <div className="flex items-center gap-2">
+                <Globe className="w-3.5 h-3.5 text-[#64748B] shrink-0" />
+                <input
+                  type="text"
+                  value={remotePublicUrl}
+                  onChange={(e) => setRemotePublicUrl(e.target.value)}
+                  placeholder="https://my-home-nvr.trycloudflare.com"
+                  className="flex-1 px-3 py-1.5 text-xs font-mono bg-[#0F141D] border border-[#1F2A3C] rounded-md text-white focus:outline-none focus:border-[#2563EB]"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div className="text-[11px] text-[#64748B]">
+                Без белого IP: запустите на ПК{' '}
+                <span className="font-mono text-[#CBD5E1]">cloudflared tunnel --url http://localhost:3000</span> и
+                введите адрес + этот ключ в плагине Lampa на удалённом ТВ.
+              </div>
+              <div className="flex items-center gap-2">
+                {remoteHasKey && !remoteEnvKeyActive && (
+                  <button
+                    type="button"
+                    disabled={savingRemote}
+                    onClick={() => handleSaveRemoteConfig(true)}
+                    className="px-2.5 py-1.5 text-xs font-medium bg-[#2A1215] hover:bg-[#3F1A1E] border border-[#7F1D1D] text-[#FCA5A5] rounded-md whitespace-nowrap"
+                  >
+                    Сбросить ключ
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={savingRemote}
+                  onClick={() => handleSaveRemoteConfig(false)}
+                  className="px-3.5 py-1.5 text-xs font-semibold bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white rounded-md whitespace-nowrap"
+                >
+                  {savingRemote ? 'Сохранение...' : 'Сохранить'}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       </section>
