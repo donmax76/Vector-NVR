@@ -33,12 +33,12 @@ jobs:
           GH_SHA: ${{ github.sha }}
         run: |
           mkdir -p _lampa_pages
-          sed -e "s/__VEKTOR_GH_USER__/${GH_OWNER}/g" -e "s/__VEKTOR_GH_REPO__/${GH_REPO}/g" lampa.js > _lampa_pages/lampa.js
+          sed -E -e "s/var BAKED_GH_USER = '[^']*';/var BAKED_GH_USER = '${GH_OWNER}';/g" -e "s/var BAKED_GH_REPO = '[^']*';/var BAKED_GH_REPO = '${GH_REPO}';/g" lampa.js > _lampa_pages/lampa.js
           cp -f vektor_lampa.js _lampa_pages/vektor_lampa.js
           touch _lampa_pages/.nojekyll
 
           PLUGIN_VER=$(grep -m1 "var PLUGIN_VERSION" vektor_lampa.js | sed -E "s/.*'([^']+)'.*/\1/")
-          if [ -z "$PLUGIN_VER" ]; then PLUGIN_VER="2.1.0"; fi
+          if [ -z "$PLUGIN_VER" ]; then PLUGIN_VER="2.1.1"; fi
           NOW_UTC=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
           cat > _lampa_pages/lampa_version.json <<EOF
@@ -67,8 +67,6 @@ jobs:
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
-        with:
-          enablement: true
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

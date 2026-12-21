@@ -7,7 +7,7 @@
 (function () {
     'use strict';
 
-    var PLUGIN_VERSION = '2.1.0';
+    var PLUGIN_VERSION = '2.1.1';
     var PLUGIN_ID = 'vektor_lampa';
 
     function parseSemver(v) {
@@ -2411,23 +2411,10 @@
     }
 
     function addMenuButton() {
-        if (typeof window.$ === 'function') {
-            $('.menu .menu__list [data-action="vektor_cctv"]').remove();
-        }
-        if (window.Lampa && Lampa.Menu && typeof Lampa.Menu.add === 'function') {
-            try {
-                Lampa.Menu.add({
-                    title: 'Камеры',
-                    icon: ICON_CCTV,
-                    onSelect: openHomeScreen
-                });
-                return;
-            } catch (e) {}
-        }
-
         if (typeof window.$ !== 'function') return;
         var menuList = $('.menu .menu__list').eq(0);
         if (!menuList.length) return;
+        menuList.find('[data-action="vektor_cctv"]').remove();
 
         var item = $(
             '<li class="menu__item selector" data-action="vektor_cctv">' +
@@ -2437,6 +2424,42 @@
         );
         item.on('hover:enter', openHomeScreen);
         menuList.append(item);
+    }
+
+    function ensureButtonsMounted() {
+        if (MY_BOOT_SEQ !== window.__VEKTOR_BOOT_SEQ__) return;
+        if (typeof window.$ !== 'function') return;
+        if (!$('.head__actions .vektor-head-btn').length) {
+            addHeaderButton();
+        }
+        if (!$('.menu .menu__list [data-action="vektor_cctv"]').length) {
+            addMenuButton();
+        }
+    }
+
+    function registerPluginManifest() {
+        try {
+            if (!window.Lampa || !Lampa.Manifest) return;
+            var entry = {
+                type: 'other',
+                version: PLUGIN_VERSION,
+                name: 'Vektor CCTV',
+                description: 'Видеонаблюдение Hikvision (живые камеры, мультиэкран, архив DVR/NVR)',
+                component: 'vektor_cctv_home'
+            };
+            if (Array.isArray(Lampa.Manifest.plugins)) {
+                var filtered = [];
+                for (var i = 0; i < Lampa.Manifest.plugins.length; i++) {
+                    if (!Lampa.Manifest.plugins[i] || Lampa.Manifest.plugins[i].component !== 'vektor_cctv_home') {
+                        filtered.push(Lampa.Manifest.plugins[i]);
+                    }
+                }
+                filtered.push(entry);
+                Lampa.Manifest.plugins = filtered;
+            } else {
+                Lampa.Manifest.plugins = entry;
+            }
+        } catch (e) {}
     }
 
     function destroyPlugin() {
@@ -2484,9 +2507,14 @@
         Lampa.Component.add('vektor_cctv_archive', VektorArchiveComponent);
         Lampa.Component.add('vektor_cctv_devices', VektorDevicesComponent);
 
+        registerPluginManifest();
         registerSettings();
         addHeaderButton();
         addMenuButton();
+
+        setTimeout(ensureButtonsMounted, 500);
+        setTimeout(ensureButtonsMounted, 1800);
+        setTimeout(ensureButtonsMounted, 3800);
 
         if (Lampa.Listener && Lampa.Listener.follow) {
             Lampa.Listener.follow('menu', function (e) {

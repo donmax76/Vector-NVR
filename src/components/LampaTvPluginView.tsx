@@ -652,10 +652,10 @@ export const LampaTvPluginView: React.FC<LampaTvPluginViewProps> = ({
     lanHosts[0]?.host || (typeof window !== 'undefined' ? window.location.origin : 'http://192.168.1.10:3000')
   );
   const [ghUser, setGhUser] = useState<string>(() => {
-    try { return window.localStorage.getItem('vektor_gh_user') || ''; } catch { return ''; }
+    try { return window.localStorage.getItem('vektor_gh_user') || 'donmax76'; } catch { return 'donmax76'; }
   });
   const [ghRepo, setGhRepo] = useState<string>(() => {
-    try { return window.localStorage.getItem('vektor_gh_repo') || 'vektor-nvr'; } catch { return 'vektor-nvr'; }
+    try { return window.localStorage.getItem('vektor_gh_repo') || 'Vector-NVR'; } catch { return 'Vector-NVR'; }
   });
   const [copiedKey, setCopiedKey] = useState<'pages' | 'cdn' | 'local' | null>(null);
 
@@ -687,11 +687,12 @@ export const LampaTvPluginView: React.FC<LampaTvPluginViewProps> = ({
     trackIdUsed?: string;
   } | null>(null);
 
-  const displayGhUser = ghUser.trim() || 'ВАШ_ЛОГИН';
-  const displayGhRepo = ghRepo.trim() || 'vektor-nvr';
+  const displayGhUser = ghUser.trim() || 'donmax76';
+  const displayGhRepo = ghRepo.trim() || 'Vector-NVR';
   const githubPagesUrl = `https://${displayGhUser}.github.io/${displayGhRepo}/lampa.js`;
   const jsdelivrUrl = `https://cdn.jsdelivr.net/gh/${displayGhUser}/${displayGhRepo}@main/lampa.js`;
   const localLoaderUrl = `${selectedOrigin}/lampa.js`;
+  const isCloudPreviewHost = /\.run\.app$/i.test(selectedOrigin);
 
   const simOrigin = typeof window !== 'undefined' ? window.location.origin : selectedOrigin;
   const simulatorDoc = useMemo(() => buildLampaSimulatorSrcDoc(simOrigin), [simOrigin]);
@@ -872,7 +873,7 @@ export const LampaTvPluginView: React.FC<LampaTvPluginViewProps> = ({
             </div>
             <div className="lg:col-span-2">
               <label className="block text-xs text-[#8B9BB4] mb-1.5">
-                Прямая ссылка для проверки прямо сейчас (без GitHub)
+                Локальная ссылка в домашней сети (когда Vektor NVR запущен на вашем ПК)
               </label>
               <div className="flex items-center gap-2">
                 <input
@@ -890,6 +891,11 @@ export const LampaTvPluginView: React.FC<LampaTvPluginViewProps> = ({
                   Копировать
                 </button>
               </div>
+              {isCloudPreviewHost && (
+                <p className="text-[11px] text-[#F59E0B] mt-1.5">
+                  Облачный адрес предпросмотра недоступен с телевизора. Для Lampa TV используйте ссылки jsDelivr CDN или GitHub Pages выше (либо локальный IP вашего Windows ПК).
+                </p>
+              )}
             </div>
           </div>
         </div>
@@ -926,7 +932,7 @@ export const LampaTvPluginView: React.FC<LampaTvPluginViewProps> = ({
           <div>
             <h2 className="text-sm font-semibold text-white">Интерактивный предпросмотр в Lampa TV (16:9)</h2>
             <p className="text-xs text-[#8B9BB4] mt-0.5">
-              Загружает реальный скрипт vektor-tv.js — можно проверить сетку камер, мультиэкран, архив Hikvision, сканер и настройки
+              Загружает реальный загрузчик lampa.js → vektor_lampa.js — можно проверить сетку камер, мультиэкран, архив Hikvision, сканер и настройки
               мышью или кнопками пульта
             </p>
           </div>

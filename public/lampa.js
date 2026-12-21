@@ -11,8 +11,8 @@
 
     var PLUGIN_FILE = 'vektor_lampa.js';
     var MANIFEST_FILE = 'lampa_version.json';
-    var BAKED_GH_USER = '__VEKTOR_GH_USER__';
-    var BAKED_GH_REPO = '__VEKTOR_GH_REPO__';
+    var BAKED_GH_USER = 'donmax76';
+    var BAKED_GH_REPO = 'Vector-NVR';
 
     var STORAGE_SHA = 'vektor_loader_last_sha';
     var STORAGE_VER = 'vektor_loader_last_ver';
@@ -183,10 +183,10 @@
             return;
         }
 
-        // Case B: GitHub Pages -> GitHub REST API -> Cached SHA
+        // Case B: GitHub Pages -> GitHub REST API -> jsDelivr manifest -> Cached SHA
         if (loaderState.user && loaderState.repo) {
             var pagesManifest = 'https://' + loaderState.user + '.github.io/' + loaderState.repo + '/' + MANIFEST_FILE + '?t=' + ts;
-            xhrGetJson(pagesManifest, 3200, function (data) {
+            xhrGetJson(pagesManifest, 2500, function (data) {
                 cb({
                     ok: true,
                     sha: String(data.sha || ''),
@@ -195,7 +195,7 @@
                 });
             }, function () {
                 var ghApi = 'https://api.github.com/repos/' + loaderState.user + '/' + loaderState.repo + '/commits/main?t=' + ts;
-                xhrGetJson(ghApi, 3500, function (commitData) {
+                xhrGetJson(ghApi, 3200, function (commitData) {
                     var sha = commitData && commitData.sha ? String(commitData.sha) : '';
                     cb({
                         ok: Boolean(sha),
@@ -204,11 +204,21 @@
                         source: sha ? 'github-api' : 'cache'
                     });
                 }, function () {
-                    cb({
-                        ok: false,
-                        sha: readStore(STORAGE_SHA, ''),
-                        version: readStore(STORAGE_VER, ''),
-                        source: 'cache'
+                    var cdnManifest = 'https://cdn.jsdelivr.net/gh/' + loaderState.user + '/' + loaderState.repo + '@main/' + MANIFEST_FILE + '?t=' + ts;
+                    xhrGetJson(cdnManifest, 3200, function (cdnData) {
+                        cb({
+                            ok: true,
+                            sha: String(cdnData.sha || readStore(STORAGE_SHA, '')),
+                            version: String(cdnData.version || readStore(STORAGE_VER, '')),
+                            source: 'jsdelivr-manifest'
+                        });
+                    }, function () {
+                        cb({
+                            ok: false,
+                            sha: readStore(STORAGE_SHA, ''),
+                            version: readStore(STORAGE_VER, ''),
+                            source: 'cache'
+                        });
                     });
                 });
             });
