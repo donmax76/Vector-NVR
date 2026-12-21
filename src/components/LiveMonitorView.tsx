@@ -166,15 +166,15 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   const [showOsd, setShowOsd] = useState(true);
   const [showMotionZones, setShowMotionZones] = useState(false);
   const [videoFitMode, setVideoFitMode] = useState<VideoFitMode>('auto16x9');
-  // Default to 'main' (native H.264 passthrough, 0% CPU transcode) so 8-ch Hikvision DVRs never choke on H.265 sub-streams
+  // Default to 'adaptive' (Sub in multi-camera grids to prevent 8-ch DVR overload, instant Main HD in Solo / 1x1)
   const [gridQualityMode, setGridQualityMode] = useState<'adaptive' | 'main' | 'sub'>(() => {
     try {
-      const saved = window.localStorage.getItem('vektor_grid_quality_mode');
+      const saved = window.localStorage.getItem('vektor_grid_quality_mode_v2');
       if (saved === 'main' || saved === 'sub' || saved === 'adaptive') return saved;
     } catch {
       // ignore
     }
-    return 'main';
+    return 'adaptive';
   });
   const [cellQualityOverrides, setCellQualityOverrides] = useState<Record<string, StreamQuality>>({});
   const [dualScreenMode, setDualScreenMode] = useState(false);
@@ -305,7 +305,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     setGridQualityMode(nextMode);
     setCellQualityOverrides({});
     try {
-      window.localStorage.setItem('vektor_grid_quality_mode', nextMode);
+      window.localStorage.setItem('vektor_grid_quality_mode_v2', nextMode);
     } catch {
       // ignore
     }

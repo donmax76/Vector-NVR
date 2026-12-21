@@ -52,6 +52,7 @@ interface TransportCandidate {
   rtspTransport?: 'tcp' | 'udp';
   url?: string;
   label: string;
+  isSubFallback?: boolean;
 }
 
 interface ParsedMp4Meta {
@@ -321,7 +322,7 @@ function parseMp4InitMetadata(initBuf: Buffer): ParsedMp4Meta {
 
 // Per-host RTSP startup stagger (prevents 8 channels hitting Hikvision RTSP daemon at t=0ms)
 const hostNextStartAt = new Map<string, number>();
-export const RTSP_STAGGER_MS = 180;
+export const RTSP_STAGGER_MS = 280;
 
 export function reserveHostStartDelayMs(ip: string, now = Date.now()): number {
   const prev = hostNextStartAt.get(ip) || 0;
@@ -1022,6 +1023,26 @@ class StreamWorker {
       });
     }
 
+    // 4) Auto-failover Main -> Sub: if a Main RTSP stream fails to deliver keyframes (e.g. overloaded Hikvision DVR),
+    //    fall back to the lighter Sub RTSP stream (X02) instead of leaving the tile black!
+    if (this.quality === 'main') {
+      const savedSubUrl = nvrStore.getSecretRtspUrl(cam.id, 'sub') || '';
+      const subCandidateUrl =
+        (isHikvisionLike && isPrivateLanIpv4(cam.ip)
+          ? buildHikvisionRtspUrl(cam, password, 'sub', 'standard')
+          : '') || savedSubUrl;
+      if (subCandidateUrl && !seenUrls.has(subCandidateUrl) && isSafePrivateStreamUrl(subCandidateUrl)) {
+        seenUrls.add(subCandidateUrl);
+        list.push({
+          kind: 'fmp4_copy',
+          rtspTransport: 'tcp',
+          url: subCandidateUrl,
+          label: 'RTSP Sub (авто)',
+          isSubFallback: true,
+        });
+      }
+    }
+
     return list;
   }
 
@@ -1240,13 +1261,13 @@ class StreamWorker {
         '-rtsp_transport',
         rtspTransport,
         '-analyzeduration',
-        '4000000',
+        '1500000',
         '-probesize',
-        '4000000',
+        '1500000',
         '-err_detect',
         'ignore_err',
         '-fflags',
-        '+nobuffer+genpts+discardcorrupt',
+        '+nobuffer+genpts',
         '-flags',
         'low_delay',
         '-i',
@@ -1283,7 +1304,7 @@ class StreamWorker {
         'pipe:1',
       ];
     } else {
-      // Zero-CPU direct passthrough (-c:v copy) with 4s/4MB probe covering Hikvision 2s-4s GOP cleanly
+      // Zero-CPU direct passthrough (-c:v copy) with fast 1.5s/1.5MB probe so moov arrives quickly without dropping initial IDR packets
       args = [
         '-hide_banner',
         '-loglevel',
@@ -1291,13 +1312,13 @@ class StreamWorker {
         '-rtsp_transport',
         rtspTransport,
         '-analyzeduration',
-        '4000000',
+        '1500000',
         '-probesize',
-        '4000000',
+        '1500000',
         '-err_detect',
         'ignore_err',
         '-fflags',
-        '+nobuffer+genpts+discardcorrupt',
+        '+nobuffer+genpts',
         '-flags',
         'low_delay',
         '-i',
@@ -1321,6 +1342,7 @@ class StreamWorker {
     });
 
     let gotFirstFragment = false;
+    let moovReceivedAt = 0;
     let stderrBuf = '';
     let acc: Buffer = Buffer.alloc(0);
     let initParts: Buffer[] = [];
@@ -1337,29 +1359,38 @@ class StreamWorker {
       if (this.stallTimer) clearTimeout(this.stallTimer);
       this.stallTimer = setTimeout(() => {
         if (this.ff === proc && !this.stopped) {
-          const msg = `Поток завис (нет данных от FFmpeg 15 сек, ${candidate.label})`;
+          const msg = `Поток завис (нет данных от FFmpeg 18 сек, ${candidate.label})`;
           nvrLog.error('FFMPEG', msg, {
             camera: camTag,
             detail: stderrBuf.trim() || undefined,
           });
           this.advanceOrRetry(cam, msg);
         }
-      }, 15_000);
+      }, 18_000);
     };
 
-    const timeoutMs = 11_000;
-    this.firstFrameTimer = setTimeout(() => {
-      if (!gotFirstFragment && this.ff === proc && !this.stopped) {
-        const msg = stderrBuf.trim()
-          ? translateFfmpegError(stderrBuf)
-          : `Нет RTSP-кадров за ${Math.round(timeoutMs / 1000)} сек (${candidate.label})`;
-        nvrLog.error('FFMPEG', `Таймаут первого кадра (${timeoutMs}ms): ${msg}`, {
-          camera: camTag,
-          detail: stderrBuf.trim() || 'stderr пуст (порт 554 не прислал видеопоток)',
-        });
-        this.advanceOrRetry(cam, msg);
+    // Two-stage startup watchdog:
+    // Stage 1: 12s to complete RTSP handshake and receive `moov` header.
+    // Stage 2: once `moov` arrives, extend by +14s so Hikvision DVRs with long 4-10s Smart H.264+ GOPs are NEVER prematurely killed!
+    const armFirstFrameWatchdog = (ms: number, stageLabel: string) => {
+      if (this.firstFrameTimer) {
+        clearTimeout(this.firstFrameTimer);
       }
-    }, timeoutMs);
+      this.firstFrameTimer = setTimeout(() => {
+        if (!gotFirstFragment && this.ff === proc && !this.stopped) {
+          const msg = stderrBuf.trim()
+            ? translateFfmpegError(stderrBuf)
+            : `Нет ${stageLabel} за ${Math.round(ms / 1000)} сек (${candidate.label})`;
+          nvrLog.error('FFMPEG', `Таймаут первого кадра (${ms}ms, ${stageLabel}): ${msg}`, {
+            camera: camTag,
+            detail: stderrBuf.trim() || `stderr пуст (${stageLabel})`,
+          });
+          this.advanceOrRetry(cam, msg);
+        }
+      }, ms);
+    };
+
+    armFirstFrameWatchdog(12_000, 'заголовка RTSP');
 
     proc.stderr?.on('data', (chunk: Buffer) => {
       const text = chunk.toString('utf8');
@@ -1431,6 +1462,10 @@ class StreamWorker {
               }
 
               initSent = true;
+              moovReceivedAt = Date.now();
+              // Extend Stage 2 watchdog so streams with 4-10s GOP intervals finish delivering their first IDR cleanly!
+              armFirstFrameWatchdog(14_000, 'IDR-кадра после moov');
+
               const activeMode: ActiveTransport = isTranscode
                 ? 'rtsp_transcode'
                 : meta.isHevc
@@ -1439,7 +1474,9 @@ class StreamWorker {
                 ? 'rtsp_udp'
                 : 'rtsp_h264';
 
-              const tipReason = isTranscode
+              const tipReason = candidate.isSubFallback
+                ? 'Основной поток Main не ответил — активен резервный RTSP Sub'
+                : isTranscode
                 ? 'Канал DVR реально передаёт H.265 — переключение доп. потока на H.264 в меню DVR снизит нагрузку CPU'
                 : undefined;
 
@@ -1460,8 +1497,8 @@ class StreamWorker {
             const moofKey = moofBox ? isMoofKeyframe(moofBox) : false;
             const isKey = mdatKey !== null ? mdatKey : moofKey;
 
-            // Drop leading mid-GOP P-frames before the very first genuine IDR so browsers never choke on non-decodable frames
-            if (!gotFirstFragment && !isKey && Date.now() - startedAt < 4500) {
+            // Drop leading mid-GOP P-frames for up to 6s AFTER `moov` so Chromium MSE always starts on a genuine IDR keyframe
+            if (!gotFirstFragment && !isKey && Date.now() - (moovReceivedAt || startedAt) < 6000) {
               continue;
             }
 
@@ -1474,7 +1511,9 @@ class StreamWorker {
               resetStallWatchdog();
               nvrLog.info(
                 'RTSP',
-                `LIVE! Первый IDR-кадр получен за ${Date.now() - startedAt}ms (${candidate.label})`,
+                `LIVE! Первый ${isKey ? 'IDR-' : ''}кадр получен за ${Date.now() - startedAt}ms (после moov: ${
+                  moovReceivedAt ? Date.now() - moovReceivedAt : 0
+                }ms, ${candidate.label})`,
                 { camera: camTag }
               );
             }
