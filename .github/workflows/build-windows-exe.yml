@@ -115,4 +115,7 @@ jobs:
           files: |
             dist-electron/Vektor-NVR-Setup-*.exe
             dist-electron/Vektor-NVR-Portable-*.exe
+            lampa.js
+            vektor_lampa.js
+            lampa_version.json
           make_latest: true

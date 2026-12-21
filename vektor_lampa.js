@@ -1,27 +1,54 @@
-/**
- * Generates the standalone ES5-compatible Lampa TV plugin script (`vektor-tv.js`).
- * Works on Android TV, Samsung Tizen, LG WebOS, and Browser Lampa.
- * Strictly read-only (no recording on TV): live cameras, multi-view wall,
- * Hikvision DVR/NVR archive playback, LAN scanner, and settings.
- */
-
-export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
-  const safeBridge = JSON.stringify(String(defaultBridgeUrl || '').replace(/\/+$/, ''));
-
-  return `/*
- * Vektor CCTV — Плагин видеонаблюдения для Lampa TV
- * Поддержка: Hikvision DVR / NVR (архив с регистратора + живые каналы) и IP-камеры
- * Платформы: Android TV, Samsung Tizen, LG WebOS, Браузер
- * Режимы: Прямой (без ПК) и Гибридный (через локальный шлюз Vektor NVR)
+/*
+ * Vektor CCTV — Плагин видеонаблюдения для Lampa TV (Strict ES5)
+ * Поддержка: Hikvision DVR / NVR (живые каналы + архив с диска регистратора) и IP-камеры
+ * Платформы: Android TV, Samsung Tizen 4+, LG WebOS 4+, Браузер
+ * Автообновление: загружается через lampa.js (GitHub Pages + jsDelivr CDN)
  */
 (function () {
     'use strict';
 
-    if (window.__VEKTOR_CCTV_LAMPATV_LOADED__) return;
-    window.__VEKTOR_CCTV_LAMPATV_LOADED__ = true;
+    var PLUGIN_VERSION = '2.1.0';
+    var PLUGIN_ID = 'vektor_lampa';
 
-    var PLUGIN_VERSION = '2.0.0';
-    var DEFAULT_BRIDGE_URL = ${safeBridge};
+    function parseSemver(v) {
+        var parts = String(v || '0.0.0').replace(/^v/i, '').split('.');
+        return [
+            parseInt(parts[0], 10) || 0,
+            parseInt(parts[1], 10) || 0,
+            parseInt(parts[2], 10) || 0
+        ];
+    }
+
+    function compareSemver(a, b) {
+        var pa = parseSemver(a);
+        var pb = parseSemver(b);
+        for (var i = 0; i < 3; i++) {
+            if (pa[i] > pb[i]) return 1;
+            if (pa[i] < pb[i]) return -1;
+        }
+        return 0;
+    }
+
+    // Intercept older cached version if a newer build is loaded by lampa.js
+    if (window.__VEKTOR_ACTIVE_VERSION__) {
+        var cmp = compareSemver(PLUGIN_VERSION, window.__VEKTOR_ACTIVE_VERSION__);
+        if (cmp < 0 && !window.__VEKTOR_FORCE_RELOAD__) {
+            return;
+        }
+        if (cmp === 0 && !window.__VEKTOR_FORCE_RELOAD__) {
+            return;
+        }
+        if (typeof window.__VEKTOR_DESTROY__ === 'function') {
+            try { window.__VEKTOR_DESTROY__(); } catch (e) {}
+        }
+    }
+
+    window.__VEKTOR_FORCE_RELOAD__ = false;
+    window.__VEKTOR_ACTIVE_VERSION__ = PLUGIN_VERSION;
+    window.__VEKTOR_BOOT_SEQ__ = (window.__VEKTOR_BOOT_SEQ__ || 0) + 1;
+    var MY_BOOT_SEQ = window.__VEKTOR_BOOT_SEQ__;
+
+    var DEFAULT_BRIDGE_URL = String(window.__VEKTOR_DEFAULT_BRIDGE__ || '').replace(/\/+$/, '');
 
     var KEYS = {
         MODE: 'vektor_cctv_mode',
@@ -41,7 +68,10 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
         bridgeCameras: [],
         deviceTokens: {},
         lastArchiveCamKey: '',
-        lastArchiveDate: ''
+        lastArchiveDate: '',
+        booted: false,
+        bootFallbackTimer: null,
+        activeTimers: []
     };
 
     var ICON_CCTV = '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 8.5L14.5 4l3.5 7.5L5.5 16 2 8.5z"/><path d="M16.5 10.5l3.5-1.2 1.2 3-3.5 1.2"/><path d="M7.5 15.2V19a1.5 1.5 0 0 1-1.5 1.5H3"/></svg>';
@@ -52,7 +82,7 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
     var ICON_SETTINGS = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
 
     // -------------------------------------------------------------------------
-    // Utilities (ES5 safe, strict HTML escaping)
+    // Utilities (Strict ES5 + HTML Escaping)
     // -------------------------------------------------------------------------
 
     function escHtml(val) {
@@ -133,7 +163,7 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
         if (parts.length !== 4) return false;
         var nums = [];
         for (var i = 0; i < 4; i++) {
-            if (!/^\\d+$/.test(parts[i])) return false;
+            if (!/^\d+$/.test(parts[i])) return false;
             var n = parseInt(parts[i], 10);
             if (n < 0 || n > 255) return false;
             nums.push(n);
@@ -150,25 +180,50 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
         }
     }
 
+    function trackInterval(id) {
+        runtimeState.activeTimers.push(id);
+        return id;
+    }
+
+    function clearTrackedInterval(id) {
+        if (!id) return;
+        clearInterval(id);
+        var next = [];
+        for (var i = 0; i < runtimeState.activeTimers.length; i++) {
+            if (runtimeState.activeTimers[i] !== id) next.push(runtimeState.activeTimers[i]);
+        }
+        runtimeState.activeTimers = next;
+    }
+
     // -------------------------------------------------------------------------
-    // Storage Helpers
+    // Storage Helpers (Lampa.Storage + localStorage fallback)
     // -------------------------------------------------------------------------
 
     function getPref(key, fallback) {
-        if (!window.Lampa || !Lampa.Storage) return fallback;
-        var val = Lampa.Storage.get(key, fallback);
-        return val === undefined || val === null || val === '' ? fallback : val;
+        var val;
+        if (window.Lampa && Lampa.Storage && typeof Lampa.Storage.get === 'function') {
+            try {
+                val = Lampa.Storage.get(key, '');
+                if (val !== undefined && val !== null && val !== '') return val;
+            } catch (e) {}
+        }
+        try {
+            val = window.localStorage.getItem(key);
+            if (val !== undefined && val !== null && val !== '') return val;
+        } catch (e2) {}
+        return fallback;
     }
 
     function setPref(key, value) {
-        if (window.Lampa && Lampa.Storage) {
-            Lampa.Storage.set(key, value);
+        if (window.Lampa && Lampa.Storage && typeof Lampa.Storage.set === 'function') {
+            try { Lampa.Storage.set(key, value); } catch (e) {}
         }
+        try { window.localStorage.setItem(key, String(value)); } catch (e2) {}
     }
 
     function getBridgeUrl() {
         var raw = String(getPref(KEYS.BRIDGE, DEFAULT_BRIDGE_URL) || '').trim();
-        return raw.replace(/\\/+$/, '');
+        return raw.replace(/\/+$/, '');
     }
 
     function getConnectionMode() {
@@ -201,10 +256,10 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
 
     function getLocalDevices() {
         var raw = getPref(KEYS.DEVICES, '[]');
-        if (Array.isArray(raw)) return raw;
+        if (Object.prototype.toString.call(raw) === '[object Array]') return raw;
         try {
             var parsed = JSON.parse(String(raw || '[]'));
-            return Array.isArray(parsed) ? parsed : [];
+            return Object.prototype.toString.call(parsed) === '[object Array]' ? parsed : [];
         } catch (e) {
             return [];
         }
@@ -230,13 +285,17 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
     }
 
     function removeLocalDevice(id) {
-        var list = getLocalDevices().filter(function (d) { return d.id !== id; });
-        saveLocalDevices(list);
-        return list;
+        var list = getLocalDevices();
+        var out = [];
+        for (var i = 0; i < list.length; i++) {
+            if (list[i].id !== id) out.push(list[i]);
+        }
+        saveLocalDevices(out);
+        return out;
     }
 
     // -------------------------------------------------------------------------
-    // HTTP Helpers (uses fetch or XHR safely across Tizen/WebOS/Android/Web)
+    // HTTP Helpers (ES5 XMLHttpRequest)
     // -------------------------------------------------------------------------
 
     function httpJson(method, url, body, timeoutMs, onSuccess, onError) {
@@ -308,7 +367,7 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
             runtimeState.bridgeCheckedAt = Date.now();
             if (runtimeState.bridgeOnline) {
                 httpJson('GET', url + '/api/lampa/cameras', null, 3500, function (camData) {
-                    runtimeState.bridgeCameras = (camData && Array.isArray(camData.cameras)) ? camData.cameras : [];
+                    runtimeState.bridgeCameras = (camData && Object.prototype.toString.call(camData.cameras) === '[object Array]') ? camData.cameras : [];
                     if (cb) cb(true);
                 }, function () {
                     if (cb) cb(true);
@@ -349,8 +408,8 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
                 ? encodeCred(cam.username) + ':' + encodeCred(cam.password) + '@'
                 : encodeCred(cam.username) + '@';
         }
-        if (playbackUri && /^rtsp:\\/\\//i.test(playbackUri)) {
-            var withoutProto = playbackUri.replace(/^rtsp:\\/\\//i, '');
+        if (playbackUri && /^rtsp:\/\//i.test(playbackUri)) {
+            var withoutProto = playbackUri.replace(/^rtsp:\/\//i, '');
             var slashIdx = withoutProto.indexOf('/');
             var pathPart = slashIdx >= 0 ? withoutProto.slice(slashIdx) : ('/Streaming/tracks/' + ch + '01/');
             return 'rtsp://' + auth + cam.ip + ':' + port + pathPart;
@@ -366,13 +425,12 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
         var result = [];
         var seenKey = {};
 
-        // 1) Local DVR/NVR & IP cameras configured directly on TV
         var localDevs = getLocalDevices();
         for (var i = 0; i < localDevs.length; i++) {
             var d = localDevs[i];
             if (!d || !d.ip) continue;
             var count = d.deviceKind === 'dvr' ? Math.max(1, Math.min(32, parseInt(d.channelCount, 10) || 4)) : 1;
-            var customNames = Array.isArray(d.channelNames) ? d.channelNames : [];
+            var customNames = Object.prototype.toString.call(d.channelNames) === '[object Array]' ? d.channelNames : [];
             for (var ch = 1; ch <= count; ch++) {
                 var key = d.ip + ':' + ch;
                 seenKey[key] = true;
@@ -400,7 +458,6 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
             }
         }
 
-        // 2) Cameras synced from Vektor NVR bridge (if bridge online)
         if (runtimeState.bridgeOnline && runtimeState.bridgeCameras.length > 0) {
             for (var j = 0; j < runtimeState.bridgeCameras.length; j++) {
                 var bc = runtimeState.bridgeCameras[j];
@@ -553,15 +610,13 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
             var urlSub = res.hlsUrlSub ? (base + res.hlsUrlSub) : urlMain;
             var startUrl = prefQuality === 'sub' ? urlSub : urlMain;
 
-            var qualityMap = {
-                'HD (Основной)': urlMain,
-                'SD (Лёгкий)': urlSub
-            };
-
             Lampa.Player.play({
                 title: cam.name + ' · Live',
                 url: startUrl,
-                quality: qualityMap
+                quality: {
+                    'HD (Основной)': urlMain,
+                    'SD (Лёгкий)': urlSub
+                }
             });
         }, function (err) {
             notify('Не удалось открыть поток: ' + err);
@@ -624,10 +679,9 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
                 notify('Ошибка архива: ' + (res && res.error ? res.error : 'нет ответа'));
                 return;
             }
-            var fullUrl = getBridgeUrl() + res.hlsUrl;
             Lampa.Player.play({
                 title: titleStr,
-                url: fullUrl
+                url: getBridgeUrl() + res.hlsUrl
             });
         }, function (err) {
             notify('Ошибка воспроизведения архива: ' + err);
@@ -640,7 +694,7 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
 
     function searchHikvisionArchiveDirect(cam, dateYmd, cb) {
         if (!window.Lampa || !Lampa.Reguest) {
-            cb({ ok: false, corsBlocked: true, items: [], error: 'В прямом режиме браузер/Smart TV блокирует XML-запросы к Hikvision ISAPI. Укажите локальный шлюз Vektor NVR или используйте «Перейти ко времени».' });
+            cb({ ok: false, corsBlocked: true, items: [], error: 'В прямом режиме браузер/Smart TV блокирует XML-запросы к Hikvision ISAPI. Укажите локальный шлюз Vektor NVR или используйте «Перейти к ЧЧ:ММ».' });
             return;
         }
         var parts = dateYmd.split('-');
@@ -649,8 +703,8 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
         var dy = parseInt(parts[2], 10);
         var startDt = new Date(yr, mo, dy, 0, 0, 0);
         var endDt = new Date(yr, mo, dy, 23, 59, 59);
-        var startIso = startDt.toISOString().replace(/\\.\\d{3}Z$/, 'Z');
-        var endIso = endDt.toISOString().replace(/\\.\\d{3}Z$/, 'Z');
+        var startIso = startDt.toISOString().replace(/\.\d{3}Z$/, 'Z');
+        var endIso = endDt.toISOString().replace(/\.\d{3}Z$/, 'Z');
         var trackId = String(cam.channelNumber || 1) + '01';
 
         var xmlBody =
@@ -676,19 +730,19 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
             targetUrl,
             function (xmlText) {
                 var items = [];
-                var regex = /<searchMatchItem\\b[\\s\\S]*?<\\/searchMatchItem>/gi;
+                var regex = /<searchMatchItem\b[\s\S]*?<\/searchMatchItem>/gi;
                 var m;
                 var dayStartMs = startDt.getTime();
                 while ((m = regex.exec(String(xmlText || ''))) !== null) {
                     var blk = m[0];
-                    var st = (blk.match(/<startTime[^>]*>([^<]+)<\\/startTime>/i) || [])[1] || '';
-                    var et = (blk.match(/<endTime[^>]*>([^<]+)<\\/endTime>/i) || [])[1] || '';
-                    var uri = ((blk.match(/<playbackURI[^>]*>([^<]+)<\\/playbackURI>/i) || [])[1] || '').replace(/&amp;/g, '&');
+                    var st = (blk.match(/<startTime[^>]*>([^<]+)<\/startTime>/i) || [])[1] || '';
+                    var et = (blk.match(/<endTime[^>]*>([^<]+)<\/endTime>/i) || [])[1] || '';
+                    var uri = ((blk.match(/<playbackURI[^>]*>([^<]+)<\/playbackURI>/i) || [])[1] || '').replace(/&amp;/g, '&');
                     if (!st || !et || !uri) continue;
                     var sMs = Date.parse(st);
                     var eMs = Date.parse(et);
                     if (isNaN(sMs) || isNaN(eMs)) continue;
-                    var sizeM = uri.match(/[?&]size=(\\d+)/i);
+                    var sizeM = uri.match(/[?&]size=(\d+)/i);
                     items.push({
                         id: 'direct-' + sMs + '-' + items.length,
                         trackId: trackId,
@@ -745,7 +799,7 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
     }
 
     // -------------------------------------------------------------------------
-    // Direct Browser/TV Subnet Scanner (when running without Vektor Bridge)
+    // Direct Browser/TV Subnet Scanner
     // -------------------------------------------------------------------------
 
     function probeSingleHostDirect(ip, done) {
@@ -758,7 +812,6 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
         }
         var timer = setTimeout(function () { finish(false, ''); }, 900);
 
-        // Probe Hikvision web favicon / login endpoint via Image load timing & fetch no-cors
         if (typeof fetch === 'function') {
             var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
             if (ctrl) setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, 850);
@@ -770,7 +823,7 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
             }).then(function () {
                 clearTimeout(timer);
                 finish(true, 'HTTP :80 (Hikvision / Веб-интерфейс)');
-            }).catch(function () {
+            }, function () {
                 clearTimeout(timer);
                 finish(false, '');
             });
@@ -778,7 +831,6 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
             var img = new Image();
             img.onload = function () { clearTimeout(timer); finish(true, 'HTTP :80'); };
             img.onerror = function () {
-                // On local LAN, immediate 401/404 image error in < 350ms often indicates live HTTP server vs timeout
                 var elapsed = Date.now() - startedAt;
                 clearTimeout(timer);
                 finish(elapsed < 280, 'HTTP :80 (Локальный узел)');
@@ -788,7 +840,7 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
     }
 
     function runDirectSubnetScan(subnetPrefix, onProgress, onComplete) {
-        var prefix = String(subnetPrefix || '192.168.1').replace(/\\.+$/, '');
+        var prefix = String(subnetPrefix || '192.168.1').replace(/\.+$/, '');
         var parts = prefix.split('.');
         if (parts.length !== 3) prefix = '192.168.1';
 
@@ -831,11 +883,12 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
     }
 
     // -------------------------------------------------------------------------
-    // Styles (10-Foot Dark Control Room, Zero Pills, Crisp Focus Rings)
+    // Styles (10-Foot Dark Control Room)
     // -------------------------------------------------------------------------
 
     function injectStyles() {
-        if (document.getElementById('vektor-cctv-styles')) return;
+        var existing = document.getElementById('vektor-cctv-styles');
+        if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
         var css = '' +
             '.vk-tv-root { padding: 0 2.5% 4em; color: #E2E8F0; font-variant-numeric: tabular-nums; }' +
             '.vk-tv-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 1em; padding: 1.1em 0 1.2em; border-bottom: 1px solid #1F2A3C; margin-bottom: 1.4em; }' +
@@ -858,7 +911,7 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
             '.vk-tv-card.focus, .vk-tv-card:hover { border-color: #FFFFFF; box-shadow: 0 0 0 3px #FFFFFF, 0 0 0 6px #2563EB; transform: scale(1.02); z-index: 5; position: relative; }' +
             '.vk-tv-thumb { position: relative; width: 100%; padding-top: 56.25%; background: #080B10; overflow: hidden; }' +
             '.vk-tv-thumb img { position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; display: block; }' +
-            '.vk-tv-thumb-placeholder { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0.4em; color: #475569; font-size: 0.9em; }' +
+            '.vk-tv-thumb-placeholder { position: absolute; top: 0; right: 0; bottom: 0; left: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0.4em; color: #475569; font-size: 0.9em; }' +
             '.vk-tv-thumb-osd { position: absolute; left: 0; right: 0; bottom: 0; padding: 1.6em 0.85em 0.6em; background: linear-gradient(to top, rgba(8,11,16,0.92), rgba(8,11,16,0)); display: flex; justify-content: space-between; align-items: flex-end; font-size: 0.85em; color: #CBD5E1; }' +
             '.vk-tv-card-body { padding: 0.85em 1em; display: flex; flex-direction: column; gap: 0.3em; }' +
             '.vk-tv-card-title { font-size: 1.08em; font-weight: 600; color: #FFFFFF; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }' +
@@ -1025,7 +1078,7 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
                             dev.channelCount = info.channelCount || dev.channelCount;
                             dev.deviceKind = dev.channelCount > 1 ? 'dvr' : 'camera';
                             dev.channelNames = [];
-                            if (Array.isArray(info.channels)) {
+                            if (Object.prototype.toString.call(info.channels) === '[object Array]') {
                                 for (var k = 0; k < info.channels.length; k++) {
                                     dev.channelNames.push(info.channels[k].name || ('Канал ' + pad2(k + 1)));
                                 }
@@ -1094,7 +1147,7 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
 
         function clearRefreshTimer() {
             if (refreshTimer) {
-                clearInterval(refreshTimer);
+                clearTrackedInterval(refreshTimer);
                 refreshTimer = null;
             }
         }
@@ -1133,7 +1186,7 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
                 '<div class="vk-tv-header">' +
                     '<div class="vk-tv-title-group">' +
                         '<div class="vk-tv-title">Vektor CCTV · Камеры</div>' +
-                        '<div class="vk-tv-subtitle">' + escHtml(cameras.length + ' кан. · ' + modeLabel) + '</div>' +
+                        '<div class="vk-tv-subtitle">' + escHtml('v' + PLUGIN_VERSION + ' · ' + cameras.length + ' кан. · ' + modeLabel) + '</div>' +
                     '</div>' +
                     '<div class="vk-tv-toolbar"></div>' +
                 '</div>'
@@ -1262,9 +1315,9 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
             var intervalSec = getPreviewIntervalSec();
             if (shouldUseBridge() && intervalSec > 0) {
                 refreshSnapshots(cameras);
-                refreshTimer = setInterval(function () {
+                refreshTimer = trackInterval(setInterval(function () {
                     refreshSnapshots(cameras);
-                }, Math.max(2000, intervalSec * 1000));
+                }, Math.max(2000, intervalSec * 1000)));
             }
         }
 
@@ -1308,22 +1361,10 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
             return this.render();
         };
 
-        this.start = function () {
-            bindController();
-        };
-
-        this.pause = function () {
-            clearRefreshTimer();
-        };
-
-        this.stop = function () {
-            clearRefreshTimer();
-        };
-
-        this.render = function () {
-            return scroll.render();
-        };
-
+        this.start = function () { bindController(); };
+        this.pause = function () { clearRefreshTimer(); };
+        this.stop = function () { clearRefreshTimer(); };
+        this.render = function () { return scroll.render(); };
         this.destroy = function () {
             destroyed = true;
             clearRefreshTimer();
@@ -1398,7 +1439,7 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
 
         function stopTick() {
             if (tickTimer) {
-                clearInterval(tickTimer);
+                clearTrackedInterval(tickTimer);
                 tickTimer = null;
             }
         }
@@ -1494,9 +1535,9 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
 
             if (shouldUseBridge() && slice.length > 0) {
                 refreshPageFrames(slice);
-                tickTimer = setInterval(function () {
+                tickTimer = trackInterval(setInterval(function () {
                     refreshPageFrames(slice);
-                }, 1400);
+                }, 1400));
             }
         }
 
@@ -1538,7 +1579,7 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
         var cameras = [];
         var selectedCam = null;
         var selectedDate = runtimeState.lastArchiveDate || formatLocalDateYmd(new Date());
-        var filterType = 'all'; // all | motion | continuous
+        var filterType = 'all';
         var loading = false;
         var segments = [];
         var searchError = '';
@@ -1547,8 +1588,7 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
         function buildDateChoices() {
             var arr = [];
             for (var i = 0; i < 14; i++) {
-                var d = new Date(Date.now() - i * 86400000);
-                arr.push(formatLocalDateYmd(d));
+                arr.push(formatLocalDateYmd(new Date(Date.now() - i * 86400000)));
             }
             return arr;
         }
@@ -1569,7 +1609,7 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
                 if (destroyed) return;
                 loading = false;
                 if (res && res.ok) {
-                    segments = Array.isArray(res.items) ? res.items : [];
+                    segments = Object.prototype.toString.call(res.items) === '[object Array]' ? res.items : [];
                     searchError = '';
                 } else {
                     segments = [];
@@ -1588,7 +1628,7 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
                 free: true,
                 nosave: true
             }, function (val) {
-                var m = String(val || '').trim().match(/^(\\d{1,2})[:.](\\d{2})$/);
+                var m = String(val || '').trim().match(/^(\d{1,2})[:.](\d{2})$/);
                 if (!m) {
                     notify('Введите время в формате ЧЧ:ММ, например 14:30');
                     return;
@@ -1666,7 +1706,7 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
             customRow.on('hover:enter', function () {
                 Lampa.Modal.close();
                 Lampa.Input.edit({ title: 'Дата архива (ГГГГ-ММ-ДД)', value: selectedDate, free: true, nosave: true }, function (v) {
-                    if (/^\\d{4}-\\d{2}-\\d{2}$/.test(String(v || '').trim())) {
+                    if (/^\d{4}-\d{2}-\d{2}$/.test(String(v || '').trim())) {
                         selectedDate = String(v).trim();
                         runtimeState.lastArchiveDate = selectedDate;
                         loadSegments();
@@ -1688,11 +1728,13 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
         function renderArchive() {
             html.empty();
 
-            var filtered = segments.filter(function (s) {
-                if (filterType === 'all') return true;
-                if (filterType === 'motion') return s.recordType === 'motion' || s.recordType === 'alarm';
-                return s.recordType === 'continuous';
-            });
+            var filtered = [];
+            for (var fi0 = 0; fi0 < segments.length; fi0++) {
+                var seg0 = segments[fi0];
+                if (filterType === 'all') filtered.push(seg0);
+                else if (filterType === 'motion' && (seg0.recordType === 'motion' || seg0.recordType === 'alarm')) filtered.push(seg0);
+                else if (filterType === 'continuous' && seg0.recordType === 'continuous') filtered.push(seg0);
+            }
 
             var header = $(
                 '<div class="vk-tv-header">' +
@@ -1733,7 +1775,6 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
                 return;
             }
 
-            // Filter row
             var filterRow = $('<div class="vk-tv-toolbar" style="margin-bottom:1.1em;"></div>');
             var filters = [
                 { id: 'all', label: 'Все записи (' + segments.length + ')' },
@@ -1749,7 +1790,6 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
             }
             html.append(filterRow);
 
-            // 24-hour visual timeline
             var tlBox = $(
                 '<div class="vk-tv-timeline-box">' +
                     '<div style="display:flex;justify-content:space-between;font-size:0.9em;color:#CBD5E1;">' +
@@ -1779,7 +1819,6 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
 
             if (searchError) {
                 html.append('<div class="vk-tv-notice"><span class="vk-tv-status-warn">Примечание:</span> ' + escHtml(searchError) + '</div>');
-                // Provide direct hourly quick-jump list so user can still play any hour on Hikvision DVR
                 html.append('<div class="vk-tv-section-label">Быстрый запуск записи с регистратора по часам (прямой трек Hikvision)</div>');
                 var hourList = $('<div class="vk-tv-list"></div>');
                 var dParts = selectedDate.split('-');
@@ -1821,21 +1860,20 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
             }
 
             var listEl = $('<div class="vk-tv-list"></div>');
-            // Show newest recordings first for convenient TV browsing
             var displayList = filtered.slice().reverse();
             for (var si = 0; si < displayList.length; si++) {
-                (function (seg) {
-                    var typeLabel = seg.recordType === 'alarm' ? 'Тревога' : (seg.recordType === 'motion' ? 'Движение' : 'Постоянная');
-                    var typeCls = seg.recordType === 'alarm' ? 'vk-tv-status-err' : (seg.recordType === 'motion' ? 'vk-tv-status-warn' : 'vk-tv-status-ok');
+                (function (segItem) {
+                    var typeLabel = segItem.recordType === 'alarm' ? 'Тревога' : (segItem.recordType === 'motion' ? 'Движение' : 'Постоянная');
+                    var typeCls = segItem.recordType === 'alarm' ? 'vk-tv-status-err' : (segItem.recordType === 'motion' ? 'vk-tv-status-warn' : 'vk-tv-status-ok');
                     var row = $(
                         '<div class="vk-tv-row selector">' +
                             '<div class="vk-tv-row-main">' +
                                 '<div class="vk-tv-row-title">' +
-                                    escHtml(formatIsoToLocalHms(seg.startTime) + ' — ' + formatIsoToLocalHms(seg.endTime)) +
+                                    escHtml(formatIsoToLocalHms(segItem.startTime) + ' — ' + formatIsoToLocalHms(segItem.endTime)) +
                                 '</div>' +
                                 '<div class="vk-tv-row-sub">' +
                                     '<span class="' + typeCls + '">' + escHtml(typeLabel) + '</span> · ' +
-                                    escHtml('Длительность ' + formatDuration(seg.durationSec) + ' · ' + formatBytes(seg.sizeBytes) + ' · Трек ' + (seg.trackId || '')) +
+                                    escHtml('Длительность ' + formatDuration(segItem.durationSec) + ' · ' + formatBytes(segItem.sizeBytes) + ' · Трек ' + (segItem.trackId || '')) +
                                 '</div>' +
                             '</div>' +
                             '<div class="vk-tv-row-right">' + ICON_PLAY + '</div>' +
@@ -1843,7 +1881,7 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
                     );
                     row.on('hover:focus', function () { scroll.update(row, true); });
                     row.on('hover:enter', function () {
-                        playHikvisionArchiveSegment(selectedCam, seg, filtered);
+                        playHikvisionArchiveSegment(selectedCam, segItem, filtered);
                     });
                     listEl.append(row);
                 })(displayList[si]);
@@ -1921,7 +1959,7 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
                 httpJson('POST', getBridgeUrl() + '/api/lampa/scan', { subnetCidr: subnet + '.0/24' }, 25000, function (res) {
                     if (destroyed) return;
                     scanning = false;
-                    discovered = (res && Array.isArray(res.devices)) ? res.devices : [];
+                    discovered = (res && Object.prototype.toString.call(res.devices) === '[object Array]') ? res.devices : [];
                     scanProgressText = discovered.length > 0
                         ? ('Найдено устройств в сети: ' + discovered.length)
                         : 'Новых устройств в подсети не найдено';
@@ -1950,16 +1988,17 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
                     if (destroyed) return;
                     scanning = false;
                     cancelDirectScan = null;
-                    discovered = foundList.map(function (item) {
-                        return {
-                            ip: item.ip,
+                    discovered = [];
+                    for (var k = 0; k < foundList.length; k++) {
+                        discovered.push({
+                            ip: foundList[k].ip,
                             manufacturer: 'Локальное устройство',
-                            model: item.hint || 'HTTP :80',
+                            model: foundList[k].hint || 'HTTP :80',
                             deviceKind: 'dvr',
                             defaultChannels: 8,
                             discoveryMethod: 'Прямой опрос ТВ'
-                        };
-                    });
+                        });
+                    }
                     scanProgressText = discovered.length > 0
                         ? ('Найдено узлов в сети: ' + discovered.length)
                         : 'В подсети ' + subnet + '.0/24 активных веб-узлов не найдено. Проверьте подсеть в настройках.';
@@ -2002,8 +2041,8 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
                     free: true,
                     nosave: true
                 }, function (v) {
-                    var clean = String(v || '').trim().replace(/\\.0\\/24$/, '').replace(/\\.+$/, '');
-                    if (/^\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$/.test(clean)) {
+                    var clean = String(v || '').trim().replace(/\.0\/24$/, '').replace(/\.+$/, '');
+                    if (/^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(clean)) {
                         setPref(KEYS.SCAN_SUBNET, clean);
                         renderDevices();
                         bindCtrl();
@@ -2123,7 +2162,7 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
     }
 
     // -------------------------------------------------------------------------
-    // Quick Settings Modal (accessible from toolbar + Lampa.SettingsApi)
+    // Quick Settings Modal (includes Check for Updates via VektorLampaLoader)
     // -------------------------------------------------------------------------
 
     function openQuickSettingsModal(onDone) {
@@ -2154,7 +2193,7 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
 
             addRow('Адрес сервера Vektor NVR (шлюз)', 'Опционально: для HLS и архива ISAPI на всех ТВ', getBridgeUrl() || 'Не задан', function () {
                 Lampa.Input.edit({ title: 'URL Vektor NVR (напр. http://192.168.1.10:3000)', value: getBridgeUrl(), free: true, nosave: true }, function (v) {
-                    setPref(KEYS.BRIDGE, String(v || '').trim().replace(/\\/+$/, ''));
+                    setPref(KEYS.BRIDGE, String(v || '').trim().replace(/\/+$/, ''));
                     Lampa.Modal.close();
                     render();
                 });
@@ -2189,6 +2228,31 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
                 });
             });
 
+            var loaderMeta = (window.VektorLampaLoader && window.VektorLampaLoader.getMeta)
+                ? window.VektorLampaLoader.getMeta()
+                : null;
+            var verSub = 'Установлена v' + PLUGIN_VERSION + (loaderMeta && loaderMeta.sha ? (' · #' + String(loaderMeta.sha).slice(0, 7)) : '');
+            addRow('Проверить обновление плагина', verSub, 'Обновить', function () {
+                if (!window.VektorLampaLoader || typeof window.VektorLampaLoader.checkForUpdate !== 'function') {
+                    notify('Установлена версия v' + PLUGIN_VERSION + ' (подключите через lampa.js для автообновлений)');
+                    return;
+                }
+                notify('Проверка обновлений Vektor CCTV...');
+                window.VektorLampaLoader.checkForUpdate(function (info) {
+                    if (!info || !info.ok) {
+                        notify('Не удалось проверить обновление: ' + (info && info.error ? info.error : 'нет сети'));
+                        return;
+                    }
+                    if (info.hasUpdate) {
+                        notify('Найдено обновление v' + (info.remoteVersion || PLUGIN_VERSION) + ', загружаю...');
+                        Lampa.Modal.close();
+                        window.VektorLampaLoader.applyUpdateAndReload(info.remoteSha);
+                    } else {
+                        notify('Установлена актуальная версия v' + PLUGIN_VERSION);
+                    }
+                });
+            });
+
             Lampa.Modal.open({
                 title: 'Настройки Vektor CCTV v' + PLUGIN_VERSION,
                 html: wrap,
@@ -2204,91 +2268,122 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
     }
 
     // -------------------------------------------------------------------------
-    // Register in Lampa SettingsApi + Sidebar Menu + Components
+    // Register SettingsApi + Header Action Button (.head__actions) + Sidebar Menu
     // -------------------------------------------------------------------------
 
     function registerSettings() {
         if (!window.Lampa || !Lampa.SettingsApi || !Lampa.SettingsApi.addComponent) return;
 
-        Lampa.SettingsApi.addComponent({
-            component: 'vektor_cctv_settings',
-            name: 'Vektor CCTV',
-            icon: ICON_CCTV
-        });
+        try {
+            Lampa.SettingsApi.addComponent({
+                component: 'vektor_cctv_settings',
+                name: 'Vektor CCTV',
+                icon: ICON_CCTV
+            });
 
-        Lampa.SettingsApi.addParam({
-            component: 'vektor_cctv_settings',
-            param: {
-                name: KEYS.MODE,
-                type: 'select',
-                values: {
-                    auto: 'Авто (Шлюз + Прямой)',
-                    direct: 'Напрямую к Hikvision (RTSP)',
-                    bridge: 'Только шлюз Vektor NVR (HLS)'
+            Lampa.SettingsApi.addParam({
+                component: 'vektor_cctv_settings',
+                param: {
+                    name: KEYS.MODE,
+                    type: 'select',
+                    values: {
+                        auto: 'Авто (Шлюз + Прямой)',
+                        direct: 'Напрямую к Hikvision (RTSP)',
+                        bridge: 'Только шлюз Vektor NVR (HLS)'
+                    },
+                    default: 'auto'
                 },
-                default: 'auto'
-            },
-            field: {
-                name: 'Режим подключения',
-                description: 'Авто использует локальный шлюз Vektor NVR для Smart TV/браузера или прямой RTSP'
-            }
-        });
+                field: {
+                    name: 'Режим подключения',
+                    description: 'Авто использует локальный шлюз Vektor NVR для Smart TV/браузера или прямой RTSP'
+                }
+            });
 
-        Lampa.SettingsApi.addParam({
-            component: 'vektor_cctv_settings',
-            param: {
-                name: KEYS.BRIDGE,
-                type: 'input',
-                values: '',
-                default: DEFAULT_BRIDGE_URL
-            },
-            field: {
-                name: 'Адрес шлюза Vektor NVR',
-                description: 'Например http://192.168.1.10:3000 (для HLS-потоков и архива Hikvision на любом ТВ)'
-            }
-        });
+            Lampa.SettingsApi.addParam({
+                component: 'vektor_cctv_settings',
+                param: {
+                    name: KEYS.BRIDGE,
+                    type: 'input',
+                    values: '',
+                    default: DEFAULT_BRIDGE_URL
+                },
+                field: {
+                    name: 'Адрес шлюза Vektor NVR',
+                    description: 'Например http://192.168.1.10:3000 (для HLS-потоков и архива Hikvision на любом ТВ)'
+                }
+            });
 
-        Lampa.SettingsApi.addParam({
-            component: 'vektor_cctv_settings',
-            param: {
-                name: KEYS.QUALITY,
-                type: 'select',
-                values: { main: 'HD (Основной поток)', sub: 'SD (Дополнительный поток)' },
-                default: 'main'
-            },
-            field: {
-                name: 'Качество видео по умолчанию',
-                description: 'Можно также переключать прямо во время просмотра в плеере Lampa'
-            }
-        });
+            Lampa.SettingsApi.addParam({
+                component: 'vektor_cctv_settings',
+                param: {
+                    name: KEYS.QUALITY,
+                    type: 'select',
+                    values: { main: 'HD (Основной поток)', sub: 'SD (Дополнительный поток)' },
+                    default: 'main'
+                },
+                field: {
+                    name: 'Качество видео по умолчанию',
+                    description: 'Можно также переключать прямо во время просмотра в плеере Lampa'
+                }
+            });
 
-        Lampa.SettingsApi.addParam({
-            component: 'vektor_cctv_settings',
-            param: {
-                name: KEYS.PLAYER_MODE,
-                type: 'select',
-                values: { auto: 'Авто', hls: 'Встроенный HLS-плеер', rtsp: 'Прямой RTSP (внешний плеер)' },
-                default: 'auto'
-            },
-            field: {
-                name: 'Способ воспроизведения',
-                description: 'Для Tizen/WebOS/браузера используйте Авто или HLS; для VLC на Android TV можно выбрать RTSP'
-            }
-        });
+            Lampa.SettingsApi.addParam({
+                component: 'vektor_cctv_settings',
+                param: {
+                    name: KEYS.PLAYER_MODE,
+                    type: 'select',
+                    values: { auto: 'Авто', hls: 'Встроенный HLS-плеер', rtsp: 'Прямой RTSP (внешний плеер)' },
+                    default: 'auto'
+                },
+                field: {
+                    name: 'Способ воспроизведения',
+                    description: 'Для Tizen/WebOS/браузера используйте Авто или HLS; для VLC на Android TV можно выбрать RTSP'
+                }
+            });
 
-        Lampa.SettingsApi.addParam({
-            component: 'vektor_cctv_settings',
-            param: {
-                name: KEYS.SCAN_SUBNET,
-                type: 'input',
-                values: '',
-                default: '192.168.1'
-            },
-            field: {
-                name: 'Подсеть для сканирования',
-                description: 'Первые три числа локальной сети, например 192.168.1 или 192.168.0'
-            }
-        });
+            Lampa.SettingsApi.addParam({
+                component: 'vektor_cctv_settings',
+                param: {
+                    name: KEYS.SCAN_SUBNET,
+                    type: 'input',
+                    values: '',
+                    default: '192.168.1'
+                },
+                field: {
+                    name: 'Подсеть для сканирования',
+                    description: 'Первые три числа локальной сети, например 192.168.1 или 192.168.0'
+                }
+            });
+
+            Lampa.SettingsApi.addParam({
+                component: 'vektor_cctv_settings',
+                param: {
+                    name: 'vektor_cctv_check_update',
+                    type: 'button'
+                },
+                field: {
+                    name: 'Проверить обновление (v' + PLUGIN_VERSION + ')',
+                    description: 'Загрузить свежую версию плагина с GitHub / jsDelivr без переустановки ссылки'
+                },
+                onChange: function () {
+                    if (window.VektorLampaLoader && typeof window.VektorLampaLoader.checkForUpdate === 'function') {
+                        notify('Проверка обновлений...');
+                        window.VektorLampaLoader.checkForUpdate(function (info) {
+                            if (info && info.ok && info.hasUpdate) {
+                                notify('Обновление v' + (info.remoteVersion || '') + ' найдено, применяю...');
+                                window.VektorLampaLoader.applyUpdateAndReload(info.remoteSha);
+                            } else if (info && info.ok) {
+                                notify('У вас уже последняя версия v' + PLUGIN_VERSION);
+                            } else {
+                                notify('Ошибка проверки обновлений');
+                            }
+                        });
+                    } else {
+                        notify('Версия v' + PLUGIN_VERSION);
+                    }
+                }
+            });
+        } catch (e) {}
     }
 
     function openHomeScreen() {
@@ -2300,8 +2395,25 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
         });
     }
 
+    function addHeaderButton() {
+        if (typeof window.$ !== 'function') return;
+        var headActions = $('.head__actions').eq(0);
+        if (!headActions.length) return;
+        headActions.find('.vektor-head-btn').remove();
+
+        var btn = $(
+            '<div class="head__action selector vektor-head-btn" title="Vektor CCTV">' +
+                ICON_CCTV +
+            '</div>'
+        );
+        btn.on('hover:enter', openHomeScreen);
+        headActions.append(btn);
+    }
+
     function addMenuButton() {
-        // Method 1: Newer Lampa.Menu.add API
+        if (typeof window.$ === 'function') {
+            $('.menu .menu__list [data-action="vektor_cctv"]').remove();
+        }
         if (window.Lampa && Lampa.Menu && typeof Lampa.Menu.add === 'function') {
             try {
                 Lampa.Menu.add({
@@ -2310,14 +2422,12 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
                     onSelect: openHomeScreen
                 });
                 return;
-            } catch (e) {
-                // fallback to DOM menu injection
-            }
+            } catch (e) {}
         }
 
-        // Method 2: Classic Lampa left sidebar .menu .menu__list injection
+        if (typeof window.$ !== 'function') return;
         var menuList = $('.menu .menu__list').eq(0);
-        if (!menuList.length || menuList.find('[data-action="vektor_cctv"]').length) return;
+        if (!menuList.length) return;
 
         var item = $(
             '<li class="menu__item selector" data-action="vektor_cctv">' +
@@ -2329,10 +2439,42 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
         menuList.append(item);
     }
 
+    function destroyPlugin() {
+        for (var i = 0; i < runtimeState.activeTimers.length; i++) {
+            try { clearInterval(runtimeState.activeTimers[i]); } catch (e) {}
+        }
+        runtimeState.activeTimers = [];
+        if (runtimeState.bootFallbackTimer) {
+            clearTimeout(runtimeState.bootFallbackTimer);
+            runtimeState.bootFallbackTimer = null;
+        }
+        if (typeof window.$ === 'function') {
+            try { $('.head__actions .vektor-head-btn').remove(); } catch (e2) {}
+            try { $('.menu .menu__list [data-action="vektor_cctv"]').remove(); } catch (e3) {}
+        }
+        if (window.Lampa && Lampa.Modal && typeof Lampa.Modal.close === 'function') {
+            try { Lampa.Modal.close(); } catch (e4) {}
+        }
+        var styleEl = document.getElementById('vektor-cctv-styles');
+        if (styleEl && styleEl.parentNode) styleEl.parentNode.removeChild(styleEl);
+    }
+
+    window.__VEKTOR_DESTROY__ = destroyPlugin;
+    window.VektorLampa = {
+        VERSION: PLUGIN_VERSION,
+        ID: PLUGIN_ID,
+        open: openHomeScreen,
+        destroy: destroyPlugin
+    };
+
     function startPlugin() {
+        if (MY_BOOT_SEQ !== window.__VEKTOR_BOOT_SEQ__) return;
+        if (runtimeState.booted) return;
+        if (!window.Lampa || !Lampa.Component) return;
+        runtimeState.booted = true;
+
         injectStyles();
 
-        // Preserve default bridge URL on first run when loaded from Vektor NVR
         if (DEFAULT_BRIDGE_URL && !getPref(KEYS.BRIDGE, '')) {
             setPref(KEYS.BRIDGE, DEFAULT_BRIDGE_URL);
         }
@@ -2343,23 +2485,30 @@ export function buildLampaTvPluginScript(defaultBridgeUrl: string): string {
         Lampa.Component.add('vektor_cctv_devices', VektorDevicesComponent);
 
         registerSettings();
+        addHeaderButton();
         addMenuButton();
 
-        // Also re-ensure menu button if Lampa rebuilds sidebar
         if (Lampa.Listener && Lampa.Listener.follow) {
             Lampa.Listener.follow('menu', function (e) {
-                if (e && e.type === 'end') addMenuButton();
+                if (MY_BOOT_SEQ !== window.__VEKTOR_BOOT_SEQ__) return;
+                if (e && e.type === 'end') {
+                    addMenuButton();
+                    addHeaderButton();
+                }
             });
         }
     }
 
     if (window.appready) {
         startPlugin();
-    } else if (window.Lampa && Lampa.Listener) {
-        Lampa.Listener.follow('app', function (e) {
-            if (e && e.type === 'ready') startPlugin();
-        });
+    } else {
+        if (window.Lampa && Lampa.Listener && Lampa.Listener.follow) {
+            Lampa.Listener.follow('app', function (e) {
+                if (e && e.type === 'ready') startPlugin();
+            });
+        }
+        runtimeState.bootFallbackTimer = setTimeout(function () {
+            startPlugin();
+        }, 1200);
     }
 })();
-`;
-}

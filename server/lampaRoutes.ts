@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type express from 'express';
 import {
   fetchHikvisionIsapiPicture,
@@ -11,9 +13,27 @@ import {
   LampaHlsManager,
   searchHikvisionRecordings,
 } from './hikvisionArchive.ts';
-import { buildLampaTvPluginScript } from './lampaPluginTemplate.ts';
 import { discoverRealNetworkDevices } from './scanner.ts';
 import { nvrStore } from './store.ts';
+
+function readProjectLampaAsset(filename: string): string | null {
+  const safeName = path.basename(filename);
+  const candidates = [
+    path.resolve(process.cwd(), safeName),
+    path.resolve(process.cwd(), 'public', safeName),
+    path.resolve(process.cwd(), 'dist', safeName),
+  ];
+  for (const filePath of candidates) {
+    try {
+      if (fs.existsSync(filePath)) {
+        return fs.readFileSync(filePath, 'utf8');
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+  return null;
+}
 
 interface DeviceTokenEntry {
   ip: string;
@@ -60,16 +80,67 @@ export function registerLampaRoutes(
   };
 
   app.use('/lampa', applyLampaCors);
+  app.use('/lampa.js', applyLampaCors);
+  app.use('/vektor_lampa.js', applyLampaCors);
+  app.use('/lampa_version.json', applyLampaCors);
   app.use('/api/lampa', applyLampaCors);
 
-  // Serve ready-to-install Lampa TV plugin JS (also downloadable as standalone file)
+  // Permanent auto-updating loader (/lampa.js)
+  app.get('/lampa.js', (req, res) => {
+    const content = readProjectLampaAsset('lampa.js');
+    if (!content) {
+      res.status(404).send('// lampa.js not found');
+      return;
+    }
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+    if (req.query.download === '1' || req.query.download === 'true') {
+      res.setHeader('Content-Disposition', 'attachment; filename="lampa.js"');
+    }
+    res.send(content);
+  });
+
+  // Main strict-ES5 plugin script (/vektor_lampa.js)
+  app.get('/vektor_lampa.js', (req, res) => {
+    const content = readProjectLampaAsset('vektor_lampa.js');
+    if (!content) {
+      res.status(404).send('// vektor_lampa.js not found');
+      return;
+    }
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+    if (req.query.download === '1' || req.query.download === 'true') {
+      res.setHeader('Content-Disposition', 'attachment; filename="vektor_lampa.js"');
+    }
+    res.send(content);
+  });
+
+  // Version manifest (/lampa_version.json)
+  app.get('/lampa_version.json', (_req, res) => {
+    const content = readProjectLampaAsset('lampa_version.json');
+    if (!content) {
+      res.status(404).json({ error: 'lampa_version.json not found' });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+    res.send(content);
+  });
+
+  // Compatibility direct endpoint (/lampa/vektor-tv.js) with optional auto-bridge preset
   app.get('/lampa/vektor-tv.js', (req, res) => {
     const standalone = req.query.standalone === '1' || req.query.standalone === 'true';
     const download = req.query.download === '1' || req.query.download === 'true';
-    let defaultBridge = '';
+    const body = readProjectLampaAsset('vektor_lampa.js');
+    if (!body) {
+      res.status(404).send('// vektor_lampa.js not found');
+      return;
+    }
 
+    let prefix = '';
     if (!standalone) {
       const explicitBridge = typeof req.query.bridge === 'string' ? req.query.bridge.trim() : '';
+      let defaultBridge = '';
       if (explicitBridge && /^https?:\/\/[a-zA-Z0-9._:-]+$/i.test(explicitBridge)) {
         defaultBridge = explicitBridge.replace(/\/+$/, '');
       } else {
@@ -77,15 +148,15 @@ export function registerLampaRoutes(
         const host = req.get('host') || '127.0.0.1:3000';
         defaultBridge = `${proto}://${host}`;
       }
+      prefix = `window.__VEKTOR_DEFAULT_BRIDGE__ = ${JSON.stringify(defaultBridge)};\n`;
     }
 
-    const script = buildLampaTvPluginScript(defaultBridge);
     res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Cache-Control', 'no-cache, must-revalidate');
     if (download) {
-      res.setHeader('Content-Disposition', 'attachment; filename="vektor-tv.js"');
+      res.setHeader('Content-Disposition', 'attachment; filename="vektor_lampa.js"');
     }
-    res.send(script);
+    res.send(prefix + body);
   });
 
   app.get('/api/lampa/ping', (_req, res) => {

@@ -68,7 +68,20 @@ function buildLampaSimulatorSrcDoc(originUrl: string): string {
   .menu__item.focus, .menu__item:hover { background: #FFFFFF; color: #080B10; }
   .menu__ico { width: 20px; height: 20px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
   .menu__ico svg { width: 18px; height: 18px; }
-  .lampa-main { flex: 1; min-width: 0; height: 100%; overflow-y: auto; position: relative; background: #080B10; }
+  .lampa-main-col { flex: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; }
+  .lampa-head {
+    height: 44px; flex-shrink: 0; background: #0B1018; border-bottom: 1px solid #1F2A3C;
+    padding: 0 16px; display: flex; align-items: center; justify-content: space-between;
+  }
+  .lampa-head-title { font-size: 13px; font-weight: 600; color: #94A3B8; }
+  .head__actions { display: flex; align-items: center; gap: 8px; }
+  .head__action {
+    width: 32px; height: 32px; border-radius: 6px; display: flex; align-items: center; justify-content: center;
+    background: #151C28; border: 1px solid #263449; color: #E2E8F0; cursor: pointer;
+  }
+  .head__action.focus, .head__action:hover { background: #FFFFFF; color: #080B10; }
+  .head__action svg { width: 17px; height: 17px; }
+  .lampa-main { flex: 1; min-width: 0; overflow-y: auto; position: relative; background: #080B10; }
   .lampa-modal-backdrop {
     position: fixed; inset: 0; background: rgba(4, 7, 12, 0.82);
     display: flex; align-items: center; justify-content: center; z-index: 60; padding: 16px;
@@ -133,7 +146,13 @@ function buildLampaSimulatorSrcDoc(originUrl: string): string {
       <li class="menu__item" data-static="1"><div class="menu__text">Сериалы</div></li>
     </ul>
   </aside>
-  <main class="lampa-main" id="lampa-content"></main>
+  <div class="lampa-main-col">
+    <div class="lampa-head">
+      <div class="lampa-head-title">Lampa TV · Автообновляемый загрузчик lampa.js</div>
+      <div class="head__actions"></div>
+    </div>
+    <main class="lampa-main" id="lampa-content"></main>
+  </div>
 </div>
 <div class="lampa-loader" id="lampa-loader">Загрузка...</div>
 <div class="lampa-noty" id="lampa-noty"></div>
@@ -576,13 +595,15 @@ function buildLampaSimulatorSrcDoc(originUrl: string): string {
   window.appready = true;
 })();
 </script>
-<script src=${JSON.stringify(`${cleanOrigin}/lampa/vektor-tv.js?bridge=${encodeURIComponent(cleanOrigin)}`)}></script>
+<script src=${JSON.stringify(`${cleanOrigin}/lampa.js?bridge=${encodeURIComponent(cleanOrigin)}`)}></script>
 <script>
-  setTimeout(function () {
-    if (window.Lampa && window.Lampa.Activity) {
-      window.Lampa.Activity.push({ url: '', title: 'Vektor CCTV', component: 'vektor_cctv_home', page: 1 });
+  (function waitForVektor(tries) {
+    if (window.VektorLampa && typeof window.VektorLampa.open === 'function') {
+      window.VektorLampa.open();
+      return;
     }
-  }, 80);
+    if (tries > 0) setTimeout(function () { waitForVektor(tries - 1); }, 150);
+  })(40);
 </script>
 </body>
 </html>`;
@@ -630,7 +651,25 @@ export const LampaTvPluginView: React.FC<LampaTvPluginViewProps> = ({
   const [selectedOrigin, setSelectedOrigin] = useState<string>(
     lanHosts[0]?.host || (typeof window !== 'undefined' ? window.location.origin : 'http://192.168.1.10:3000')
   );
-  const [copiedKey, setCopiedKey] = useState<'hybrid' | 'standalone' | null>(null);
+  const [ghUser, setGhUser] = useState<string>(() => {
+    try { return window.localStorage.getItem('vektor_gh_user') || ''; } catch { return ''; }
+  });
+  const [ghRepo, setGhRepo] = useState<string>(() => {
+    try { return window.localStorage.getItem('vektor_gh_repo') || 'vektor-nvr'; } catch { return 'vektor-nvr'; }
+  });
+  const [copiedKey, setCopiedKey] = useState<'pages' | 'cdn' | 'local' | null>(null);
+
+  const handleGhUserChange = (val: string) => {
+    const clean = val.replace(/[^a-zA-Z0-9_-]/g, '');
+    setGhUser(clean);
+    try { window.localStorage.setItem('vektor_gh_user', clean); } catch {}
+  };
+
+  const handleGhRepoChange = (val: string) => {
+    const clean = val.replace(/[^a-zA-Z0-9_.-]/g, '');
+    setGhRepo(clean);
+    try { window.localStorage.setItem('vektor_gh_repo', clean); } catch {}
+  };
 
   // Hikvision ISAPI Archive tester state
   const [testCameraId, setTestCameraId] = useState<string>(cameras[0]?.id || '__manual__');
@@ -648,13 +687,16 @@ export const LampaTvPluginView: React.FC<LampaTvPluginViewProps> = ({
     trackIdUsed?: string;
   } | null>(null);
 
-  const pluginUrl = `${selectedOrigin}/lampa/vektor-tv.js`;
-  const standaloneUrl = `${selectedOrigin}/lampa/vektor-tv.js?standalone=1`;
+  const displayGhUser = ghUser.trim() || 'ВАШ_ЛОГИН';
+  const displayGhRepo = ghRepo.trim() || 'vektor-nvr';
+  const githubPagesUrl = `https://${displayGhUser}.github.io/${displayGhRepo}/lampa.js`;
+  const jsdelivrUrl = `https://cdn.jsdelivr.net/gh/${displayGhUser}/${displayGhRepo}@main/lampa.js`;
+  const localLoaderUrl = `${selectedOrigin}/lampa.js`;
 
   const simOrigin = typeof window !== 'undefined' ? window.location.origin : selectedOrigin;
   const simulatorDoc = useMemo(() => buildLampaSimulatorSrcDoc(simOrigin), [simOrigin]);
 
-  const copyText = (key: 'hybrid' | 'standalone', text: string, label: string) => {
+  const copyText = (key: 'pages' | 'cdn' | 'local', text: string, label: string) => {
     navigator.clipboard?.writeText(text).catch(() => {});
     setCopiedKey(key);
     onNotify(`${label} скопирована в буфер обмена`);
@@ -724,72 +766,130 @@ export const LampaTvPluginView: React.FC<LampaTvPluginViewProps> = ({
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <a
-              href={`/lampa/vektor-tv.js?download=1&bridge=${encodeURIComponent(selectedOrigin)}`}
-              download="vektor-tv.js"
+              href="/lampa.js?download=1"
+              download="lampa.js"
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-md transition-colors whitespace-nowrap"
             >
               <Download className="w-3.5 h-3.5" />
-              Скачать vektor-tv.js
+              Скачать lampa.js
             </a>
             <a
-              href="/lampa/vektor-tv.js?download=1&standalone=1"
-              download="vektor-tv-standalone.js"
+              href="/vektor_lampa.js?download=1"
+              download="vektor_lampa.js"
               className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-[#151C28] hover:bg-[#1F2A3C] border border-[#263449] text-[#CBD5E1] rounded-md transition-colors whitespace-nowrap"
             >
               <Download className="w-3.5 h-3.5 text-[#8B9BB4]" />
-              Автономный .js (без ПК)
+              Скачать vektor_lampa.js
             </a>
           </div>
         </div>
 
-        {/* Network Address Selector + Copyable URL */}
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-          <div>
-            <label className="block text-xs text-[#8B9BB4] mb-1.5">Сетевой адрес этого ПК в локальной сети</label>
-            <select
-              value={selectedOrigin}
-              onChange={(e) => setSelectedOrigin(e.target.value)}
-              className="w-full px-3 py-2 text-xs font-mono bg-[#080B10] border border-[#1F2A3C] rounded-md text-white focus:outline-none focus:border-[#2563EB]"
-            >
-              {lanHosts.map((h) => (
-                <option key={h.host} value={h.host}>
-                  {h.label}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="lg:col-span-2">
-            <label className="block text-xs text-[#8B9BB4] mb-1.5">
-              Ссылка плагина для вставки в Lampa TV (Настройки → Расширения → Добавить плагин)
-            </label>
-            <div className="flex items-center gap-2">
+        {/* Permanent Auto-Updating URLs (GitHub Pages + jsDelivr) */}
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs text-[#8B9BB4] mb-1">Ваш логин GitHub (для постоянной короткой ссылки)</label>
               <input
                 type="text"
-                readOnly
-                value={pluginUrl}
-                className="flex-1 px-3 py-2 text-xs font-mono bg-[#080B10] border border-[#1F2A3C] rounded-md text-[#E2E8F0] focus:outline-none"
+                value={ghUser}
+                onChange={(e) => handleGhUserChange(e.target.value)}
+                placeholder="например raufhasanov"
+                className="w-full px-3 py-2 text-xs font-mono bg-[#080B10] border border-[#1F2A3C] rounded-md text-white focus:outline-none focus:border-[#2563EB]"
               />
-              <button
-                type="button"
-                onClick={() => copyText('hybrid', pluginUrl, 'Ссылка плагина Lampa TV')}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[#151C28] hover:bg-[#1F2A3C] border border-[#263449] text-white rounded-md whitespace-nowrap"
-              >
-                {copiedKey === 'hybrid' ? <Check className="w-3.5 h-3.5 text-[#4ADE80]" /> : <Copy className="w-3.5 h-3.5" />}
-                Копировать URL
-              </button>
             </div>
-            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#64748B]">
-              <span>
-                Режим «Авто» использует локальный шлюз для HLS/архива на Tizen/WebOS/браузере и прямой RTSP при отсутствии ПК.
-              </span>
-              <button
-                type="button"
-                onClick={() => copyText('standalone', standaloneUrl, 'Автономная ссылка без шлюза')}
-                className="text-[#60A5FA] hover:underline whitespace-nowrap"
+            <div>
+              <label className="block text-xs text-[#8B9BB4] mb-1">Имя публичного репозитория GitHub</label>
+              <input
+                type="text"
+                value={ghRepo}
+                onChange={(e) => handleGhRepoChange(e.target.value)}
+                placeholder="vektor-nvr"
+                className="w-full px-3 py-2 text-xs font-mono bg-[#080B10] border border-[#1F2A3C] rounded-md text-white focus:outline-none focus:border-[#2563EB]"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs text-[#8B9BB4] mb-1.5">
+                Короткая постоянная ссылка (GitHub Pages · автообновление)
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  readOnly
+                  value={githubPagesUrl}
+                  className="flex-1 px-3 py-2 text-xs font-mono bg-[#080B10] border border-[#2563EB]/60 rounded-md text-white focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => copyText('pages', githubPagesUrl, 'Ссылка GitHub Pages')}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-md whitespace-nowrap"
+                >
+                  {copiedKey === 'pages' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  Копировать
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs text-[#8B9BB4] mb-1.5">
+                Резервная ссылка CDN (jsDelivr · автосброс кэша)
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  readOnly
+                  value={jsdelivrUrl}
+                  className="flex-1 px-3 py-2 text-xs font-mono bg-[#080B10] border border-[#1F2A3C] rounded-md text-[#E2E8F0] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => copyText('cdn', jsdelivrUrl, 'Ссылка jsDelivr CDN')}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-[#151C28] hover:bg-[#1F2A3C] border border-[#263449] text-white rounded-md whitespace-nowrap"
+                >
+                  {copiedKey === 'cdn' ? <Check className="w-3.5 h-3.5 text-[#4ADE80]" /> : <Copy className="w-3.5 h-3.5" />}
+                  Копировать
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 pt-3 border-t border-[#1F2A3C]">
+            <div>
+              <label className="block text-xs text-[#8B9BB4] mb-1.5">Адрес этого ПК (локальный шлюз / тест)</label>
+              <select
+                value={selectedOrigin}
+                onChange={(e) => setSelectedOrigin(e.target.value)}
+                className="w-full px-3 py-2 text-xs font-mono bg-[#080B10] border border-[#1F2A3C] rounded-md text-white focus:outline-none focus:border-[#2563EB]"
               >
-                {copiedKey === 'standalone' ? 'Скопировано' : 'Скопировать URL без шлюза'}
-              </button>
+                {lanHosts.map((h) => (
+                  <option key={h.host} value={h.host}>
+                    {h.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="lg:col-span-2">
+              <label className="block text-xs text-[#8B9BB4] mb-1.5">
+                Прямая ссылка для проверки прямо сейчас (без GitHub)
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  readOnly
+                  value={localLoaderUrl}
+                  className="flex-1 px-3 py-2 text-xs font-mono bg-[#080B10] border border-[#1F2A3C] rounded-md text-[#E2E8F0] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => copyText('local', localLoaderUrl, 'Локальная ссылка /lampa.js')}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-[#151C28] hover:bg-[#1F2A3C] border border-[#263449] text-white rounded-md whitespace-nowrap"
+                >
+                  {copiedKey === 'local' ? <Check className="w-3.5 h-3.5 text-[#4ADE80]" /> : <Copy className="w-3.5 h-3.5" />}
+                  Копировать
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -797,24 +897,24 @@ export const LampaTvPluginView: React.FC<LampaTvPluginViewProps> = ({
         {/* Plain 3-step Setup Strip */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-3 border-t border-[#1F2A3C] text-xs">
           <div>
-            <div className="font-semibold text-white">01. Подключение в Lampa</div>
+            <div className="font-semibold text-white">01. Включить GitHub Pages (1 раз)</div>
             <p className="text-[#8B9BB4] mt-1 leading-relaxed">
-              Откройте на ТВ «Настройки → Расширения → Добавить плагин», вставьте ссылку выше и перезапустите Lampa. В левом
-              меню появится пункт «Камеры».
+              Сделайте репозиторий Public и откройте «Settings → Pages → Source: GitHub Actions». После push workflow
+              сам выложит плагин и сбросит кэш jsDelivr.
             </p>
           </div>
           <div>
-            <div className="font-semibold text-white">02. Сканер сети и DVR Hikvision</div>
+            <div className="font-semibold text-white">02. Прописать ссылку в Lampa TV</div>
             <p className="text-[#8B9BB4] mt-1 leading-relaxed">
-              Камеры из Vektor NVR подхватятся автоматически, либо нажмите «Сканер и DVR» прямо с пульта ТВ, чтобы найти
-              регистратор Hikvision и IP-камеры в подсети.
+              Вставьте короткую ссылку <span className="font-mono text-[#CBD5E1]">.../lampa.js</span> в «Настройки →
+              Расширения → Добавить плагин» и перезапустите Lampa.
             </p>
           </div>
           <div>
-            <div className="font-semibold text-white">03. Архив с диска Hikvision</div>
+            <div className="font-semibold text-white">03. Автообновления без переустановки</div>
             <p className="text-[#8B9BB4] mt-1 leading-relaxed">
-              Откройте «Архив Hikvision» (или зажмите OK на любой камере): выберите дату на 24-часовой шкале или точное время
-              ЧЧ:ММ — воспроизведение идёт напрямую с регистратора.
+              Загрузчик сам проверяет свежий коммит и подменяет версию на лету — также в настройках плагина на ТВ есть
+              кнопка «Проверить обновление».
             </p>
           </div>
         </div>
