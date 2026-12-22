@@ -1484,11 +1484,11 @@ export function registerLampaRoutes(
         return;
       }
 
-      // Fetch user's devices & channels from Hik-Connect Cloud (try both resources/pagelist and devices/pagelist)
+      // Fetch user's devices via official Hik-Connect 7.x devices/pagelist (plus resources/pagelist fallback)
       const filterParam = 'TIME_PLAN,CONNECTION,SWITCH,STATUS,STATUS_EXT,WIFI,NODISTURB,P2P,KMS,HIDDNS';
-      const fetchPage = async (endpointPath: string): Promise<Record<string, unknown>> => {
+      const fetchJsonGet = async (urlPath: string): Promise<Record<string, unknown>> => {
         try {
-          const resp = await fetch(`${activeBase}${endpointPath}?groupId=-1&limit=50&offset=0&filter=${filterParam}`, {
+          const resp = await fetch(`${activeBase}${urlPath}`, {
             method: 'GET',
             headers: buildHeaders(sessionId, userId),
             signal: AbortSignal.timeout(10_000),
@@ -1500,24 +1500,21 @@ export function registerLampaRoutes(
         }
       };
 
-      const resPage = await fetchPage('/v3/userdevices/v1/resources/pagelist');
-      const devPage =
-        Array.isArray(resPage.deviceInfos) && (resPage.deviceInfos as unknown[]).length > 0
-          ? resPage
-          : await fetchPage('/v3/userdevices/v1/devices/pagelist');
+      const devPage = await fetchJsonGet(
+        `/v3/userdevices/v1/devices/pagelist?groupId=-1&limit=50&offset=0&filter=${filterParam}`
+      );
+      const resPage =
+        Array.isArray(devPage.deviceInfos) && (devPage.deviceInfos as unknown[]).length > 0
+          ? {}
+          : await fetchJsonGet(
+              `/v3/userdevices/v1/resources/pagelist?groupId=-1&limit=50&offset=0&filter=${filterParam}`
+            );
 
       const rawDevs = (
-        Array.isArray(devPage.deviceInfos)
+        Array.isArray(devPage.deviceInfos) && (devPage.deviceInfos as unknown[]).length > 0
           ? devPage.deviceInfos
           : Array.isArray(resPage.deviceInfos)
           ? resPage.deviceInfos
-          : []
-      ) as Array<Record<string, unknown>>;
-      const rawCams = (
-        Array.isArray(resPage.cameraInfos)
-          ? resPage.cameraInfos
-          : Array.isArray(devPage.cameraInfos)
-          ? devPage.cameraInfos
           : []
       ) as Array<Record<string, unknown>>;
 
@@ -1562,30 +1559,95 @@ export function registerLampaRoutes(
           Number(d.isEncrypt) === 1 ||
           Number(st.isEncrypt) === 1 ||
           Boolean(st.optionals && typeof st.optionals === 'object' && Number((st.optionals as Record<string, unknown>).isEncrypt) === 1);
+        const cleanIp = (v: unknown) => {
+          const s = String(v || '').trim();
+          return s && s !== '0.0.0.0' ? s : '';
+        };
         return {
           deviceSerial: serial,
           name: String(d.name || d.deviceName || serial || 'Hikvision DVR').trim(),
           model: String(d.deviceType || d.model || 'Hikvision').trim(),
           status: onlineFlag ? 'online' : 'offline',
-          localIp: String(conn.localIp || wifi.address || d.localIp || '').trim(),
+          localIp: cleanIp(conn.localIp) || cleanIp(wifi.address) || cleanIp(d.localIp),
           localHttpPort: Number(conn.localHttpPort || d.localHttpPort || 80) || 80,
           localRtspPort: Number(conn.localRtspPort || d.localRtspPort || 554) || 554,
-          netIp: String(conn.netIp || ddns.domainIp || d.netIp || '').trim(),
+          netIp: cleanIp(conn.netIp) || cleanIp(ddns.domainIp) || cleanIp(d.netIp),
           netHttpPort: Number(ddns.httpPort || conn.netHttpPort || 0) || 0,
           netRtspPort: Number(ddns.rtspPort || conn.netRtspPort || 0) || 0,
           ddnsDomain: String(ddns.domain || d.ddnsDomain || '').trim(),
           isEncrypted: isEnc,
+          channelCount: Number(d.channelNumber || d.cameraNum || 0) || 0,
         };
       });
 
-      const cameras = rawCams
-        .filter((c) => c && c.isShown !== 0)
-        .map((c) => ({
-          deviceSerial: String(c.deviceSerial || '').trim().toUpperCase(),
-          channelNo: Math.max(1, Number(c.cameraNo || c.channelNo || 1) || 1),
-          name: String(c.cameraName || c.name || `Канал ${c.cameraNo || c.channelNo || 1}`).trim(),
-          coverUrl: typeof c.cameraCover === 'string' && /^https?:\/\//i.test(c.cameraCover) ? c.cameraCover : '',
-        }));
+      // Fetch real camera list per device via /v3/userdevices/v1/cameras/info?deviceSerial=...
+      const cameras: Array<{ deviceSerial: string; channelNo: number; name: string; coverUrl: string }> = [];
+      const seenCamKey = new Set<string>();
+      const pushCam = (ser: string, chNo: number, name: string, coverUrl: string) => {
+        if (!ser) return;
+        const ch = Math.max(1, chNo || 1);
+        const k = `${ser}:${ch}`;
+        if (seenCamKey.has(k)) return;
+        seenCamKey.add(k);
+        cameras.push({
+          deviceSerial: ser,
+          channelNo: ch,
+          name: name || `Канал ${String(ch).padStart(2, '0')}`,
+          coverUrl: /^https?:\/\//i.test(coverUrl) ? coverUrl : '',
+        });
+      };
+
+      for (const dev of devices) {
+        if (!dev.deviceSerial) continue;
+        const camInfoJson = await fetchJsonGet(
+          `/v3/userdevices/v1/cameras/info?deviceSerial=${encodeURIComponent(dev.deviceSerial)}`
+        );
+        const infoList = Array.isArray(camInfoJson.cameraInfos)
+          ? (camInfoJson.cameraInfos as Array<Record<string, unknown>>)
+          : [];
+        for (const c of infoList) {
+          if (!c || c.isShow === 0 || c.isShown === 0) continue;
+          const chNo = Number(c.channelNo || c.cameraNo || 1) || 1;
+          pushCam(
+            String(c.deviceSerial || dev.deviceSerial).trim().toUpperCase(),
+            chNo,
+            String(c.cameraName || c.name || `${dev.name} · Канал ${String(chNo).padStart(2, '0')}`).trim(),
+            String(c.cameraCover || c.picUrl || '').trim()
+          );
+        }
+      }
+
+      // Merge any cameras returned directly on pagelist
+      const fallbackRawCams = (
+        Array.isArray(resPage.cameraInfos)
+          ? resPage.cameraInfos
+          : Array.isArray(devPage.cameraInfos)
+          ? devPage.cameraInfos
+          : []
+      ) as Array<Record<string, unknown>>;
+      for (const c of fallbackRawCams) {
+        if (!c || c.isShow === 0 || c.isShown === 0) continue;
+        const ser = String(c.deviceSerial || '').trim().toUpperCase();
+        const chNo = Number(c.channelNo || c.cameraNo || 1) || 1;
+        pushCam(
+          ser,
+          chNo,
+          String(c.cameraName || c.name || `Канал ${String(chNo).padStart(2, '0')}`).trim(),
+          String(c.cameraCover || '').trim()
+        );
+      }
+
+      // If a device was found in deviceInfos but cameras/info returned 0 rows, expose its channels so user never gets 0!
+      for (const dev of devices) {
+        if (!dev.deviceSerial) continue;
+        const hasAnyForDev = cameras.some((c) => c.deviceSerial === dev.deviceSerial);
+        if (!hasAnyForDev) {
+          const fallbackCnt = Math.max(1, Math.min(16, dev.channelCount || 4));
+          for (let ch = 1; ch <= fallbackCnt; ch++) {
+            pushCam(dev.deviceSerial, ch, `${dev.name} · Канал ${String(ch).padStart(2, '0')}`, '');
+          }
+        }
+      }
 
       res.json({
         ok: true,
@@ -1713,6 +1775,167 @@ export function registerLampaRoutes(
       res.status(502).json({
         ok: false,
         error: `Ошибка облачного снимка Hik-Connect: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+
+  // Hik-Connect Cloud Archive Search via official Cloud ISAPI passthrough (/api/device/isapi)
+  app.post('/api/lampa/cloud/hikconnect/recordings', requireLampaAuth, async (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const sessionId = String(body.sessionId || '').trim();
+      const userId = String(body.userId || '').trim();
+      const deviceSerial = String(body.deviceSerial || '').trim().toUpperCase();
+      const channelNo = Math.max(1, Math.min(64, Number(body.channelNo) || 1));
+      const dateStr =
+        typeof body.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.date)
+          ? body.date
+          : new Date().toISOString().slice(0, 10);
+      const tzOffsetMin =
+        body.tzOffsetMinutes !== undefined && Number.isFinite(Number(body.tzOffsetMinutes))
+          ? Number(body.tzOffsetMinutes)
+          : new Date().getTimezoneOffset();
+      const startH =
+        body.startHour !== undefined && Number.isFinite(Number(body.startHour))
+          ? Math.max(0, Math.min(23, Math.floor(Number(body.startHour))))
+          : 0;
+      const endH =
+        body.endHour !== undefined && Number.isFinite(Number(body.endHour))
+          ? Math.max(startH + 1, Math.min(24, Math.floor(Number(body.endHour))))
+          : 24;
+      const apiDomainRaw = String(body.apiDomain || 'api.hik-connect.com')
+        .trim()
+        .replace(/^https?:\/\//i, '')
+        .replace(/\/.*$/, '');
+
+      if (!sessionId || !SERIAL_RE.test(deviceSerial) || !OFFICIAL_HIK_HOST_RE.test(apiDomainRaw)) {
+        res.status(400).json({ ok: false, items: [], error: 'Некорректные параметры облачного архива Hik-Connect' });
+        return;
+      }
+
+      const [yr, mo, dy] = dateStr.split('-').map(Number);
+      const dayStartMs = Date.UTC(yr, mo - 1, dy, 0, 0, 0) + tzOffsetMin * 60_000;
+      const startUtcMs = Date.UTC(yr, mo - 1, dy, startH, 0, 0) + tzOffsetMin * 60_000;
+      const endUtcMs =
+        (endH >= 24 ? Date.UTC(yr, mo - 1, dy, 23, 59, 59) : Date.UTC(yr, mo - 1, dy, endH, 0, 0) - 1000) +
+        tzOffsetMin * 60_000;
+      const startIso = new Date(startUtcMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
+      const endIso = new Date(endUtcMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
+
+      const featureCode = crypto
+        .createHash('md5')
+        .update(`vektor-lampa-arch-${deviceSerial}`)
+        .digest('hex')
+        .toLowerCase();
+
+      const hdrs: Record<string, string> = {
+        ...HIKCONNECT_APP_HEADERS,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        featureCode,
+        sessionId,
+      };
+      if (userId) hdrs.userId = userId;
+
+      const trackId = `${channelNo}01`;
+      const items: Array<Record<string, unknown>> = [];
+      let totalMatches = 0;
+      let position = 0;
+      const pageSize = 50;
+
+      for (let page = 0; page < 8; page++) {
+        const xmlBody =
+          `<?xml version="1.0" encoding="utf-8"?>` +
+          `<CMSearchDescription version="2.0" xmlns="http://www.isapi.org/ver20/XMLSchema">` +
+          `<searchID>${crypto.randomUUID().toUpperCase()}</searchID>` +
+          `<trackList><trackID>${trackId}</trackID></trackList>` +
+          `<timeSpanList><timeSpan><startTime>${startIso}</startTime><endTime>${endIso}</endTime></timeSpan></timeSpanList>` +
+          `<maxResults>${pageSize}</maxResults>` +
+          `<searchResultPostion>${position}</searchResultPostion>` +
+          `<metadataList><metadataDescriptor>//recordType.meta.std-cgi.com</metadataDescriptor></metadataList>` +
+          `</CMSearchDescription>`;
+
+        const form = new URLSearchParams({
+          subSerial: deviceSerial,
+          cmdId: '19713',
+          transmissionData: `POST /ISAPI/ContentMgmt/search\r\n${xmlBody}`,
+        });
+
+        const resp = await fetch(`https://${apiDomainRaw}/api/device/isapi`, {
+          method: 'POST',
+          headers: hdrs,
+          body: form.toString(),
+          signal: AbortSignal.timeout(12_000),
+        });
+        const txt = await resp.text();
+        let json: Record<string, unknown> = {};
+        try {
+          json = JSON.parse(txt);
+        } catch {
+          json = {};
+        }
+        const okCode = String(json.resultCode ?? (json.meta as Record<string, unknown> | undefined)?.code ?? '');
+        const rawXml = typeof json.data === 'string' ? json.data : '';
+        if ((okCode !== '0' && okCode !== '200') || !rawXml) {
+          if (items.length > 0) break;
+          res.status(200).json({
+            ok: false,
+            items: [],
+            error: 'Регистратор не ответил на облачный ISAPI-поиск архива (проверьте что DVR в сети в Hik-Connect).',
+          });
+          return;
+        }
+
+        const totM = rawXml.match(/<totalMatches[^>]*>(\d+)<\/totalMatches>/i);
+        if (totM) totalMatches = Math.max(totalMatches, Number(totM[1]) || 0);
+        const stStr = (rawXml.match(/<responseStatusStrg[^>]*>([^<]+)<\/responseStatusStrg>/i)?.[1] || '').toUpperCase();
+
+        const blocks = rawXml.match(/<searchMatchItem\b[\s\S]*?<\/searchMatchItem>/gi) || [];
+        for (const blk of blocks) {
+          const st = blk.match(/<startTime[^>]*>([^<]+)<\/startTime>/i)?.[1] || '';
+          const et = blk.match(/<endTime[^>]*>([^<]+)<\/endTime>/i)?.[1] || '';
+          const uri = (blk.match(/<playbackURI[^>]*>([^<]+)<\/playbackURI>/i)?.[1] || '').replace(/&amp;/g, '&');
+          if (!st || !et || !uri) continue;
+          const sMs = Date.parse(st);
+          const eMs = Date.parse(et);
+          if (!Number.isFinite(sMs) || !Number.isFinite(eMs)) continue;
+          const sizeM = uri.match(/[?&]size=(\d+)/i)?.[1];
+          const metaStr = blk.match(/<metadataDescriptor[^>]*>([^<]+)<\/metadataDescriptor>/i)?.[1] || blk;
+          const recordType = /alarm|pir|intrusion|linedetection/i.test(metaStr)
+            ? 'alarm'
+            : /motion|vmd|smart|event/i.test(metaStr)
+            ? 'motion'
+            : 'continuous';
+          items.push({
+            id: `hc-arch-${channelNo}-${sMs}-${items.length}`,
+            trackId,
+            channelNumber: channelNo,
+            startTime: new Date(sMs).toISOString(),
+            endTime: new Date(eMs).toISOString(),
+            startMinute: Math.max(0, Math.min(1439, Math.floor((sMs - dayStartMs) / 60_000))),
+            endMinute: Math.max(1, Math.min(1440, Math.ceil((eMs - dayStartMs) / 60_000))),
+            durationSec: Math.max(1, Math.round((eMs - sMs) / 1000)),
+            sizeBytes: sizeM ? Number(sizeM) : 0,
+            recordType,
+            playbackUri: uri,
+          });
+        }
+        position += blocks.length;
+        if (blocks.length === 0 || stStr === 'OK' || stStr === 'NO MATCHES' || (stStr !== 'MORE' && blocks.length < pageSize)) {
+          break;
+        }
+      }
+
+      res.json({
+        ok: true,
+        items,
+        totalMatches: Math.max(totalMatches, items.length),
+        trackIdUsed: trackId,
+      });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        items: [],
+        error: `Ошибка облачного архива Hik-Connect: ${err instanceof Error ? err.message : String(err)}`,
       });
     }
   });
