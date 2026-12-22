@@ -7,7 +7,7 @@
 (function () {
     'use strict';
 
-    var PLUGIN_VERSION = '2.9.3';
+    var PLUGIN_VERSION = '2.9.4';
     var PLUGIN_ID = 'vektor_lampa';
 
     function parseSemver(v) {
@@ -1044,6 +1044,19 @@
                 }
 
                 addRow(
+                    'Лимит каналов из облака',
+                    'Убирает пустые IP-слоты гибридных регистраторов (по умолчанию 8 кан.)',
+                    'До ' + (cfg.channelCount || 8) + ' кан.',
+                    function (_r, rightNode) {
+                        var opts = [4, 8, 12, 16, 32];
+                        var idx = opts.indexOf(Number(cfg.channelCount) || 8);
+                        cfg.channelCount = opts[(idx + 1) % opts.length];
+                        saveCloudConfigToPrefs(cfg);
+                        if (rightNode) rightNode.textContent = 'До ' + cfg.channelCount + ' кан.';
+                    }
+                );
+
+                addRow(
                     hcBtnTitle,
                     hcCountSub,
                     hcBtnRight,
@@ -1367,7 +1380,7 @@
             populateWrap(focusIdx);
             modalOpen = true;
             Lampa.Modal.open({
-                title: 'Облако Hik-Connect (Сервер + Пароль)',
+                title: 'Облако Hik-Connect · v' + PLUGIN_VERSION,
                 html: wrap,
                 size: 'medium',
                 onBack: function () {
@@ -1526,6 +1539,12 @@
             for (var ck in runtimeState.digestChallenges) {
                 if (ck.indexOf(prefix) === 0) delete runtimeState.digestChallenges[ck];
             }
+            for (var fk in runtimeState.authFailStreak) {
+                if (fk.indexOf(prefix) === 0) delete runtimeState.authFailStreak[fk];
+            }
+            for (var uk in runtimeState.authCooldownUntil) {
+                if (uk.indexOf(prefix) === 0) delete runtimeState.authCooldownUntil[uk];
+            }
         }
         if (isCloud && dev.id) {
             delete runtimeState.cloudTokens[dev.id];
@@ -1657,6 +1676,53 @@
         return cam && cam.useHttps ? 'https' : 'http';
     }
 
+    function parseHikvision401Xml(xmlStr, ip, port, hadDigestChallenge) {
+        var txt = String(xmlStr || '');
+        var unlockM = txt.match(/<unlockTime[^>]*>(\d+)<\/unlockTime>/i);
+        var retryM = txt.match(/<retryLoginTime[^>]*>(\d+)<\/retryLoginTime>/i);
+        var lockM = txt.match(/<lockStatus[^>]*>([^<]+)<\/lockStatus>/i);
+        var subM = txt.match(/<subStatusCode[^>]*>([^<]+)<\/subStatusCode>/i);
+        var subCode = subM ? String(subM[1]).trim().toLowerCase() : '';
+        var lockStatus = lockM ? String(lockM[1]).trim().toLowerCase() : '';
+        var unlockSec = unlockM ? (parseInt(unlockM[1], 10) || 0) : 0;
+        var retryLeft = retryM ? parseInt(retryM[1], 10) : -1;
+
+        var isLocked = (
+            subCode === 'userlocked' ||
+            subCode === 'lock' ||
+            lockStatus === 'lock' ||
+            unlockSec > 0 ||
+            retryLeft === 0
+        );
+        if (isLocked) {
+            var mins = unlockSec > 0 ? Math.max(1, Math.ceil(unlockSec / 60)) : 30;
+            return {
+                locked: true,
+                unlockSec: unlockSec,
+                error: 'Регистратор ' + ip + ':' + port + ' временно заблокировал вход с этого ТВ (Illegal Login Lock, осталось ~' + mins + ' мин). Перезагрузите DVR или подождите разблокировки!'
+            };
+        }
+        if (retryLeft > 0) {
+            return {
+                locked: false,
+                unlockSec: 0,
+                error: 'Регистратор ' + ip + ':' + port + ' отклонил пароль (HTTP 401 · осталось попыток: ' + retryLeft + '). Проверьте логин и пароль.'
+            };
+        }
+        if (!hadDigestChallenge) {
+            return {
+                locked: false,
+                unlockSec: 0,
+                error: 'HTTP 401 на ' + ip + ':' + port + ' — проверьте пароль или включите «digest/basic» в настройках WEB-аутентификации Hikvision (если ранее было много ошибок входа, перезагрузите DVR).'
+            };
+        }
+        return {
+            locked: false,
+            unlockSec: 0,
+            error: 'Неверный логин/пароль или временная блокировка IP на ' + ip + ':' + port + ' (HTTP 401). Если пароль верный — перезагрузите DVR, чтобы сбросить блокировку входа.'
+        };
+    }
+
     function xhrHikvisionDirect(method, cam, pathWithQuery, opts, cb) {
         opts = opts || {};
         var httpPort = cam.httpPort || (cam.useHttps ? 443 : 80);
@@ -1678,7 +1744,7 @@
                     status: 401,
                     authFailed: true,
                     corsBlocked: false,
-                    error: 'Пауза после HTTP 401 на ' + cam.ip + ':' + httpPort + ' (защита от блокировки DVR — проверьте логин/пароль устройства)'
+                    error: 'Пауза после HTTP 401 на ' + cam.ip + ':' + httpPort + ' (защита от блокировки DVR — если пароль верный, перезагрузите регистратор или нажмите «Проверить пароль»)'
                 });
             }, 0);
             return function () {};
@@ -1741,17 +1807,22 @@
                     return;
                 }
 
+                var wwwAuth = '';
+                try { wwwAuth = xhr.getResponseHeader('WWW-Authenticate') || ''; } catch (e4) {}
+                var parsed = parseDigestHeader(wwwAuth);
+
                 if (xhr.status === 401 && attempt < 2) {
-                    var wwwAuth = '';
-                    try { wwwAuth = xhr.getResponseHeader('WWW-Authenticate') || ''; } catch (e4) {}
-                    var parsed = parseDigestHeader(wwwAuth);
-                    if (parsed) {
+                    var isStale = Boolean(parsed && String(parsed.stale || '').toLowerCase() === 'true');
+                    var alreadyTriedDigest = Boolean(authHeader && authHeader.indexOf('Digest') === 0);
+                    // Only send Digest on initial challenge (attempt 0) OR when DVR explicitly flags stale=true!
+                    if (parsed && (!alreadyTriedDigest || isStale)) {
                         parsed.nc = 0;
                         runtimeState.digestChallenges[cacheKey] = parsed;
                         sendReq(buildDigestAuthHeader(method, pathWithQuery, user, pass, parsed), attempt + 1);
                         return;
                     }
-                    if (!authHeader || authHeader.indexOf('Basic') !== 0) {
+                    // If browser hid WWW-Authenticate (no Digest parsed), try Basic once
+                    if (!parsed && (!authHeader || authHeader.indexOf('Basic') !== 0)) {
                         var basicHdr = buildBasicAuthHeader(user, pass);
                         if (basicHdr) {
                             sendReq(basicHdr, attempt + 1);
@@ -1765,9 +1836,34 @@
                     var streak = (runtimeState.authFailStreak[credKey] || 0) + 1;
                     runtimeState.authFailStreak[credKey] = streak;
                     if (streak >= 2) {
-                        runtimeState.authCooldownUntil[credKey] = Date.now() + 20000;
+                        runtimeState.authCooldownUntil[credKey] = Date.now() + 25000;
                     }
-                    finish({ ok: false, status: 401, authFailed: true, corsBlocked: false, error: 'Неверный логин или пароль Hikvision (HTTP 401)' });
+                    var finalize401 = function (bodyTxt) {
+                        var diag = parseHikvision401Xml(bodyTxt, cam.ip, httpPort, Boolean(parsed));
+                        if (diag.locked) {
+                            runtimeState.authCooldownUntil[credKey] = Date.now() + Math.min(60000, Math.max(25000, (diag.unlockSec || 30) * 1000));
+                        }
+                        finish({
+                            ok: false,
+                            status: 401,
+                            authFailed: true,
+                            locked: diag.locked,
+                            corsBlocked: false,
+                            error: diag.error
+                        });
+                    };
+                    if (opts.responseType === 'blob' && xhr.response && typeof FileReader === 'function') {
+                        try {
+                            var fr = new FileReader();
+                            fr.onload = function () { finalize401(String(fr.result || '')); };
+                            fr.onerror = function () { finalize401(''); };
+                            fr.readAsText(xhr.response);
+                            return;
+                        } catch (ef) {}
+                    }
+                    var raw401 = '';
+                    try { raw401 = String(xhr.responseText || ''); } catch (et) {}
+                    finalize401(raw401);
                     return;
                 }
 
@@ -2030,7 +2126,8 @@
     function inspectHikvisionDirect(dev, cb) {
         xhrHikvisionDirect('GET', dev, '/ISAPI/System/deviceInfo', {
             responseType: 'text',
-            timeoutMs: 4500
+            timeoutMs: 4500,
+            bypassAuthCooldown: true
         }, function (res) {
             if (!res || !res.ok) {
                 cb({ ok: false, error: (res && res.error) ? res.error : 'Нет ответа ISAPI' });
@@ -3096,6 +3193,34 @@
                 out.sort(function (a, b) {
                     return (parseInt(a.channelNo || a.cameraNo || '1', 10) || 1) - (parseInt(b.channelNo || b.cameraNo || '1', 10) || 1);
                 });
+                // Hybrid Hikvision DVRs (e.g. 8 analog + 10 empty IP slots = 18) report status=1 on all slots;
+                // prefer slots that actually uploaded a cameraCover thumbnail when > 8 channels are returned!
+                if (out.length > 8) {
+                    var withCover = [];
+                    for (var ci = 0; ci < out.length; ci++) {
+                        var cov = String(out[ci].cameraCover || out[ci].picUrl || '').trim();
+                        if (cov && isSafeHttpUrl(cov)) withCover.push(out[ci]);
+                    }
+                    if (withCover.length > 0 && withCover.length < out.length) {
+                        out = withCover;
+                    }
+                }
+                // Strip trailing generic empty IP slots (ch > 8 named IPCamera / IP Camera / D01..)
+                if (out.length > 8) {
+                    var nonEmptyIp = [];
+                    for (var ii = 0; ii < out.length; ii++) {
+                        var cNo = parseInt(out[ii].channelNo || out[ii].cameraNo || '1', 10) || 1;
+                        var cNm = String(out[ii].cameraName || out[ii].name || '').trim();
+                        if (cNo > 8 && /^(IP\s*Camera|IPCamera|IP\s*Камера|D\d{1,2})\b/i.test(cNm)) continue;
+                        nonEmptyIp.push(out[ii]);
+                    }
+                    if (nonEmptyIp.length > 0) out = nonEmptyIp;
+                }
+                // Respect user's cloud channel limit (default 8)
+                var cloudLimit = parseInt(getPref(KEYS.CLOUD_CHANNELS, '8'), 10) || 8;
+                if (cloudLimit > 0 && out.length > cloudLimit) {
+                    out = out.slice(0, cloudLimit);
+                }
                 return out;
             }
 
@@ -3519,6 +3644,8 @@
                     var dObj = hcData.devices[hd];
                     if (dObj && dObj.deviceSerial) devBySerial[dObj.deviceSerial] = dObj;
                 }
+                var hcPerDevCount = {};
+                var hcMaxPerDev = cloudCfg.channelCount || 8;
                 for (var hc = 0; hc < hcData.cameras.length; hc++) {
                     var cObj = hcData.cameras[hc];
                     if (!cObj || !cObj.deviceSerial) continue;
@@ -3538,6 +3665,9 @@
                         }
                         continue;
                     }
+
+                    hcPerDevCount[cObj.deviceSerial] = (hcPerDevCount[cObj.deviceSerial] || 0) + 1;
+                    if (hcPerDevCount[cObj.deviceSerial] > hcMaxPerDev) continue;
 
                     var hcKey = 'hc:' + cObj.deviceSerial + ':' + hCh;
                     if (seenKey[hcKey]) continue;
@@ -4038,7 +4168,7 @@
                 !window.MediaSource.isTypeSupported('video/mp4; codecs="avc1.640028"')) {
                 return false;
             }
-            return typeof window.fetch === 'function';
+            return true;
         } catch (e) {
             return false;
         }
@@ -4065,7 +4195,9 @@
 
         if (!useHls) {
             // PC-free direct archive playback on LG WebOS / Tizen / Browser via HTTP /ISAPI/ContentMgmt/download -> ES5 MPEG-PS -> fMP4 MSE!
-            if (playerMode !== 'rtsp' && canUseDirectMseArchive() && isValidHostOrIp(cam.ip)) {
+            // On non-Android TVs (WebOS/Tizen), raw RTSP never works, so ALWAYS prefer built-in HTTP MSE player even if playerMode === 'rtsp'.
+            var useDirectMse = (!canPlatformPlayRawRtsp() || playerMode !== 'rtsp') && canUseDirectMseArchive() && isValidHostOrIp(cam.ip);
+            if (useDirectMse) {
                 runtimeState.activeArchivePlayback = {
                     mode: 'direct_mse',
                     cam: cam,
@@ -6265,11 +6397,11 @@
                     failStreak += 1;
                     if (res && res.authFailed) {
                         stopStream();
-                        activeProtocolLabel = 'Ошибка 401';
+                        activeProtocolLabel = res.locked ? 'Блокировка DVR' : 'Ошибка 401';
                         updateHeaderMeta(cam);
                         showDiag(
-                            'Неверный логин или пароль Hikvision (HTTP 401)',
-                            'Регистратор ' + cam.ip + ':' + (cam.httpPort || 80) + ' отклонил учётные данные (' + (cam.username || 'admin') + '). Нажмите «Настроить DVR» ниже и проверьте пароль.',
+                            res.locked ? 'Регистратор временно заблокировал вход (Illegal Login Lock)' : 'Ошибка авторизации Hikvision (HTTP 401)',
+                            (res && res.error) ? res.error : ('Регистратор ' + cam.ip + ':' + (cam.httpPort || 80) + ' отклонил учётные данные (' + (cam.username || 'admin') + '). Нажмите «Настроить DVR» ниже и проверьте пароль.'),
                             true
                         );
                         return;
@@ -9806,6 +9938,43 @@
             var baseUrl = getCamHttpScheme(cam) + '://' + cam.ip + ':' + httpPort;
             var cacheKey = cam.ip + ':' + httpPort + ':' + user;
 
+            // XHR blob fallback for older Smart TVs without window.fetch
+            if (typeof window.fetch !== 'function') {
+                setStatus('HTTP XHR · Загрузка отрезка с ' + cam.ip + '...');
+                xhrHikvisionDirect(method, cam, pathWithQuery, {
+                    responseType: 'blob',
+                    contentType: method === 'POST' ? 'application/xml; charset=utf-8' : '',
+                    body: method === 'POST' ? xmlBody : null,
+                    timeoutMs: 30000
+                }, function (bRes) {
+                    if (stopped) return;
+                    if (!bRes || !bRes.ok || !bRes.blob) {
+                        failWith((bRes && bRes.error) ? bRes.error : 'Не удалось загрузить запись с регистратора по HTTP.');
+                        return;
+                    }
+                    var fr = new FileReader();
+                    fr.onload = function () {
+                        if (stopped || !fr.result) return;
+                        var allU8 = new Uint8Array(fr.result);
+                        bytesLoaded = allU8.length;
+                        if (allU8.length >= 12 && allU8[4] === 0x66 && allU8[5] === 0x74 && allU8[6] === 0x79 && allU8[7] === 0x70) {
+                            var bUrl = URL.createObjectURL(new Blob([allU8], { type: 'video/mp4' }));
+                            msUrl = bUrl;
+                            videoEl.src = bUrl;
+                            try { videoEl.play(); } catch (ep) {}
+                        } else {
+                            remuxer.pushChunk(allU8);
+                            remuxer.finish();
+                            streamDone = true;
+                            pumpAppendQueue();
+                        }
+                    };
+                    fr.onerror = function () { failWith('Ошибка чтения видеопотока'); };
+                    fr.readAsArrayBuffer(bRes.blob);
+                });
+                return;
+            }
+
             function doFetchWithAuth(authHdr, attempt) {
                 if (stopped) return;
                 var hdrs = {};
@@ -9823,18 +9992,34 @@
                     if (resp.status === 401 && attempt < 2) {
                         var wwwAuth = resp.headers ? (resp.headers.get('www-authenticate') || '') : '';
                         var parsed = parseDigestHeader(wwwAuth);
-                        if (parsed) {
+                        var isStale = Boolean(parsed && String(parsed.stale || '').toLowerCase() === 'true');
+                        var triedDigest = Boolean(authHdr && authHdr.indexOf('Digest') === 0);
+                        if (parsed && (!triedDigest || isStale)) {
                             parsed.nc = 0;
                             runtimeState.digestChallenges[cacheKey] = parsed;
                             doFetchWithAuth(buildDigestAuthHeader(method, pathWithQuery, user, pass, parsed), attempt + 1);
                             return;
                         }
-                        var bHdr = buildBasicAuthHeader(user, pass);
-                        if (bHdr && attempt === 0) {
-                            doFetchWithAuth(bHdr, attempt + 1);
-                            return;
+                        if (!parsed && (!authHdr || authHdr.indexOf('Basic') !== 0)) {
+                            var bHdr = buildBasicAuthHeader(user, pass);
+                            if (bHdr) {
+                                doFetchWithAuth(bHdr, attempt + 1);
+                                return;
+                            }
                         }
-                        failWith('Регистратор ' + cam.ip + ':' + httpPort + ' отклонил логин/пароль (HTTP 401).');
+                        resp.text().then(function (txt401) {
+                            failWith(parseHikvision401Xml(txt401, cam.ip, httpPort, Boolean(parsed)).error);
+                        }, function () {
+                            failWith(parseHikvision401Xml('', cam.ip, httpPort, Boolean(parsed)).error);
+                        });
+                        return;
+                    }
+                    if (resp.status === 401) {
+                        resp.text().then(function (txt401) {
+                            failWith(parseHikvision401Xml(txt401, cam.ip, httpPort, true).error);
+                        }, function () {
+                            failWith(parseHikvision401Xml('', cam.ip, httpPort, true).error);
+                        });
                         return;
                     }
                     if ((resp.status === 400 || resp.status === 405) && allowFallbackGet && method === 'POST') {
