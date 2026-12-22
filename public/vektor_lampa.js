@@ -7,7 +7,7 @@
 (function () {
     'use strict';
 
-    var PLUGIN_VERSION = '2.9.0';
+    var PLUGIN_VERSION = '2.9.1';
     var PLUGIN_ID = 'vektor_lampa';
 
     function parseSemver(v) {
@@ -2488,13 +2488,247 @@
         var attemptIdx = 0;
         var lastErrorMsg = '';
 
-        function sendDirectLogin(baseUrl, acctStr, canRedirect) {
-            var xhr = new XMLHttpRequest();
-            var done = false;
-            xhr.open('POST', baseUrl + '/v3/users/login/v2', true);
-            xhr.timeout = 10000;
+    // Pure ES5 RSA-PKCS#1 v1.5 encryption (SPKI DER Base64 -> Ciphertext Base64) for Hik-Connect 7.x login/v6 on Smart TVs
+    function rsaEncryptPkcs1v15Base64(spkiB64, plaintextUtf8) {
+        var b64Chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+        function b64ToBytes(str) {
+            var clean = String(str || '').replace(/[^A-Za-z0-9+/=]/g, '');
+            var out = [];
+            for (var i = 0; i < clean.length; i += 4) {
+                var c1 = b64Chars.indexOf(clean.charAt(i));
+                var c2 = b64Chars.indexOf(clean.charAt(i + 1));
+                var c3 = clean.charAt(i + 2) === '=' ? -1 : b64Chars.indexOf(clean.charAt(i + 2));
+                var c4 = clean.charAt(i + 3) === '=' ? -1 : b64Chars.indexOf(clean.charAt(i + 3));
+                if (c1 < 0 || c2 < 0) break;
+                out.push(((c1 << 2) | (c2 >> 4)) & 255);
+                if (c3 >= 0) out.push((((c2 & 15) << 4) | (c3 >> 2)) & 255);
+                if (c4 >= 0) out.push((((c3 & 3) << 6) | c4) & 255);
+            }
+            return out;
+        }
+        function bytesToB64(bytes) {
+            var out = '';
+            for (var i = 0; i < bytes.length; i += 3) {
+                var a = bytes[i];
+                var b = (i + 1 < bytes.length) ? bytes[i + 1] : 0;
+                var c = (i + 2 < bytes.length) ? bytes[i + 2] : 0;
+                out += b64Chars.charAt((a >> 2) & 63);
+                out += b64Chars.charAt(((a & 3) << 4) | ((b >> 4) & 15));
+                out += (i + 1 < bytes.length) ? b64Chars.charAt(((b & 15) << 2) | ((c >> 6) & 3)) : '=';
+                out += (i + 2 < bytes.length) ? b64Chars.charAt(c & 63) : '=';
+            }
+            return out;
+        }
+        function readDerLen(arr, pos) {
+            var b = arr[pos];
+            if (b < 128) return { len: b, next: pos + 1 };
+            var n = b & 127;
+            var v = 0;
+            for (var i = 0; i < n; i++) v = (v * 256) + arr[pos + 1 + i];
+            return { len: v, next: pos + 1 + n };
+        }
+        function parseSpkiRsa(der) {
+            var p = 0;
+            if (der[p++] !== 0x30) return null;
+            p = readDerLen(der, p).next;
+            if (der[p++] !== 0x30) return null;
+            var alg = readDerLen(der, p);
+            p = alg.next + alg.len;
+            if (der[p++] !== 0x03) return null;
+            p = readDerLen(der, p).next;
+            p += 1;
+            if (der[p++] !== 0x30) return null;
+            p = readDerLen(der, p).next;
+            if (der[p++] !== 0x02) return null;
+            var nMeta = readDerLen(der, p);
+            var nBytes = der.slice(nMeta.next, nMeta.next + nMeta.len);
+            while (nBytes.length > 1 && nBytes[0] === 0) nBytes.shift();
+            p = nMeta.next + nMeta.len;
+            if (der[p++] !== 0x02) return null;
+            var eMeta = readDerLen(der, p);
+            var eBytes = der.slice(eMeta.next, eMeta.next + eMeta.len);
+            while (eBytes.length > 1 && eBytes[0] === 0) eBytes.shift();
+            return { n: nBytes, e: eBytes };
+        }
+        var BASE = 32768;
+        function trimLimbs(a) {
+            while (a.length > 1 && a[a.length - 1] === 0) a.pop();
+            return a;
+        }
+        function bytesToBig(bytes) {
+            var res = [0];
+            for (var i = 0; i < bytes.length; i++) {
+                var carry = bytes[i];
+                for (var j = 0; j < res.length; j++) {
+                    var v = res[j] * 256 + carry;
+                    res[j] = v & 32767;
+                    carry = v >>> 15;
+                }
+                while (carry > 0) {
+                    res.push(carry & 32767);
+                    carry = carry >>> 15;
+                }
+            }
+            return trimLimbs(res);
+        }
+        function bigToBytes(big, targetLen) {
+            var tmp = big.slice();
+            var out = [];
+            for (var k = 0; k < targetLen; k++) {
+                var rem = 0;
+                for (var i = tmp.length - 1; i >= 0; i--) {
+                    var cur = rem * BASE + tmp[i];
+                    tmp[i] = Math.floor(cur / 256);
+                    rem = cur % 256;
+                }
+                out.push(rem);
+                trimLimbs(tmp);
+            }
+            out.reverse();
+            return out;
+        }
+        function cmpBig(a, b) {
+            if (a.length !== b.length) return a.length > b.length ? 1 : -1;
+            for (var i = a.length - 1; i >= 0; i--) {
+                if (a[i] !== b[i]) return a[i] > b[i] ? 1 : -1;
+            }
+            return 0;
+        }
+        function mulBig(a, b) {
+            var res = [];
+            var len = a.length + b.length;
+            for (var z = 0; z < len; z++) res.push(0);
+            for (var i = 0; i < a.length; i++) {
+                var ai = a[i];
+                if (ai === 0) continue;
+                var carry = 0;
+                for (var j = 0; j < b.length; j++) {
+                    var v = res[i + j] + ai * b[j] + carry;
+                    res[i + j] = v & 32767;
+                    carry = Math.floor(v / BASE);
+                }
+                var idx = i + b.length;
+                while (carry > 0) {
+                    var v2 = res[idx] + carry;
+                    res[idx] = v2 & 32767;
+                    carry = Math.floor(v2 / BASE);
+                    idx++;
+                }
+            }
+            return trimLimbs(res);
+        }
+        function shlBits(x, s) {
+            if (s === 0) return x.slice();
+            var out = [];
+            var carry = 0;
+            for (var i = 0; i < x.length; i++) {
+                var v = (x[i] << s) | carry;
+                out.push(v & 32767);
+                carry = v >>> 15;
+            }
+            if (carry) out.push(carry);
+            return trimLimbs(out);
+        }
+        function shrBits(x, s) {
+            if (s === 0) return x.slice();
+            var out = [];
+            var carry = 0;
+            for (var i = x.length - 1; i >= 0; i--) {
+                var v = (carry << 15) | x[i];
+                out[i] = v >>> s;
+                carry = v & ((1 << s) - 1);
+            }
+            return trimLimbs(out);
+        }
+        function modBig(a, m) {
+            if (cmpBig(a, m) < 0) return a.slice();
+            var shift = 0;
+            var t = m[m.length - 1];
+            while (t < 16384) { t <<= 1; shift++; }
+            var u = shlBits(a, shift);
+            var v = shlBits(m, shift);
+            var n = v.length;
+            var v1 = v[n - 1];
+            var v2 = n >= 2 ? v[n - 2] : 0;
+            u.push(0);
+            while (u.length <= n) u.push(0);
+            for (var j = u.length - 1 - n; j >= 0; j--) {
+                var uj = u[j + n] || 0;
+                var uj1 = u[j + n - 1] || 0;
+                var uj2 = (j + n - 2 >= 0) ? (u[j + n - 2] || 0) : 0;
+                var qhat = Math.floor((uj * BASE + uj1) / v1);
+                var rhat = (uj * BASE + uj1) % v1;
+                if (qhat >= BASE) { qhat = BASE - 1; rhat = (uj * BASE + uj1) - qhat * v1; }
+                while (rhat < BASE && qhat * v2 > rhat * BASE + uj2) {
+                    qhat--;
+                    rhat += v1;
+                }
+                if (qhat === 0) continue;
+                var borrow = 0;
+                for (var k = 0; k < n; k++) {
+                    var p = qhat * v[k];
+                    var sub = u[j + k] - (p & 32767) - borrow;
+                    borrow = Math.floor(p / BASE);
+                    while (sub < 0) { sub += BASE; borrow++; }
+                    u[j + k] = sub;
+                }
+                var topSub = (u[j + n] || 0) - borrow;
+                if (topSub < 0) {
+                    u[j + n] = topSub + BASE;
+                    var carry = 0;
+                    for (var k2 = 0; k2 < n; k2++) {
+                        var sum = u[j + k2] + v[k2] + carry;
+                        u[j + k2] = sum & 32767;
+                        carry = sum >>> 15;
+                    }
+                    u[j + n] = (u[j + n] + carry) & 32767;
+                } else {
+                    u[j + n] = topSub;
+                }
+            }
+            return shrBits(trimLimbs(u), shift);
+        }
+        function modPow(base, expBytes, mod) {
+            var res = [1];
+            var cur = modBig(base, mod);
+            for (var i = expBytes.length - 1; i >= 0; i--) {
+                var eb = expBytes[i];
+                for (var bit = 0; bit < 8; bit++) {
+                    if ((eb & (1 << bit)) !== 0) {
+                        res = modBig(mulBig(res, cur), mod);
+                    }
+                    if (i > 0 || (eb >>> (bit + 1)) > 0) {
+                        cur = modBig(mulBig(cur, cur), mod);
+                    }
+                }
+            }
+            return res;
+        }
+        try {
+            var der = b64ToBytes(spkiB64);
+            var key = parseSpkiRsa(der);
+            if (!key || !key.n.length || !key.e.length) return '';
+            var kLen = key.n.length;
+            var msgStr = unescape(encodeURIComponent(String(plaintextUtf8 || '')));
+            var msgBytes = [];
+            for (var mi = 0; mi < msgStr.length; mi++) msgBytes.push(msgStr.charCodeAt(mi) & 255);
+            var psLen = kLen - msgBytes.length - 3;
+            if (psLen < 8) return '';
+            var em = [0, 2];
+            for (var pi = 0; pi < psLen; pi++) em.push(1 + Math.floor(Math.random() * 255));
+            em.push(0);
+            for (var mj = 0; mj < msgBytes.length; mj++) em.push(msgBytes[mj]);
+            var cBig = modPow(bytesToBig(em), key.e, bytesToBig(key.n));
+            return bytesToB64(bigToBytes(cBig, kLen));
+        } catch (e) {
+            return '';
+        }
+    }
+
+    function sendDirectHikConnectLoginV6OrV2(baseUrl, acctStr, pwdMd5, featureCode, capCode, redirectFlag, cb) {
+        function setHcHeaders(xhr, isPost) {
             try {
-                xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
+                if (isPost) xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
                 xhr.setRequestHeader('clientType', '55');
                 xhr.setRequestHeader('clientVersion', '7.0.220.1028');
                 xhr.setRequestHeader('osVersion', '14');
@@ -2505,39 +2739,112 @@
                 xhr.setRequestHeader('appId', 'HikConnect2022');
                 xhr.setRequestHeader('featureCode', featureCode);
             } catch (eh) {}
+        }
 
+        function postForm(endpointPath, bodyStr, onResp) {
+            var xhr = new XMLHttpRequest();
+            var done = false;
+            xhr.open('POST', baseUrl + endpointPath, true);
+            xhr.timeout = 10000;
+            setHcHeaders(xhr, true);
+            xhr.onreadystatechange = function () {
+                if (xhr.readyState !== 4 || done) return;
+                done = true;
+                if (xhr.status === 0) { onResp({ netErr: true, status: 0, data: null }); return; }
+                var data = null;
+                try { data = JSON.parse(xhr.responseText || '{}'); } catch (ep) { data = null; }
+                onResp({ netErr: false, status: xhr.status, data: data });
+            };
+            xhr.ontimeout = function () { if (!done) { done = true; onResp({ netErr: true, timeout: true, status: 0, data: null }); } };
+            xhr.onerror = function () { if (!done) { done = true; onResp({ netErr: true, status: 0, data: null }); } };
+            try { xhr.send(bodyStr); } catch (es) { if (!done) { done = true; onResp({ netErr: true, status: 0, data: null }); } }
+        }
+
+        function fallbackV2() {
+            var b2 = 'account=' + encodeURIComponent(acctStr) + '&password=' + encodeURIComponent(pwdMd5);
+            if (capCode) b2 += '&imageCode=' + encodeURIComponent(capCode);
+            postForm('/v3/users/login/v2', b2, cb);
+        }
+
+        // First fetch RSA public key from /v3/users/publickey and run Hik-Connect 7.x login/v6!
+        var pkXhr = new XMLHttpRequest();
+        var pkDone = false;
+        pkXhr.open('GET', baseUrl + '/v3/users/publickey', true);
+        pkXhr.timeout = 6000;
+        setHcHeaders(pkXhr, false);
+        pkXhr.onreadystatechange = function () {
+            if (pkXhr.readyState !== 4 || pkDone) return;
+            pkDone = true;
+            if (pkXhr.status === 0) {
+                cb({ netErr: true, status: 0, data: null });
+                return;
+            }
+            var pkData = null;
+            try { pkData = JSON.parse(pkXhr.responseText || '{}'); } catch (epk) { pkData = null; }
+            var spkiB64 = pkData && pkData.publicKey ? String(pkData.publicKey).trim() : '';
+            var encPwd = spkiB64 ? rsaEncryptPkcs1v15Base64(spkiB64, pwdMd5 + ',' + Math.floor(Date.now() / 1000)) : '';
+            if (!encPwd) {
+                fallbackV2();
+                return;
+            }
+            var cuName = 'VmVrdG9yIE5WUiBUVg==';
+            var b6 =
+                'account=' + encodeURIComponent(acctStr) +
+                '&password=' + encodeURIComponent(encPwd) +
+                '&featureCode=' + encodeURIComponent(featureCode) +
+                '&cuName=' + encodeURIComponent(cuName) +
+                '&longitude=&latitude=&smsToken=' +
+                '&redirect=' + encodeURIComponent(redirectFlag || '') +
+                '&pushRegisterJson=' + encodeURIComponent('[{"channel":99}]') +
+                '&pushExtJson=' + encodeURIComponent('{"language":"default"}') +
+                '&msgType=0&supportSelectRegion=false&checkSign=true';
+            if (capCode) b6 += '&imageCode=' + encodeURIComponent(capCode);
+            postForm('/v3/users/login/v6', b6, function (r6) {
+                if (r6 && !r6.netErr && r6.data && r6.data.meta) {
+                    var c6 = String(r6.data.meta.code);
+                    if (c6 === '200' || r6.data.loginSession || c6 === '1011' || c6 === '1013' || c6 === '1014' || c6 === '1015' || c6 === '1100' || c6 === '1101' || c6 === '1226' || c6 === '6002') {
+                        cb(r6);
+                        return;
+                    }
+                }
+                fallbackV2();
+            });
+        };
+        pkXhr.ontimeout = function () { if (!pkDone) { pkDone = true; fallbackV2(); } };
+        pkXhr.onerror = function () { if (!pkDone) { pkDone = true; cb({ netErr: true, status: 0, data: null }); } };
+        try { pkXhr.send(null); } catch (e0) { if (!pkDone) { pkDone = true; fallbackV2(); } }
+    }
+
+    function sendDirectLogin(baseUrl, acctStr, canRedirect, redirectFlag) {
             function tryNextAttempt(errTxt) {
                 if (errTxt) lastErrorMsg = errTxt;
                 attemptIdx += 1;
                 if (attemptIdx < attempts.length) {
-                    sendDirectLogin(attempts[attemptIdx].base, attempts[attemptIdx].acct, true);
+                    sendDirectLogin(attempts[attemptIdx].base, attempts[attemptIdx].acct, true, '');
                     return;
                 }
                 cb({
                     ok: false,
-                    error: (lastErrorMsg || 'Ошибка входа Hik-Connect') + ' (Если логин и пароль точно верны, подключите ПК Vektor NVR — для новых аккаунтов Hik-Connect 7.x требуется RSA-вход login/v6).'
+                    error: lastErrorMsg || 'Неверный логин/пароль или нет связи с сервером Hik-Connect.'
                 });
             }
 
-            xhr.onreadystatechange = function () {
-                if (xhr.readyState !== 4 || done) return;
-                done = true;
-                if (xhr.status === 0) {
-                    tryNextAttempt('Нет соединения с ' + baseUrl.replace(/^https?:\/\//i, ''));
+            sendDirectHikConnectLoginV6OrV2(baseUrl, acctStr, pwdMd5, featureCode, capCode, redirectFlag || '', function (resp) {
+                if (!resp || resp.netErr) {
+                    tryNextAttempt(resp && resp.timeout ? 'Таймаут ответа Hik-Connect' : ('Нет соединения с ' + baseUrl.replace(/^https?:\/\//i, '')));
                     return;
                 }
-                var data = null;
-                try { data = JSON.parse(xhr.responseText || '{}'); } catch (ep) { data = null; }
+                var data = resp.data;
                 if (!data) {
-                    tryNextAttempt('Некорректный ответ Hik-Connect (HTTP ' + xhr.status + ')');
+                    tryNextAttempt('Некорректный ответ Hik-Connect (HTTP ' + resp.status + ')');
                     return;
                 }
                 var meta = data.meta || {};
-                var code = String(meta.code !== undefined ? meta.code : (data.code || xhr.status));
+                var code = String(meta.code !== undefined ? meta.code : (data.code || resp.status));
                 if (code !== '200') {
                     var redir = data.loginArea && data.loginArea.apiDomain ? String(data.loginArea.apiDomain).trim() : '';
                     if (canRedirect && redir && /^[a-z0-9.-]+\.(hik-connect|hik-connectru|ezvizlife|ezviz|guardingvision)\.com$/i.test(redir)) {
-                        sendDirectLogin('https://' + redir, acctStr, false);
+                        sendDirectLogin('https://' + redir, acctStr, false, '1');
                         return;
                     }
                     if (code === '1015' || code === '1011' || code === '1101') {
@@ -2580,19 +2887,10 @@
                         cameras: (listRes && listRes.cameras) || []
                     });
                 });
-            };
-            xhr.ontimeout = function () { if (!done) { done = true; tryNextAttempt('Таймаут ответа Hik-Connect'); } };
-            xhr.onerror = function () { if (!done) { done = true; tryNextAttempt(''); } };
-            try {
-                var bodyStr = 'account=' + encodeURIComponent(acctStr) + '&password=' + encodeURIComponent(pwdMd5);
-                if (capCode) bodyStr += '&imageCode=' + encodeURIComponent(capCode);
-                xhr.send(bodyStr);
-            } catch (es) {
-                if (!done) { done = true; tryNextAttempt(''); }
-            }
+            });
         }
 
-        sendDirectLogin(attempts[0].base, attempts[0].acct, true);
+        sendDirectLogin(attempts[0].base, attempts[0].acct, true, '');
     }
 
     function fetchDirectHikConnectPageList(apiDomain, sessionId, featureCode, userId, cb) {
@@ -3398,10 +3696,11 @@
     // -------------------------------------------------------------------------
 
     function parseHikvisionSearchXml(xmlText, trackId, channelNumber, dayStartMs) {
+        var xmlStr = String(xmlText || '');
         var items = [];
         var regex = /<searchMatchItem\b[\s\S]*?<\/searchMatchItem>/gi;
         var m;
-        while ((m = regex.exec(String(xmlText || ''))) !== null) {
+        while ((m = regex.exec(xmlStr)) !== null) {
             var blk = m[0];
             var st = (blk.match(/<startTime[^>]*>([^<]+)<\/startTime>/i) || [])[1] || '';
             var et = (blk.match(/<endTime[^>]*>([^<]+)<\/endTime>/i) || [])[1] || '';
@@ -3411,6 +3710,10 @@
             var eMs = Date.parse(et);
             if (isNaN(sMs) || isNaN(eMs)) continue;
             var sizeM = uri.match(/[?&]size=(\d+)/i);
+            var metaStr = (blk.match(/<metadataDescriptor[^>]*>([^<]+)<\/metadataDescriptor>/i) || [])[1] || blk;
+            var recType = 'continuous';
+            if (/alarm|pir|intrusion|linedetection|fielddetection/i.test(metaStr)) recType = 'alarm';
+            else if (/motion|vmd|smart|event/i.test(metaStr)) recType = 'motion';
             items.push({
                 id: 'direct-' + sMs + '-' + items.length,
                 trackId: trackId,
@@ -3421,14 +3724,30 @@
                 endMinute: Math.max(1, Math.min(1440, Math.ceil((eMs - dayStartMs) / 60000))),
                 durationSec: Math.max(1, Math.round((eMs - sMs) / 1000)),
                 sizeBytes: sizeM ? parseInt(sizeM[1], 10) : 0,
-                recordType: /motion|vmd/i.test(blk) ? 'motion' : (/alarm/i.test(blk) ? 'alarm' : 'continuous'),
+                recordType: recType,
                 playbackUri: uri
             });
         }
         return items;
     }
 
-    function searchHikvisionArchiveDirect(cam, dateYmd, cb) {
+    function parseHikvisionSearchMeta(xmlText) {
+        var xmlStr = String(xmlText || '');
+        var totM = xmlStr.match(/<totalMatches[^>]*>(\d+)<\/totalMatches>/i);
+        var numM = xmlStr.match(/<numOfMatches[^>]*>(\d+)<\/numOfMatches>/i);
+        var statusM = xmlStr.match(/<responseStatusStrg[^>]*>([^<]+)<\/responseStatusStrg>/i);
+        return {
+            totalMatches: totM ? parseInt(totM[1], 10) : (numM ? parseInt(numM[1], 10) : 0),
+            numOfMatches: numM ? parseInt(numM[1], 10) : 0,
+            responseStatusStrg: statusM ? String(statusM[1]).trim().toUpperCase() : ''
+        };
+    }
+
+    function searchHikvisionArchiveDirect(cam, dateYmd, timeRange, cb) {
+        if (typeof timeRange === 'function') {
+            cb = timeRange;
+            timeRange = null;
+        }
         if (!cam || cam.deviceKind === 'cloud' || !isValidHostOrIp(cam.ip)) {
             cb({
                 ok: false,
@@ -3441,13 +3760,19 @@
         var yr = parseInt(parts[0], 10);
         var mo = parseInt(parts[1], 10) - 1;
         var dy = parseInt(parts[2], 10);
-        var startDt = new Date(yr, mo, dy, 0, 0, 0);
-        var endDt = new Date(yr, mo, dy, 23, 59, 59);
-        var startIsoUtc = startDt.toISOString().replace(/\.\d{3}Z$/, 'Z');
-        var endIsoUtc = endDt.toISOString().replace(/\.\d{3}Z$/, 'Z');
-        var startIsoLocalZ = dateYmd + 'T00:00:00Z';
-        var endIsoLocalZ = dateYmd + 'T23:59:59Z';
-        var dayStartUtcMs = startDt.getTime();
+        var startH = (timeRange && typeof timeRange.startHour === 'number') ? Math.max(0, Math.min(23, Math.floor(timeRange.startHour))) : 0;
+        var endH = (timeRange && typeof timeRange.endHour === 'number') ? Math.max(startH + 1, Math.min(24, Math.floor(timeRange.endHour))) : 24;
+
+        var dayStartDt = new Date(yr, mo, dy, 0, 0, 0);
+        var winStartDt = new Date(yr, mo, dy, startH, 0, 0);
+        var winEndDt = endH >= 24 ? new Date(yr, mo, dy, 23, 59, 59) : new Date(yr, mo, dy, endH, 0, 0);
+        if (endH < 24) winEndDt = new Date(winEndDt.getTime() - 1000);
+
+        var startIsoUtc = winStartDt.toISOString().replace(/\.\d{3}Z$/, 'Z');
+        var endIsoUtc = winEndDt.toISOString().replace(/\.\d{3}Z$/, 'Z');
+        var startIsoLocalZ = dateYmd + 'T' + pad2(startH) + ':00:00Z';
+        var endIsoLocalZ = endH >= 24 ? (dateYmd + 'T23:59:59Z') : (dateYmd + 'T' + pad2(endH - 1) + ':59:59Z');
+        var dayStartUtcMs = dayStartDt.getTime();
         var dayStartLocalZMs = Date.UTC(yr, mo, dy, 0, 0, 0);
 
         var ch = cam.channelNumber || 1;
@@ -3457,7 +3782,11 @@
             windows.push({ startIso: startIsoLocalZ, endIso: endIsoLocalZ, dayStartMs: dayStartLocalZMs });
         }
 
-        function buildXml(trackId, startIso, endIso, variant) {
+        var pageSize = 50;
+        var maxPages = 16; // up to 800 recordings per query (instead of 60!)
+        var maxTotal = pageSize * maxPages;
+
+        function buildXml(trackId, startIso, endIso, position, variant) {
             var posTag = variant === 'modern' ? 'searchResultPosition' : 'searchResultPostion';
             var metaXml = variant === 'minimal'
                 ? ''
@@ -3468,8 +3797,8 @@
                 '<searchID>' + generateUuidV4() + '</searchID>' +
                 '<trackList><trackID>' + trackId + '</trackID></trackList>' +
                 '<timeSpanList><timeSpan><startTime>' + startIso + '</startTime><endTime>' + endIso + '</endTime></timeSpan></timeSpanList>' +
-                '<maxResults>60</maxResults>' +
-                '<' + posTag + '>0</' + posTag + '>' +
+                '<maxResults>' + pageSize + '</maxResults>' +
+                '<' + posTag + '>' + (position || 0) + '</' + posTag + '>' +
                 metaXml +
                 '</CMSearchDescription>'
             );
@@ -3485,35 +3814,91 @@
         var anySucceeded = false;
         var lastErr = '';
 
-        function runXmlAttempt(entry, variant, onDone) {
-            var xmlBody = buildXml(entry.trackId, entry.win.startIso, entry.win.endIso, variant);
-            xhrHikvisionDirect('POST', cam, '/ISAPI/ContentMgmt/search', {
-                responseType: 'text',
-                contentType: 'application/xml; charset=utf-8',
-                body: xmlBody,
-                timeoutMs: 6500
-            }, function (res) {
-                if (res && res.ok) {
-                    var parsed = parseHikvisionSearchXml(res.text, entry.trackId, ch, entry.win.dayStartMs);
-                    onDone({ ok: true, items: parsed });
-                    return;
-                }
-                if (res && res.status === 400 && variant === 'legacy') {
-                    runXmlAttempt(entry, 'modern', onDone);
-                    return;
-                }
-                if (res && res.status === 400 && variant === 'modern') {
-                    runXmlAttempt(entry, 'minimal', onDone);
-                    return;
-                }
-                onDone(res || { ok: false, error: 'Нет ответа DVR' });
-            });
+        function fetchAllPagesForEntry(entry, onEntryDone) {
+            var collected = [];
+            var seenUri = {};
+            var position = 0;
+            var pageIdx = 0;
+            var totalMatches = 0;
+            var activeVariant = 'legacy';
+
+            function fetchOnePage() {
+                var xmlBody = buildXml(entry.trackId, entry.win.startIso, entry.win.endIso, position, activeVariant);
+                xhrHikvisionDirect('POST', cam, '/ISAPI/ContentMgmt/search', {
+                    responseType: 'text',
+                    contentType: 'application/xml; charset=utf-8',
+                    body: xmlBody,
+                    timeoutMs: 6500
+                }, function (res) {
+                    if (res && res.status === 400 && pageIdx === 0 && activeVariant === 'legacy') {
+                        activeVariant = 'modern';
+                        fetchOnePage();
+                        return;
+                    }
+                    if (res && res.status === 400 && pageIdx === 0 && activeVariant === 'modern') {
+                        activeVariant = 'minimal';
+                        fetchOnePage();
+                        return;
+                    }
+                    if (!res || !res.ok) {
+                        if (collected.length > 0) {
+                            onEntryDone({ ok: true, items: collected, totalMatches: Math.max(totalMatches, collected.length) });
+                            return;
+                        }
+                        onEntryDone(res || { ok: false, error: 'Нет ответа DVR' });
+                        return;
+                    }
+
+                    var pageItems = parseHikvisionSearchXml(res.text, entry.trackId, ch, entry.win.dayStartMs);
+                    var meta = parseHikvisionSearchMeta(res.text);
+                    if (meta.totalMatches > totalMatches) totalMatches = meta.totalMatches;
+
+                    var addedNow = 0;
+                    for (var pi = 0; pi < pageItems.length; pi++) {
+                        var it = pageItems[pi];
+                        var uKey = it.playbackUri || (it.startTime + '-' + it.endTime);
+                        if (seenUri[uKey]) continue;
+                        seenUri[uKey] = true;
+                        it.id = 'direct-' + entry.trackId + '-' + collected.length;
+                        collected.push(it);
+                        addedNow += 1;
+                    }
+
+                    position += pageItems.length;
+                    pageIdx += 1;
+
+                    var hasMore = (
+                        addedNow > 0 &&
+                        pageItems.length > 0 &&
+                        pageIdx < maxPages &&
+                        collected.length < maxTotal &&
+                        meta.responseStatusStrg !== 'OK' &&
+                        meta.responseStatusStrg !== 'NO MATCHES' &&
+                        (meta.responseStatusStrg === 'MORE' || pageItems.length >= pageSize)
+                    );
+
+                    if (hasMore) {
+                        fetchOnePage();
+                    } else {
+                        collected.sort(function (a, b) {
+                            return Date.parse(a.startTime) - Date.parse(b.startTime);
+                        });
+                        onEntryDone({
+                            ok: true,
+                            items: collected,
+                            totalMatches: Math.max(totalMatches, collected.length)
+                        });
+                    }
+                });
+            }
+
+            fetchOnePage();
         }
 
         function runNextPlan() {
             if (planIdx >= plan.length) {
                 if (anySucceeded) {
-                    cb({ ok: true, items: [], trackIdUsed: candidateTracks[0] });
+                    cb({ ok: true, items: [], totalMatches: 0, trackIdUsed: candidateTracks[0] });
                     return;
                 }
                 if (!window.Lampa || !Lampa.Reguest) {
@@ -3530,13 +3915,16 @@
                 net.timeout(6500);
                 var proto = cam.useHttps ? 'https://' : 'http://';
                 var targetUrl = proto + cam.ip + ':' + (cam.httpPort || (cam.useHttps ? 443 : 80)) + '/ISAPI/ContentMgmt/search';
-                var fbXml = buildXml(candidateTracks[0], startIsoUtc, endIsoUtc, 'legacy');
+                var fbXml = buildXml(candidateTracks[0], startIsoUtc, endIsoUtc, 0, 'legacy');
                 net.native(
                     targetUrl,
                     function (xmlText) {
+                        var fbItems = parseHikvisionSearchXml(xmlText, candidateTracks[0], ch, dayStartUtcMs);
+                        var fbMeta = parseHikvisionSearchMeta(xmlText);
                         cb({
                             ok: true,
-                            items: parseHikvisionSearchXml(xmlText, candidateTracks[0], ch, dayStartUtcMs),
+                            items: fbItems,
+                            totalMatches: Math.max(fbMeta.totalMatches, fbItems.length),
                             trackIdUsed: candidateTracks[0]
                         });
                     },
@@ -3558,7 +3946,7 @@
             }
             var entry = plan[planIdx];
             planIdx += 1;
-            runXmlAttempt(entry, 'legacy', function (res) {
+            fetchAllPagesForEntry(entry, function (res) {
                 if (res && res.authFailed) {
                     cb({ ok: false, items: [], error: res.error });
                     return;
@@ -3569,6 +3957,7 @@
                         cb({
                             ok: true,
                             items: res.items,
+                            totalMatches: res.totalMatches || res.items.length,
                             trackIdUsed: entry.trackId
                         });
                         return;
@@ -3577,7 +3966,6 @@
                     return;
                 }
                 if (res && res.error) lastErr = res.error;
-                // If network/CORS blocked (status 0), don't waste time retrying all tracks — jump to fallback
                 if (res && res.corsBlocked) {
                     planIdx = plan.length;
                 }
@@ -3588,7 +3976,11 @@
         runNextPlan();
     }
 
-    function queryHikvisionArchive(cam, dateYmd, cb) {
+    function queryHikvisionArchive(cam, dateYmd, timeRange, cb) {
+        if (typeof timeRange === 'function') {
+            cb = timeRange;
+            timeRange = null;
+        }
         if (!cam || cam.deviceKind === 'cloud') {
             cb({
                 ok: false,
@@ -3609,14 +4001,16 @@
                     date: dateYmd,
                     tzOffsetMinutes: new Date().getTimezoneOffset()
                 };
-            httpJson('POST', getBridgeUrl() + '/api/lampa/hikvision/recordings', payload, 12000, function (res) {
+            if (timeRange && typeof timeRange.startHour === 'number') payload.startHour = timeRange.startHour;
+            if (timeRange && typeof timeRange.endHour === 'number') payload.endHour = timeRange.endHour;
+            httpJson('POST', getBridgeUrl() + '/api/lampa/hikvision/recordings', payload, 18000, function (res) {
                 cb(res || { ok: false, items: [], error: 'Пустой ответ сервера' });
             }, function (err) {
                 cb({ ok: false, items: [], error: err });
             });
             return;
         }
-        searchHikvisionArchiveDirect(cam, dateYmd, cb);
+        searchHikvisionArchiveDirect(cam, dateYmd, timeRange, cb);
     }
 
     // -------------------------------------------------------------------------
@@ -7183,11 +7577,21 @@
         var cameras = [];
         var selectedCam = null;
         var selectedDate = runtimeState.lastArchiveDate || formatLocalDateYmd(new Date());
+        var timeRange = { id: 'all', label: 'Весь день (00–24)', startHour: 0, endHour: 24 };
         var filterType = 'all';
         var loading = false;
         var segments = [];
+        var totalMatchesOnDvr = 0;
         var searchError = '';
         var destroyed = false;
+
+        var TIME_PRESETS = [
+            { id: 'all', label: 'Весь день', startHour: 0, endHour: 24 },
+            { id: 'night', label: 'Ночь 00–06', startHour: 0, endHour: 6 },
+            { id: 'morning', label: 'Утро 06–12', startHour: 6, endHour: 12 },
+            { id: 'day', label: 'День 12–18', startHour: 12, endHour: 18 },
+            { id: 'evening', label: 'Вечер 18–24', startHour: 18, endHour: 24 }
+        ];
 
         function buildDateChoices() {
             var arr = [];
@@ -7206,17 +7610,23 @@
             loading = true;
             searchError = '';
             segments = [];
+            totalMatchesOnDvr = 0;
             renderArchive();
             bindCtrl();
 
-            queryHikvisionArchive(selectedCam, selectedDate, function (res) {
+            queryHikvisionArchive(selectedCam, selectedDate, {
+                startHour: timeRange.startHour,
+                endHour: timeRange.endHour
+            }, function (res) {
                 if (destroyed) return;
                 loading = false;
                 if (res && res.ok) {
                     segments = Object.prototype.toString.call(res.items) === '[object Array]' ? res.items : [];
+                    totalMatchesOnDvr = Number(res.totalMatches) || segments.length;
                     searchError = '';
                 } else {
                     segments = [];
+                    totalMatchesOnDvr = 0;
                     searchError = (res && res.error) ? res.error : 'Не удалось загрузить список записей с Hikvision';
                 }
                 renderArchive();
@@ -7226,31 +7636,78 @@
 
         function openTimeJumpPrompt() {
             if (!selectedCam) return;
-            Lampa.Input.edit({
-                title: 'Время начала на регистраторе (ЧЧ:ММ)',
-                value: '12:00',
-                free: true,
-                nosave: true
-            }, function (val) {
-                var m = String(val || '').trim().match(/^(\d{1,2})[:.](\d{2})$/);
-                if (!m) {
-                    notify('Введите время в формате ЧЧ:ММ, например 14:30');
-                    return;
-                }
-                var hh = Math.min(23, Math.max(0, parseInt(m[1], 10)));
-                var mm = Math.min(59, Math.max(0, parseInt(m[2], 10)));
-                var parts = selectedDate.split('-');
-                var startDt = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10), hh, mm, 0);
-                var endDt = new Date(startDt.getTime() + 30 * 60000);
-                playHikvisionArchiveSegment(selectedCam, {
-                    id: 'jump-' + Date.now(),
-                    startTime: startDt.toISOString(),
-                    endTime: endDt.toISOString(),
-                    durationSec: 1800,
-                    sizeBytes: 0,
-                    recordType: 'continuous',
-                    playbackUri: ''
-                }, []);
+            var wrap = $('<div class="vk-tv-list" style="padding:0.3em 0;"></div>');
+
+            var manualRow = $(
+                '<div class="vk-tv-row selector" style="background:#2563EB;border-color:#3B82F6;">' +
+                    '<div class="vk-tv-row-main">' +
+                        '<div class="vk-tv-row-title">Ввести точное время (ЧЧ:ММ)</div>' +
+                        '<div class="vk-tv-row-sub">Сразу запустить запись с указанной минуты на регистраторе</div>' +
+                    '</div>' +
+                    '<div class="vk-tv-row-right">Клавиатура</div>' +
+                '</div>'
+            );
+            manualRow.on('hover:enter', function () {
+                Lampa.Modal.close();
+                Lampa.Input.edit({
+                    title: 'Время начала на регистраторе (ЧЧ:ММ)',
+                    value: pad2(timeRange.startHour) + ':00',
+                    free: true,
+                    nosave: true
+                }, function (val) {
+                    var m = String(val || '').trim().match(/^(\d{1,2})[:.](\d{2})$/);
+                    if (!m) {
+                        notify('Введите время в формате ЧЧ:ММ, например 14:30');
+                        bindCtrl();
+                        return;
+                    }
+                    var hh = Math.min(23, Math.max(0, parseInt(m[1], 10)));
+                    var mm = Math.min(59, Math.max(0, parseInt(m[2], 10)));
+                    var parts = selectedDate.split('-');
+                    var startDt = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10), hh, mm, 0);
+                    var endDt = new Date(startDt.getTime() + 30 * 60000);
+                    playHikvisionArchiveSegment(selectedCam, {
+                        id: 'jump-' + Date.now(),
+                        startTime: startDt.toISOString(),
+                        endTime: endDt.toISOString(),
+                        durationSec: 1800,
+                        sizeBytes: 0,
+                        recordType: 'continuous',
+                        playbackUri: ''
+                    }, []);
+                });
+            });
+            wrap.append(manualRow);
+
+            var todayYmd = formatLocalDateYmd(new Date());
+            var maxHour = selectedDate === todayYmd ? new Date().getHours() : 23;
+            for (var hr = maxHour; hr >= 0; hr--) {
+                (function (h) {
+                    var activeH = timeRange.id === ('hour-' + h);
+                    var hLabel = pad2(h) + ':00 — ' + pad2(h + 1) + ':00';
+                    var hRow = $(
+                        '<div class="vk-tv-row selector" style="' + (activeH ? 'border-color:#2563EB;background:#13203A;' : '') + '">' +
+                            '<div class="vk-tv-row-main">' +
+                                '<div class="vk-tv-row-title">Показать записи за ' + hLabel + '</div>' +
+                                '<div class="vk-tv-row-sub">Загружает все отрезки именно за этот час без обрезки</div>' +
+                            '</div>' +
+                            '<div class="vk-tv-row-right">' + (activeH ? 'Выбрано' : 'Открыть') + '</div>' +
+                        '</div>'
+                    );
+                    hRow.on('hover:enter', function () {
+                        timeRange = { id: 'hour-' + h, label: pad2(h) + ':00–' + pad2(h + 1) + ':00', startHour: h, endHour: h + 1 };
+                        Lampa.Modal.close();
+                        loadSegments();
+                    });
+                    wrap.append(hRow);
+                })(hr);
+            }
+
+            Lampa.Modal.open({
+                title: 'Выбор часа · ' + formatDisplayDate(selectedDate),
+                html: wrap,
+                size: 'medium',
+                onBack: function () { Lampa.Modal.close(); Lampa.Controller.toggle('content'); }
             });
         }
 
@@ -7333,11 +7790,16 @@
             html.empty();
 
             var filtered = [];
+            var motionCount = 0;
+            var contCount = 0;
             for (var fi0 = 0; fi0 < segments.length; fi0++) {
                 var seg0 = segments[fi0];
+                var isMot = (seg0.recordType === 'motion' || seg0.recordType === 'alarm');
+                if (isMot) motionCount += 1;
+                else contCount += 1;
                 if (filterType === 'all') filtered.push(seg0);
-                else if (filterType === 'motion' && (seg0.recordType === 'motion' || seg0.recordType === 'alarm')) filtered.push(seg0);
-                else if (filterType === 'continuous' && seg0.recordType === 'continuous') filtered.push(seg0);
+                else if (filterType === 'motion' && isMot) filtered.push(seg0);
+                else if (filterType === 'continuous' && !isMot) filtered.push(seg0);
             }
 
             var header = $(
@@ -7346,7 +7808,7 @@
                         '<div class="vk-tv-title">Архив регистратора Hikvision</div>' +
                         '<div class="vk-tv-subtitle">' +
                             (selectedCam
-                                ? escHtml(selectedCam.name + ' · ' + formatDisplayDate(selectedDate) + ' · Записи с диска NVR/DVR')
+                                ? escHtml(selectedCam.name + ' · ' + formatDisplayDate(selectedDate) + ' · ' + timeRange.label)
                                 : 'Выберите камеру или добавьте регистратор Hikvision') +
                         '</div>' +
                     '</div>' +
@@ -7366,7 +7828,7 @@
             btnDate.on('hover:enter', openDatePicker);
             tb.append(btnDate);
 
-            var btnJump = $('<div class="vk-tv-btn selector"><span>Перейти к ЧЧ:ММ</span></div>');
+            var btnJump = $('<div class="vk-tv-btn selector"><span>Час / Время: ' + escHtml(timeRange.id.indexOf('hour-') === 0 ? timeRange.label : 'Выбрать') + '</span></div>');
             tvScroll.bindFocus(btnJump, true);
             btnJump.on('hover:enter', openTimeJumpPrompt);
             tb.append(btnJump);
@@ -7384,11 +7846,27 @@
                 return;
             }
 
-            var filterRow = $('<div class="vk-tv-toolbar" style="margin-bottom:1.1em;"></div>');
+            // Time-of-day quick period bar (queries exact time span on Hikvision DVR!)
+            var periodRow = $('<div class="vk-tv-toolbar" style="margin-bottom:0.75em;"></div>');
+            for (var pi = 0; pi < TIME_PRESETS.length; pi++) {
+                (function (pr) {
+                    var pb = $('<div class="vk-tv-btn selector ' + (timeRange.id === pr.id ? 'vk-active' : '') + '"><span>' + escHtml(pr.label) + '</span></div>');
+                    tvScroll.bindFocus(pb, true);
+                    pb.on('hover:enter', function () {
+                        if (timeRange.id === pr.id) return;
+                        timeRange = { id: pr.id, label: pr.label, startHour: pr.startHour, endHour: pr.endHour };
+                        loadSegments();
+                    });
+                    periodRow.append(pb);
+                })(TIME_PRESETS[pi]);
+            }
+            html.append(periodRow);
+
+            var filterRow = $('<div class="vk-tv-toolbar" style="margin-bottom:1.0em;"></div>');
             var filters = [
-                { id: 'all', label: 'Все записи (' + segments.length + ')' },
-                { id: 'motion', label: 'По движению / тревоге' },
-                { id: 'continuous', label: 'Постоянная запись' }
+                { id: 'all', label: 'Все (' + segments.length + ')' },
+                { id: 'motion', label: 'Движение / тревога (' + motionCount + ')' },
+                { id: 'continuous', label: 'Постоянная (' + contCount + ')' }
             ];
             for (var fi = 0; fi < filters.length; fi++) {
                 (function (f) {
@@ -7403,8 +7881,8 @@
             var tlBox = $(
                 '<div class="vk-tv-timeline-box">' +
                     '<div style="display:flex;justify-content:space-between;font-size:0.9em;color:#CBD5E1;">' +
-                        '<span>Шкала записей за ' + escHtml(formatDisplayDate(selectedDate)) + '</span>' +
-                        '<span>Найдено отрезков: ' + escHtml(String(filtered.length)) + '</span>' +
+                        '<span>Шкала записей · ' + escHtml(formatDisplayDate(selectedDate)) + ' (' + escHtml(timeRange.label) + ')</span>' +
+                        '<span>Показано: ' + escHtml(String(filtered.length)) + (totalMatchesOnDvr > segments.length ? (' из ' + totalMatchesOnDvr) : '') + '</span>' +
                     '</div>' +
                     '<div class="vk-tv-timeline-bar"></div>' +
                     '<div class="vk-tv-timeline-hours">' +
@@ -7423,8 +7901,12 @@
             html.append(tlBox);
 
             if (loading) {
-                html.append('<div class="vk-tv-notice">Запрос списка записей с регистратора Hikvision (' + escHtml(selectedCam.ip) + ')...</div>');
+                html.append('<div class="vk-tv-notice">Загрузка всех страниц архива с Hikvision (' + escHtml(selectedCam.ip) + ' · ' + escHtml(timeRange.label) + ')...</div>');
                 return;
+            }
+
+            if (totalMatchesOnDvr > segments.length) {
+                html.append('<div class="vk-tv-notice">На регистраторе за этот период более ' + escHtml(String(segments.length)) + ' записей (всего ' + escHtml(String(totalMatchesOnDvr)) + '). Выберите нужную часть дня (Утро / День / Вечер) или конкретный час выше, чтобы увидеть все отрезки без обрезки.</div>');
             }
 
             if (searchError) {

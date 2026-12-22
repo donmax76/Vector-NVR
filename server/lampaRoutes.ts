@@ -869,6 +869,10 @@ export function registerLampaRoutes(
         : new Date().toISOString().slice(0, 10);
     const tzOffsetMinutes =
       req.body?.tzOffsetMinutes !== undefined ? Number(req.body.tzOffsetMinutes) : undefined;
+    const startHour =
+      req.body?.startHour !== undefined ? Number(req.body.startHour) : undefined;
+    const endHour =
+      req.body?.endHour !== undefined ? Number(req.body.endHour) : undefined;
 
     const result = await searchHikvisionRecordings({
       ip: target.ip,
@@ -878,6 +882,8 @@ export function registerLampaRoutes(
       channelNumber: target.channelNumber,
       date,
       tzOffsetMinutes,
+      startHour,
+      endHour,
     });
     res.json(result);
   });

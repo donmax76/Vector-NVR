@@ -330,6 +330,8 @@ export async function searchHikvisionRecordings(params: {
   channelNumber: number;
   date: string; // YYYY-MM-DD (local date window)
   tzOffsetMinutes?: number;
+  startHour?: number; // 0..23
+  endHour?: number;   // 1..24
   maxResults?: number;
 }): Promise<HikvisionArchiveSearchResult> {
   const ip = String(params.ip || '').trim();
@@ -354,24 +356,34 @@ export async function searchHikvisionRecordings(params: {
     };
   }
 
-  // Convert local day [00:00:00 .. 23:59:59] to UTC ISO range for Hikvision ISAPI
+  // Convert selected local time window [startHour..endHour] on dateStr to UTC ISO range for Hikvision ISAPI
   const tzOffsetMin = Number.isFinite(params.tzOffsetMinutes) ? Number(params.tzOffsetMinutes) : new Date().getTimezoneOffset();
   const [yr, mo, dy] = dateStr.split('-').map(Number);
-  const startUtcMs = Date.UTC(yr, mo - 1, dy, 0, 0, 0) + tzOffsetMin * 60_000;
-  const endUtcMs = Date.UTC(yr, mo - 1, dy, 23, 59, 59) + tzOffsetMin * 60_000;
+  const startH = Number.isFinite(params.startHour) ? Math.max(0, Math.min(23, Math.floor(Number(params.startHour)))) : 0;
+  const endH = Number.isFinite(params.endHour) ? Math.max(startH + 1, Math.min(24, Math.floor(Number(params.endHour)))) : 24;
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+
+  const dayStartUtcMs = Date.UTC(yr, mo - 1, dy, 0, 0, 0) + tzOffsetMin * 60_000;
+  const dayStartLocalZMs = Date.UTC(yr, mo - 1, dy, 0, 0, 0);
+  const startUtcMs = Date.UTC(yr, mo - 1, dy, startH, 0, 0) + tzOffsetMin * 60_000;
+  const endUtcMs =
+    (endH >= 24 ? Date.UTC(yr, mo - 1, dy, 23, 59, 59) : Date.UTC(yr, mo - 1, dy, endH, 0, 0) - 1000) +
+    tzOffsetMin * 60_000;
   const startIsoUtc = new Date(startUtcMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
   const endIsoUtc = new Date(endUtcMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
-  const startIsoLocalZ = `${dateStr}T00:00:00Z`;
-  const endIsoLocalZ = `${dateStr}T23:59:59Z`;
+  const startIsoLocalZ = `${dateStr}T${pad2(startH)}:00:00Z`;
+  const endIsoLocalZ = endH >= 24 ? `${dateStr}T23:59:59Z` : `${dateStr}T${pad2(endH - 1)}:59:59Z`;
 
   const timeWindows: Array<{ startIso: string; endIso: string; dayStartMs: number }> = [
-    { startIso: startIsoUtc, endIso: endIsoUtc, dayStartMs: startUtcMs },
+    { startIso: startIsoUtc, endIso: endIsoUtc, dayStartMs: dayStartUtcMs },
   ];
   if (tzOffsetMin !== 0 && startIsoLocalZ !== startIsoUtc) {
-    timeWindows.push({ startIso: startIsoLocalZ, endIso: endIsoLocalZ, dayStartMs: Date.UTC(yr, mo - 1, dy, 0, 0, 0) });
+    timeWindows.push({ startIso: startIsoLocalZ, endIso: endIsoLocalZ, dayStartMs: dayStartLocalZMs });
   }
 
-  const maxTotal = Math.max(20, Math.min(200, Number(params.maxResults) || 120));
+  const maxTotal = Math.max(100, Math.min(1000, Number(params.maxResults) || 800));
+  const pageSize = 50;
+  const maxPages = Math.ceil(maxTotal / pageSize);
   const candidateTracks = [`${ch}01`, `${ch}02`, `${ch}`];
   let lastError = '';
   let authUsed = '';
@@ -401,7 +413,7 @@ export async function searchHikvisionRecordings(params: {
       <endTime>${endIso}</endTime>
     </timeSpan>
   </timeSpanList>
-  <maxResults>40</maxResults>
+  <maxResults>${pageSize}</maxResults>
   <${posTag}>${position}</${posTag}>${metaXml}
 </CMSearchDescription>`;
   };
@@ -414,7 +426,7 @@ export async function searchHikvisionRecordings(params: {
       let trackSucceeded = false;
       let xmlVariant: 'legacy' | 'modern' | 'minimal' = 'legacy';
 
-      for (let page = 0; page < 4; page++) {
+      for (let page = 0; page < maxPages; page++) {
         let res = await httpRequestWithDigest({
           ip,
           port: httpPort,
@@ -522,7 +534,7 @@ export async function searchHikvisionRecordings(params: {
           collected.length >= maxTotal ||
           responseStatusStrg === 'OK' ||
           responseStatusStrg === 'NO MATCHES' ||
-          (responseStatusStrg !== 'MORE' && blocks.length < 40)
+          (responseStatusStrg !== 'MORE' && blocks.length < pageSize)
         ) {
           break;
         }
