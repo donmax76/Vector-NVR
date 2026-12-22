@@ -1016,19 +1016,72 @@ export const LampaTvPluginView: React.FC<LampaTvPluginViewProps> = ({
         </div>
       </section>
 
-      {/* Remote Access (Outside LAN) & HD 16:9 Gateway Video Processing */}
+      {/* Direct TV-only Hikvision / EZVIZ Cloud (NO PC REQUIRED) */}
+      <section className="bg-[#0F141D] border border-[#2563EB]/50 rounded-lg p-5 space-y-3">
+        <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-[#1F2A3C]">
+          <div>
+            <div className="flex items-center gap-2">
+              <Globe className="w-4 h-4 text-[#60A5FA]" />
+              <h2 className="text-sm font-semibold text-white">
+                Облако Hikvision / EZVIZ — прямо на телевизоре (БЕЗ ПК)
+              </h2>
+            </div>
+            <p className="text-xs text-[#94A3B8] mt-1 max-w-3xl leading-relaxed">
+              Если вы смотрите камеры из другой сети и <strong className="text-white">не хотите держать компьютер включённым</strong>,
+              все настройки облака теперь находятся прямо в начале раздела{' '}
+              <span className="font-mono text-[#CBD5E1]">Lampa → Настройки → Vektor CCTV</span>, в кнопке{' '}
+              <span className="font-mono text-[#CBD5E1]">«Облако Hikvision»</span> на главном экране и в меню настроек плагина.
+            </p>
+          </div>
+          <span className="text-xs font-medium text-[#60A5FA]">v2.6.1 · Без ПК</span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+          <div className="bg-[#080B10] border border-[#1F2A3C] rounded-md p-3">
+            <div className="font-semibold text-white">1. Сервер с экрана DVR и QR-код</div>
+            <p className="text-[#94A3B8] mt-1 leading-relaxed">
+              Ваш DVR подключён к{' '}
+              <span className="font-mono text-[#CBD5E1]">litedev.sgp.hik-connect.com</span> — это регион{' '}
+              <strong className="text-[#E2E8F0]">Сингапур (isgpopen)</strong>, он выбран по умолчанию.
+              Текст QR-кода <strong className="text-[#E2E8F0]">«Add device via Hik-Connect»</strong> можно вставить
+              в кнопку <strong className="text-[#E2E8F0]">«Вставить из QR-кода / сервера»</strong>.
+            </p>
+          </div>
+          <div className="bg-[#080B10] border border-[#1F2A3C] rounded-md p-3">
+            <div className="font-semibold text-white">2. Почему одного QR-кода мало на ТВ</div>
+            <p className="text-[#94A3B8] mt-1 leading-relaxed">
+              Приложение в телефоне подключается по закрытому P2P-протоколу Hik-Connect, который браузер Smart TV
+              не поддерживает. Для ТВ нужен либо{' '}
+              <strong className="text-[#E2E8F0]">AppKey + AppSecret</strong> (или{' '}
+              <strong className="text-[#E2E8F0]">Access Token</strong>) из{' '}
+              <span className="font-mono text-[#CBD5E1]">open.ezvizlife.com</span> для аккаунта{' '}
+              <strong className="text-[#E2E8F0]">Bound</strong>, либо DDNS с пробросом порта на роутере.
+            </p>
+          </div>
+          <div className="bg-[#080B10] border border-[#1F2A3C] rounded-md p-3">
+            <div className="font-semibold text-white">3. Шифрование потока выключено</div>
+            <p className="text-[#94A3B8] mt-1 leading-relaxed">
+              Если на экране <span className="font-mono text-[#CBD5E1]">Platform Access</span> снята галочка{' '}
+              <strong className="text-[#E2E8F0]">Stream Encryption</strong>, поле{' '}
+              <strong className="text-[#E2E8F0]">Verification Code</strong> можно оставить пустым.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {/* Remote Access (Outside LAN) & HD 16:9 Gateway Video Processing (OPTIONAL PC GATEWAY) */}
       <section className="bg-[#0F141D] border border-[#1F2A3C] rounded-lg p-5 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-[#1F2A3C]">
           <div>
             <div className="flex items-center gap-2">
               <Shield className="w-4 h-4 text-[#4ADE80]" />
               <h2 className="text-sm font-semibold text-white">
-                Качество HD 16:9 и удалённый доступ для ТВ из другой сети
+                Опционально: ПК-шлюз Vektor NVR (качество HD 16:9 и удалённый доступ)
               </h2>
             </div>
             <p className="text-xs text-[#8B9BB4] mt-1 max-w-3xl leading-relaxed">
-              Настройте обработку видеопотока Hikvision перед отправкой на LG TV и защитите шлюз паролем, если
-              подключаетесь с телевизора из другой сети (через внешний HTTPS-адрес или туннель без белого IP).
+              Этот раздел <strong className="text-[#E2E8F0]">необязателен</strong> — плагин работает и без ПК. Используйте его только если хотите
+              обрабатывать видеопоток Hikvision на своём компьютере перед отправкой на LG TV и защитить шлюз паролем.
             </p>
           </div>
           <div className="text-xs font-medium">
