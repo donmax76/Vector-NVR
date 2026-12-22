@@ -70,28 +70,72 @@ const HIKCONNECT_REGION_ENDPOINTS: Record<string, string> = {
   global: 'https://api.hik-connect.com',
   sg: 'https://apiisgp.hik-connect.com',
   eu: 'https://apiieu.hik-connect.com',
-  ru: 'https://apiiru.hik-connect.com',
+  ru: 'https://api.hik-connectru.com',
   us: 'https://apiius.hik-connect.com',
+  sa: 'https://apiisa.hik-connect.com',
+  guarding: 'https://api.guardingvision.com',
+  ezviz_sg: 'https://apiisgp.ezvizlife.com',
+  ezviz_eu: 'https://apiieu.ezvizlife.com',
 };
 
-const OFFICIAL_HIK_HOST_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:hik-connect|ezvizlife|ezviz)\.com$/i;
+const OFFICIAL_HIK_HOST_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:hik-connect|hik-connectru|ezvizlife|ezviz|guardingvision)\.com$/i;
+
+const HIKCONNECT_APP_HEADERS = {
+  clientType: '55',
+  clientVersion: '7.0.220.1028',
+  osVersion: '14',
+  netType: 'WIFI',
+  clientNo: '',
+  appChannel: 'googlePlay',
+  customno: '1000002',
+  lang: 'en-US',
+  appId: 'HikConnect2022',
+};
+
+const HIKCONNECT_TERMINAL_NAME = Buffer.from('Vektor NVR TV').toString('base64');
 
 function resolveSafeHikConnectApiBase(rawServer: string): string | null {
   const s = String(rawServer || '').trim().toLowerCase();
   if (!s || s === 'auto' || s === 'global') return HIKCONNECT_REGION_ENDPOINTS.auto;
   if (HIKCONNECT_REGION_ENDPOINTS[s]) return HIKCONNECT_REGION_ENDPOINTS[s];
+  if (s.includes('hik-connectru.com')) return HIKCONNECT_REGION_ENDPOINTS.ru;
+  if (s.includes('guardingvision.com')) return HIKCONNECT_REGION_ENDPOINTS.guarding;
   // Map DVR platform-access hostnames like litedev.sgp.hik-connect.com -> apiisgp.hik-connect.com
   if (s.includes('hik-connect.com') || s.includes('ezvizlife.com') || s.includes('ys7.com') || s.includes('hikvision.com')) {
     if (s.includes('sgp') || s.includes('isgp')) return HIKCONNECT_REGION_ENDPOINTS.sg;
     if (s.includes('rus') || s.includes('iru')) return HIKCONNECT_REGION_ENDPOINTS.ru;
     if (s.includes('.eu.') || s.includes('ieu')) return HIKCONNECT_REGION_ENDPOINTS.eu;
     if (s.includes('.us.') || s.includes('ius')) return HIKCONNECT_REGION_ENDPOINTS.us;
+    if (s.includes('.sa.') || s.includes('isa')) return HIKCONNECT_REGION_ENDPOINTS.sa;
   }
   const cleanedHost = s.replace(/^https?:\/\//i, '').replace(/\/.*$/, '').replace(/:\d+$/, '');
   if (OFFICIAL_HIK_HOST_RE.test(cleanedHost)) {
     return `https://${cleanedHost}`;
   }
   return null;
+}
+
+function decryptHikConnectImage(image: Buffer, verificationCode: string): Buffer | null {
+  if (!image || image.length <= 48) return null;
+  if (image.subarray(0, 9).toString('ascii') !== 'hikencode') {
+    return image[0] === 0xff && image[1] === 0xd8 ? image : null;
+  }
+  const codeBuf = Buffer.from(String(verificationCode || ''), 'utf8');
+  if (codeBuf.length === 0) return null;
+  const key = Buffer.alloc(16, 0);
+  codeBuf.copy(key, 0, 0, Math.min(16, codeBuf.length));
+  const iv = Buffer.alloc(16, 0);
+  Buffer.from('01234567', 'ascii').copy(iv, 0);
+  try {
+    const decipher = crypto.createDecipheriv('aes-128-cbc', key, iv);
+    const decrypted = Buffer.concat([decipher.update(image.subarray(48)), decipher.final()]);
+    if (decrypted.length > 2 && decrypted[0] === 0xff && decrypted[1] === 0xd8) {
+      return decrypted;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 function mapHikConnectErrorMessage(code: string, rawMsg: string): string {
@@ -101,13 +145,18 @@ function mapHikConnectErrorMessage(code: string, rawMsg: string): string {
     case '1014':
     case '1226':
     case '10004':
-      return 'Неверный логин (email/телефон) или пароль аккаунта Hik-Connect.';
+      return 'Неверный логин (email/телефон), пароль или регион аккаунта Hik-Connect. Проверьте раскладку/регистр и что логин совпадает с приложением Hik-Connect (не пароль DVR).';
     case '10002':
     case '10003':
       return 'Сессия Hik-Connect истекла — выполните вход повторно.';
+    case '1011':
+    case '1101':
+      return 'Неверный код с картинки (капча) — введите код заново.';
     case '1015':
     case '1020':
-      return 'Аккаунт Hik-Connect требует подтверждения входа (2FA/капча) в мобильном приложении.';
+      return 'Hik-Connect запросил проверку капчей (код 1015). Введите символы с картинки или войдите сначала в мобильное приложение Hik-Connect.';
+    case '6002':
+      return 'В приложении Hik-Connect включена «Привязка терминала» (код 6002). Отключите Terminal Binding в настройках аккаунта Hik-Connect и повторите вход.';
     case '20002':
       return 'Устройство сейчас не в сети в облаке Hik-Connect.';
     default:
@@ -1141,16 +1190,17 @@ export function registerLampaRoutes(
     }
   });
 
-  // Hik-Connect Cloud Account login + device discovery (Server + Account + Password, no AppKey/AppSecret required)
+  // Hik-Connect Cloud Account login + device discovery (Hik-Connect 7.x login/v6 RSA + login/v2 fallback, no AppKey/AppSecret required)
   app.post('/api/lampa/cloud/hikconnect/login', requireLampaAuth, async (req, res) => {
     try {
       const body = (req.body || {}) as Record<string, unknown>;
-      const account = String(body.account || '').trim();
+      const rawAccount = String(body.account || '').trim();
       const passwordRaw = String(body.password || '');
       const passwordMd5 = String(body.passwordMd5 || '').trim().toLowerCase();
       const serverRaw = String(body.server || 'auto').trim();
+      const imageCode = String(body.imageCode || '').trim();
 
-      if (!account || (!passwordRaw && !/^[a-f0-9]{32}$/.test(passwordMd5))) {
+      if (!rawAccount || (!passwordRaw && !/^[a-f0-9]{32}$/.test(passwordMd5))) {
         res.status(400).json({ ok: false, error: 'Введите логин (email/телефон) и пароль аккаунта Hik-Connect' });
         return;
       }
@@ -1161,36 +1211,104 @@ export function registerLampaRoutes(
 
       const featureCode = crypto
         .createHash('md5')
-        .update(`vektor-lampa-${account.toLowerCase()}`)
+        .update(`vektor-lampa-hc-${rawAccount.toLowerCase()}`)
         .digest('hex')
         .toLowerCase();
 
-      const buildHeaders = (sessionId?: string): Record<string, string> => {
+      const buildHeaders = (sessionId?: string, userId?: string): Record<string, string> => {
         const hdrs: Record<string, string> = {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          clientType: '55',
+          ...HIKCONNECT_APP_HEADERS,
           featureCode,
-          customno: '1000002',
-          appChannel: 'hikvision',
-          lang: 'ru-RU',
-          clientVersion: '4.14.1.0407',
-          'User-Agent': 'Hik-Connect/4.14.1',
         };
         if (sessionId) hdrs.sessionId = sessionId;
+        if (userId) hdrs.userId = userId;
         return hdrs;
       };
 
-      const doLoginAt = async (baseUrl: string) => {
-        const form = new URLSearchParams({
-          account,
-          password: pwdHash,
+      const fetchPublicKey = async (baseUrl: string): Promise<crypto.KeyObject | null> => {
+        try {
+          const resp = await fetch(`${baseUrl}/v3/users/publickey`, {
+            method: 'GET',
+            headers: buildHeaders(),
+            signal: AbortSignal.timeout(7_000),
+          });
+          const j = (await resp.json()) as Record<string, unknown>;
+          const b64 = String(j.publicKey || '').trim();
+          if (!b64) return null;
+          return crypto.createPublicKey({
+            key: Buffer.from(b64, 'base64'),
+            format: 'der',
+            type: 'spki',
+          });
+        } catch {
+          return null;
+        }
+      };
+
+      const postLoginV6 = async (baseUrl: string, acct: string, redirectFlag: string, imgCode: string) => {
+        const pubKey = await fetchPublicKey(baseUrl);
+        if (!pubKey) return null;
+        const tsSec = Math.floor(Date.now() / 1000);
+        const encryptedPwd = crypto
+          .publicEncrypt(
+            { key: pubKey, padding: crypto.constants.RSA_PKCS1_PADDING },
+            Buffer.from(`${pwdHash},${tsSec}`, 'utf8')
+          )
+          .toString('base64');
+
+        const params: Record<string, string> = {
+          account: acct,
+          password: encryptedPwd,
           featureCode,
-          cuName: 'VektorTV',
+          cuName: HIKCONNECT_TERMINAL_NAME,
+          longitude: '',
+          latitude: '',
+          smsToken: '',
+          redirect: redirectFlag,
+          pushRegisterJson: '[{"channel":99}]',
+          pushExtJson: '{"language":"default"}',
+          msgType: '0',
+          supportSelectRegion: 'false',
+          checkSign: 'true',
+        };
+        if (imgCode) params.imageCode = imgCode;
+
+        const resp = await fetch(`${baseUrl}/v3/users/login/v6`, {
+          method: 'POST',
+          headers: {
+            ...buildHeaders(),
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body: new URLSearchParams(params).toString(),
+          signal: AbortSignal.timeout(10_000),
         });
+        const txt = await resp.text();
+        let json: Record<string, unknown>;
+        try {
+          json = JSON.parse(txt);
+        } catch {
+          return null;
+        }
+        const meta = (json.meta || {}) as Record<string, unknown>;
+        const code = String(meta.code ?? json.code ?? resp.status);
+        const msg = String(meta.message ?? json.msg ?? '');
+        return { ok: code === '200', code, msg, json };
+      };
+
+      const postLoginV2 = async (baseUrl: string, acct: string, imgCode: string) => {
+        const params: Record<string, string> = {
+          account: acct,
+          password: pwdHash,
+        };
+        if (imgCode) params.imageCode = imgCode;
+
         const resp = await fetch(`${baseUrl}/v3/users/login/v2`, {
           method: 'POST',
-          headers: buildHeaders(),
-          body: form.toString(),
+          headers: {
+            ...buildHeaders(),
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body: new URLSearchParams(params).toString(),
           signal: AbortSignal.timeout(10_000),
         });
         const txt = await resp.text();
@@ -1206,25 +1324,129 @@ export function registerLampaRoutes(
         return { ok: code === '200', code, msg, json };
       };
 
+      const knownAuthCodes = new Set(['200', '1011', '1013', '1014', '1015', '1100', '1101', '1226', '6002']);
+
+      const doLoginAt = async (baseUrl: string, acct: string, redirectFlag: string, imgCode: string) => {
+        const v6 = await postLoginV6(baseUrl, acct, redirectFlag, imgCode);
+        if (v6 && (v6.ok || Boolean(v6.json && v6.json.loginSession) || knownAuthCodes.has(v6.code))) {
+          return v6;
+        }
+        return postLoginV2(baseUrl, acct, imgCode);
+      };
+
+      const attemptWithRedirect = async (startBase: string, acct: string, imgCode: string) => {
+        let base = startBase;
+        let r = await doLoginAt(base, acct, '', imgCode);
+        // Follow regional redirect (code 1100 or any loginArea.apiDomain) with redirect="1"
+        if (!r.ok && r.json) {
+          const area = (r.json.loginArea || {}) as Record<string, unknown>;
+          const redirDomain = String(area.apiDomain || '').trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+          if (redirDomain && OFFICIAL_HIK_HOST_RE.test(redirDomain)) {
+            const nextBase = `https://${redirDomain}`;
+            if (nextBase !== base) {
+              base = nextBase;
+              r = await doLoginAt(base, acct, '1', imgCode);
+            }
+          }
+        }
+        return { base, res: r };
+      };
+
       const resolvedBase = resolveSafeHikConnectApiBase(serverRaw);
       if (!resolvedBase) {
         res.status(400).json({ ok: false, error: 'Недопустимый сервер Hik-Connect. Выберите регион из списка или официальный домен *.hik-connect.com.' });
         return;
       }
-      let activeBase = resolvedBase;
-      let loginRes = await doLoginAt(activeBase);
 
-      // Follow regional redirect automatically (code 10055 or loginArea.apiDomain)
-      if (!loginRes.ok && loginRes.json) {
-        const area = (loginRes.json.loginArea || {}) as Record<string, unknown>;
-        const redirDomain = String(area.apiDomain || '').trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
-        if (redirDomain && OFFICIAL_HIK_HOST_RE.test(redirDomain)) {
-          const nextBase = `https://${redirDomain}`;
-          if (nextBase !== activeBase) {
-            activeBase = nextBase;
-            loginRes = await doLoginAt(activeBase);
+      // Build ordered account variants (exact first, then lowercase email if TV keyboard auto-capitalized)
+      const accountVariants: string[] = [rawAccount];
+      if (rawAccount.includes('@') && rawAccount.toLowerCase() !== rawAccount) {
+        accountVariants.push(rawAccount.toLowerCase());
+      } else if (/^\+\d[\d\s-]{6,}$/.test(rawAccount)) {
+        const compact = rawAccount.replace(/[\s-]/g, '');
+        if (compact !== rawAccount) accountVariants.push(compact);
+        const noPlus = compact.replace(/^\+/, '');
+        if (noPlus && !accountVariants.includes(noPlus)) accountVariants.push(noPlus);
+      }
+
+      // If user selected a regional endpoint (e.g. Singapore from DVR) and gets 1226,
+      // also check the global dispatcher and adjacent regions (separate user DBs)
+      const candidateBases: string[] = [resolvedBase];
+      for (const fallbackBase of [
+        HIKCONNECT_REGION_ENDPOINTS.auto,
+        HIKCONNECT_REGION_ENDPOINTS.eu,
+        HIKCONNECT_REGION_ENDPOINTS.sg,
+        HIKCONNECT_REGION_ENDPOINTS.ru,
+        HIKCONNECT_REGION_ENDPOINTS.us,
+      ]) {
+        if (!candidateBases.includes(fallbackBase)) {
+          candidateBases.push(fallbackBase);
+        }
+      }
+
+      let activeBase = resolvedBase;
+      let activeAccount = rawAccount;
+      let loginRes: { ok: boolean; code: string; msg: string; json: Record<string, unknown> | null } = {
+        ok: false,
+        code: '0',
+        msg: 'Нет ответа',
+        json: null,
+      };
+      const triedBases = new Set<string>();
+
+      outerLoop: for (const tryBase of candidateBases) {
+        if (triedBases.has(tryBase)) continue;
+        triedBases.add(tryBase);
+        for (let ai = 0; ai < accountVariants.length; ai++) {
+          const acct = accountVariants[ai];
+          try {
+            const attempt = await attemptWithRedirect(tryBase, acct, imageCode);
+            activeBase = attempt.base;
+            activeAccount = acct;
+            loginRes = attempt.res;
+            triedBases.add(attempt.base);
+            if (loginRes.ok) break outerLoop;
+            // CAPTCHA or terminal binding means we found the right account & region — stop probing!
+            if (loginRes.code === '1015' || loginRes.code === '1011' || loginRes.code === '1101' || loginRes.code === '6002') {
+              break outerLoop;
+            }
+            // Only keep probing other account variants / regions on user-not-found (1226 / 1013 / 1014)
+            if (loginRes.code !== '1226' && loginRes.code !== '1013' && loginRes.code !== '1014') {
+              break outerLoop;
+            }
+          } catch {
+            // Try next candidate region
           }
         }
+      }
+
+      // If CAPTCHA required (code 1015 / 1011 / 1101), fetch official CAPTCHA image for user to enter
+      if (!loginRes.ok && (loginRes.code === '1015' || loginRes.code === '1011' || loginRes.code === '1101')) {
+        let captchaImage = '';
+        try {
+          const capUrl = `${activeBase}/v3/captcha?account=${encodeURIComponent(activeAccount)}&featureCode=${encodeURIComponent(featureCode)}`;
+          const capResp = await fetch(capUrl, {
+            method: 'GET',
+            headers: buildHeaders(),
+            signal: AbortSignal.timeout(7_000),
+          });
+          const capBuf = Buffer.from(await capResp.arrayBuffer());
+          if (capBuf.length > 64 && capBuf[0] !== 0x7b) {
+            const ct = capResp.headers.get('content-type') || 'image/jpeg';
+            captchaImage = `data:${ct.split(';')[0].trim()};base64,${capBuf.toString('base64')}`;
+          }
+        } catch {
+          // ignore captcha download error
+        }
+        res.status(200).json({
+          ok: false,
+          code: loginRes.code,
+          captchaRequired: true,
+          captchaImage,
+          apiDomain: activeBase.replace(/^https?:\/\//i, ''),
+          error: mapHikConnectErrorMessage(loginRes.code, loginRes.msg),
+        });
+        return;
       }
 
       if (!loginRes.ok || !loginRes.json) {
@@ -1238,7 +1460,9 @@ export function registerLampaRoutes(
 
       const loginSession = (loginRes.json.loginSession || {}) as Record<string, unknown>;
       const loginArea = (loginRes.json.loginArea || {}) as Record<string, unknown>;
+      const loginUser = (loginRes.json.loginUser || {}) as Record<string, unknown>;
       const sessionId = String(loginSession.sessionId || '').trim();
+      const userId = String(loginUser.userId || '').trim();
       const apiDomainRaw = String(loginArea.apiDomain || '').trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
       if (apiDomainRaw && OFFICIAL_HIK_HOST_RE.test(apiDomainRaw)) {
         activeBase = `https://${apiDomainRaw}`;
@@ -1252,45 +1476,97 @@ export function registerLampaRoutes(
         return;
       }
 
-      // Fetch user's devices & channels from Hik-Connect Cloud
-      const pageUrl =
-        `${activeBase}/v3/userdevices/v1/resources/pagelist` +
-        `?groupId=-1&limit=50&offset=0&filter=CONNECTION,STATUS,HIDDNS,P2P`;
-      const pageResp = await fetch(pageUrl, {
-        method: 'GET',
-        headers: buildHeaders(sessionId),
-        signal: AbortSignal.timeout(10_000),
-      });
-      const pageTxt = await pageResp.text();
-      let pageJson: Record<string, unknown> = {};
-      try {
-        pageJson = JSON.parse(pageTxt);
-      } catch {
-        pageJson = {};
-      }
+      // Fetch user's devices & channels from Hik-Connect Cloud (try both resources/pagelist and devices/pagelist)
+      const filterParam = 'TIME_PLAN,CONNECTION,SWITCH,STATUS,STATUS_EXT,WIFI,NODISTURB,P2P,KMS,HIDDNS';
+      const fetchPage = async (endpointPath: string): Promise<Record<string, unknown>> => {
+        try {
+          const resp = await fetch(`${activeBase}${endpointPath}?groupId=-1&limit=50&offset=0&filter=${filterParam}`, {
+            method: 'GET',
+            headers: buildHeaders(sessionId, userId),
+            signal: AbortSignal.timeout(10_000),
+          });
+          const txt = await resp.text();
+          return JSON.parse(txt) as Record<string, unknown>;
+        } catch {
+          return {};
+        }
+      };
 
-      const rawDevs = Array.isArray(pageJson.deviceInfos) ? (pageJson.deviceInfos as Array<Record<string, unknown>>) : [];
-      const rawCams = Array.isArray(pageJson.cameraInfos) ? (pageJson.cameraInfos as Array<Record<string, unknown>>) : [];
-      const connMap = (pageJson.CONNECTION && typeof pageJson.CONNECTION === 'object' ? pageJson.CONNECTION : {}) as Record<string, Record<string, unknown>>;
-      const ddnsMap = (pageJson.HIDDNS && typeof pageJson.HIDDNS === 'object' ? pageJson.HIDDNS : {}) as Record<string, Record<string, unknown>>;
+      const resPage = await fetchPage('/v3/userdevices/v1/resources/pagelist');
+      const devPage =
+        Array.isArray(resPage.deviceInfos) && (resPage.deviceInfos as unknown[]).length > 0
+          ? resPage
+          : await fetchPage('/v3/userdevices/v1/devices/pagelist');
+
+      const rawDevs = (
+        Array.isArray(devPage.deviceInfos)
+          ? devPage.deviceInfos
+          : Array.isArray(resPage.deviceInfos)
+          ? resPage.deviceInfos
+          : []
+      ) as Array<Record<string, unknown>>;
+      const rawCams = (
+        Array.isArray(resPage.cameraInfos)
+          ? resPage.cameraInfos
+          : Array.isArray(devPage.cameraInfos)
+          ? devPage.cameraInfos
+          : []
+      ) as Array<Record<string, unknown>>;
+
+      const connMap = (
+        devPage.connectionInfos ||
+        resPage.connectionInfos ||
+        devPage.CONNECTION ||
+        resPage.CONNECTION ||
+        {}
+      ) as Record<string, Record<string, unknown>>;
+      const ddnsMap = (
+        devPage.hiddnsInfos ||
+        resPage.hiddnsInfos ||
+        devPage.HIDDNS ||
+        resPage.HIDDNS ||
+        {}
+      ) as Record<string, Record<string, unknown>>;
+      const statusMap = (
+        devPage.statusInfos ||
+        resPage.statusInfos ||
+        devPage.STATUS ||
+        resPage.STATUS ||
+        {}
+      ) as Record<string, Record<string, unknown>>;
+      const wifiMap = (
+        devPage.wifiInfos ||
+        resPage.wifiInfos ||
+        {}
+      ) as Record<string, Record<string, unknown>>;
 
       const devices = rawDevs.map((d) => {
         const serial = String(d.deviceSerial || d.fullSerial || '').trim().toUpperCase();
         const conn = connMap[serial] || {};
         const ddns = ddnsMap[serial] || {};
+        const st = statusMap[serial] || {};
+        const wifi = wifiMap[serial] || {};
+        const onlineFlag =
+          st.globalStatus !== undefined
+            ? Number(st.globalStatus) === 1
+            : Number(d.status) === 1;
+        const isEnc =
+          Number(d.isEncrypt) === 1 ||
+          Number(st.isEncrypt) === 1 ||
+          Boolean(st.optionals && typeof st.optionals === 'object' && Number((st.optionals as Record<string, unknown>).isEncrypt) === 1);
         return {
           deviceSerial: serial,
           name: String(d.name || d.deviceName || serial || 'Hikvision DVR').trim(),
           model: String(d.deviceType || d.model || 'Hikvision').trim(),
-          status: Number(d.status) === 1 ? 'online' : 'offline',
-          localIp: String(conn.localIp || d.localIp || '').trim(),
+          status: onlineFlag ? 'online' : 'offline',
+          localIp: String(conn.localIp || wifi.address || d.localIp || '').trim(),
           localHttpPort: Number(conn.localHttpPort || d.localHttpPort || 80) || 80,
           localRtspPort: Number(conn.localRtspPort || d.localRtspPort || 554) || 554,
           netIp: String(conn.netIp || ddns.domainIp || d.netIp || '').trim(),
           netHttpPort: Number(ddns.httpPort || conn.netHttpPort || 0) || 0,
           netRtspPort: Number(ddns.rtspPort || conn.netRtspPort || 0) || 0,
           ddnsDomain: String(ddns.domain || d.ddnsDomain || '').trim(),
-          isEncrypted: Number(d.isEncrypt) === 1,
+          isEncrypted: isEnc,
         };
       });
 
@@ -1298,14 +1574,15 @@ export function registerLampaRoutes(
         .filter((c) => c && c.isShown !== 0)
         .map((c) => ({
           deviceSerial: String(c.deviceSerial || '').trim().toUpperCase(),
-          channelNo: Math.max(1, Number(c.cameraNo || 1) || 1),
-          name: String(c.cameraName || `Канал ${c.cameraNo || 1}`).trim(),
+          channelNo: Math.max(1, Number(c.cameraNo || c.channelNo || 1) || 1),
+          name: String(c.cameraName || c.name || `Канал ${c.cameraNo || c.channelNo || 1}`).trim(),
           coverUrl: typeof c.cameraCover === 'string' && /^https?:\/\//i.test(c.cameraCover) ? c.cameraCover : '',
         }));
 
       res.json({
         ok: true,
         sessionId,
+        userId,
         apiDomain: activeBase.replace(/^https?:\/\//i, ''),
         devices,
         cameras,
@@ -1318,13 +1595,15 @@ export function registerLampaRoutes(
     }
   });
 
-  // Hik-Connect Cloud Snapshot via official cloud capture / ISAPI passthrough
+  // Hik-Connect Cloud Snapshot via official PUT /v3/devices/security/capture (+ optional AES-128-CBC hikencode decryption)
   app.post('/api/lampa/cloud/hikconnect/snapshot', requireLampaAuth, async (req, res) => {
     try {
       const body = (req.body || {}) as Record<string, unknown>;
       const sessionId = String(body.sessionId || '').trim();
       const deviceSerial = String(body.deviceSerial || '').trim().toUpperCase();
       const channelNo = Math.max(1, Math.min(64, Number(body.channelNo) || 1));
+      const isEncrypted = Boolean(body.isEncrypted);
+      const verificationCode = String(body.verificationCode || '').trim();
       const apiDomainRaw = String(body.apiDomain || 'api.hik-connect.com')
         .trim()
         .replace(/^https?:\/\//i, '')
@@ -1341,21 +1620,19 @@ export function registerLampaRoutes(
         .digest('hex')
         .toLowerCase();
 
-      const capResp = await fetch(`https://${apiDomainRaw}/v3/userdevices/v1/devices/capture`, {
-        method: 'POST',
+      const baseHdrs: Record<string, string> = {
+        ...HIKCONNECT_APP_HEADERS,
+        featureCode,
+      };
+
+      const capUrl = `https://${apiDomainRaw}/v3/devices/security/capture?deviceSerial=${encodeURIComponent(deviceSerial)}&channelNo=${channelNo}&isEncrypted=${isEncrypted ? 1 : 0}`;
+      const capResp = await fetch(capUrl, {
+        method: 'PUT',
         headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
+          ...baseHdrs,
           sessionId,
-          clientType: '55',
-          featureCode,
-          customno: '1000002',
-          appChannel: 'hikvision',
         },
-        body: new URLSearchParams({
-          deviceSerial,
-          channelNo: String(channelNo),
-        }).toString(),
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(9_000),
       });
       const capTxt = await capResp.text();
       let capJson: Record<string, unknown> = {};
@@ -1365,13 +1642,53 @@ export function registerLampaRoutes(
         capJson = {};
       }
       const meta = (capJson.meta || {}) as Record<string, unknown>;
-      const picUrl = String(
-        (capJson.data && typeof capJson.data === 'object' ? (capJson.data as Record<string, unknown>).picUrl : '') ||
-          capJson.picUrl ||
-          ''
-      ).trim();
+      const capInfo = (capJson.captureInfo && typeof capJson.captureInfo === 'object' ? capJson.captureInfo : {}) as Record<string, unknown>;
+      const dataObj = (capJson.data && typeof capJson.data === 'object' ? capJson.data : {}) as Record<string, unknown>;
+      const picUrl = String(capInfo.picUrl || dataObj.picUrl || capJson.picUrl || '').trim();
 
       if (String(meta.code ?? capJson.code ?? '') === '200' && /^https?:\/\//i.test(picUrl)) {
+        // Download image on server (without leaking sessionId) so TV avoids CORS and supports encrypted streams
+        try {
+          const picParsed = new URL(picUrl);
+          const picHost = picParsed.hostname.toLowerCase();
+          const isUnsafePicHost =
+            !picHost ||
+            picHost === 'localhost' ||
+            picHost.endsWith('.local') ||
+            isPrivateLanIpv4(picHost) ||
+            /^127\.|^169\.254\.|^0\.|^\[?::1\]?$|^\[?fe80:/i.test(picHost);
+          if ((picParsed.protocol === 'https:' || picParsed.protocol === 'http:') && !isUnsafePicHost) {
+            const imgResp = await fetch(picUrl, {
+              method: 'GET',
+              headers: baseHdrs,
+              signal: AbortSignal.timeout(8_000),
+            });
+            if (imgResp.ok) {
+              const rawBuf = Buffer.from(await imgResp.arrayBuffer());
+              const isHikEnc = rawBuf.length > 48 && rawBuf.subarray(0, 9).toString('ascii') === 'hikencode';
+              if (isHikEnc) {
+                const dec = decryptHikConnectImage(rawBuf, verificationCode);
+                if (!dec) {
+                  res.status(200).json({
+                    ok: false,
+                    error: verificationCode
+                      ? 'Не удалось расшифровать снимок — проверьте 6-значный код подтверждения DVR'
+                      : 'Поток зашифрован — укажите 6-значный код подтверждения (Verification Code) с наклейки DVR',
+                  });
+                  return;
+                }
+                res.json({ ok: true, imageDataUrl: `data:image/jpeg;base64,${dec.toString('base64')}` });
+                return;
+              }
+              if (rawBuf.length > 64 && rawBuf[0] === 0xff && rawBuf[1] === 0xd8) {
+                res.json({ ok: true, imageDataUrl: `data:image/jpeg;base64,${rawBuf.toString('base64')}`, picUrl });
+                return;
+              }
+            }
+          }
+        } catch {
+          // fall back to returning picUrl directly
+        }
         res.json({ ok: true, picUrl });
         return;
       }

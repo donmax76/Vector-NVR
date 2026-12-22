@@ -359,23 +359,37 @@ export async function searchHikvisionRecordings(params: {
   const [yr, mo, dy] = dateStr.split('-').map(Number);
   const startUtcMs = Date.UTC(yr, mo - 1, dy, 0, 0, 0) + tzOffsetMin * 60_000;
   const endUtcMs = Date.UTC(yr, mo - 1, dy, 23, 59, 59) + tzOffsetMin * 60_000;
-  const startIso = new Date(startUtcMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
-  const endIso = new Date(endUtcMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const startIsoUtc = new Date(startUtcMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const endIsoUtc = new Date(endUtcMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const startIsoLocalZ = `${dateStr}T00:00:00Z`;
+  const endIsoLocalZ = `${dateStr}T23:59:59Z`;
+
+  const timeWindows: Array<{ startIso: string; endIso: string; dayStartMs: number }> = [
+    { startIso: startIsoUtc, endIso: endIsoUtc, dayStartMs: startUtcMs },
+  ];
+  if (tzOffsetMin !== 0 && startIsoLocalZ !== startIsoUtc) {
+    timeWindows.push({ startIso: startIsoLocalZ, endIso: endIsoLocalZ, dayStartMs: Date.UTC(yr, mo - 1, dy, 0, 0, 0) });
+  }
 
   const maxTotal = Math.max(20, Math.min(200, Number(params.maxResults) || 120));
   const candidateTracks = [`${ch}01`, `${ch}02`, `${ch}`];
   let lastError = '';
   let authUsed = '';
 
-  for (const trackId of candidateTracks) {
-    const collected: HikvisionArchiveItem[] = [];
-    let position = 0;
-    let totalMatches = 0;
-    let trackSucceeded = false;
-
-    for (let page = 0; page < 4; page++) {
-      const searchId = crypto.randomUUID().toUpperCase();
-      const xmlBody = `<?xml version="1.0" encoding="utf-8"?>
+  const buildSearchXml = (
+    trackId: string,
+    startIso: string,
+    endIso: string,
+    position: number,
+    variant: 'legacy' | 'modern' | 'minimal'
+  ): string => {
+    const searchId = crypto.randomUUID().toUpperCase();
+    const posTag = variant === 'modern' ? 'searchResultPosition' : 'searchResultPostion';
+    const metaXml =
+      variant === 'minimal'
+        ? ''
+        : `\n  <metadataList>\n    <metadataDescriptor>//recordType.meta.std-cgi.com</metadataDescriptor>\n  </metadataList>`;
+    return `<?xml version="1.0" encoding="utf-8"?>
 <CMSearchDescription version="2.0" xmlns="http://www.isapi.org/ver20/XMLSchema">
   <searchID>${searchId}</searchID>
   <trackList>
@@ -388,123 +402,154 @@ export async function searchHikvisionRecordings(params: {
     </timeSpan>
   </timeSpanList>
   <maxResults>40</maxResults>
-  <searchResultPostion>${position}</searchResultPostion>
-  <metadataList>
-    <metadataDescriptor>//recordType.meta.std-cgi.com</metadataDescriptor>
-  </metadataList>
+  <${posTag}>${position}</${posTag}>${metaXml}
 </CMSearchDescription>`;
+  };
 
-      const res = await httpRequestWithDigest({
-        ip,
-        port: httpPort,
-        reqPath: '/ISAPI/ContentMgmt/search',
-        method: 'POST',
-        username: params.username,
-        password: params.password,
-        body: xmlBody,
-        contentType: 'application/xml; charset=utf-8',
-        timeoutMs: 6500,
-        keepAlive: false,
-      });
+  for (const win of timeWindows) {
+    for (const trackId of candidateTracks) {
+      const collected: HikvisionArchiveItem[] = [];
+      let position = 0;
+      let totalMatches = 0;
+      let trackSucceeded = false;
+      let xmlVariant: 'legacy' | 'modern' | 'minimal' = 'legacy';
 
-      authUsed = res.authUsed;
+      for (let page = 0; page < 4; page++) {
+        let res = await httpRequestWithDigest({
+          ip,
+          port: httpPort,
+          reqPath: '/ISAPI/ContentMgmt/search',
+          method: 'POST',
+          username: params.username,
+          password: params.password,
+          body: buildSearchXml(trackId, win.startIso, win.endIso, position, xmlVariant),
+          contentType: 'application/xml; charset=utf-8',
+          timeoutMs: 6500,
+          keepAlive: false,
+        });
 
-      if (res.statusCode === 401) {
+        // Some newer Hikvision firmwares reject legacy typo <searchResultPostion> or <metadataList> with HTTP 400
+        if (res.statusCode === 400 && page === 0) {
+          for (const altVariant of ['modern', 'minimal'] as const) {
+            const altRes = await httpRequestWithDigest({
+              ip,
+              port: httpPort,
+              reqPath: '/ISAPI/ContentMgmt/search',
+              method: 'POST',
+              username: params.username,
+              password: params.password,
+              body: buildSearchXml(trackId, win.startIso, win.endIso, position, altVariant),
+              contentType: 'application/xml; charset=utf-8',
+              timeoutMs: 6500,
+              keepAlive: false,
+            });
+            if (altRes.statusCode === 200 || altRes.statusCode === 401) {
+              res = altRes;
+              xmlVariant = altVariant;
+              break;
+            }
+          }
+        }
+
+        authUsed = res.authUsed;
+
+        if (res.statusCode === 401) {
+          return {
+            ok: false,
+            ip,
+            channelNumber: ch,
+            date: dateStr,
+            trackIdUsed: trackId,
+            items: [],
+            totalMatches: 0,
+            authUsed,
+            error: res.error || 'Hikvision DVR отклонил логин или пароль (HTTP 401)',
+          };
+        }
+
+        if (res.statusCode !== 200) {
+          lastError = res.error || `ISAPI ContentMgmt/search HTTP ${res.statusCode}`;
+          break;
+        }
+
+        trackSucceeded = true;
+        const respXml = res.body.toString('utf8');
+        const numMatches = Number(extractTag(respXml, 'numOfMatches')) || 0;
+        const totalTag = Number(extractTag(respXml, 'totalMatches')) || numMatches;
+        totalMatches = Math.max(totalMatches, totalTag);
+        const responseStatusStrg = (extractTag(respXml, 'responseStatusStrg') || '').toUpperCase();
+
+        const blocks = respXml.match(/<searchMatchItem\b[\s\S]*?<\/searchMatchItem>/gi) || [];
+        for (const blk of blocks) {
+          const rawStart = extractTag(blk, 'startTime') || '';
+          const rawEnd = extractTag(blk, 'endTime') || '';
+          const normStart = normalizeIsoTimestamp(rawStart);
+          const normEnd = normalizeIsoTimestamp(rawEnd);
+          const playbackUri = unescapeXml(extractTag(blk, 'playbackURI') || '');
+          if (!normStart || !normEnd || !playbackUri) continue;
+
+          const sMs = Date.parse(normStart);
+          const eMs = Date.parse(normEnd);
+          const durationSec = Math.max(1, Math.round((eMs - sMs) / 1000));
+
+          // Calculate local minute of day [0..1440] relative to queried day start
+          const startMinute = Math.max(0, Math.min(1439, Math.floor((sMs - win.dayStartMs) / 60_000)));
+          const endMinute = Math.max(startMinute + 1, Math.min(1440, Math.ceil((eMs - win.dayStartMs) / 60_000)));
+
+          const sizeFromUri = playbackUri.match(/[?&]size=(\d+)/i)?.[1];
+          const sizeBytes = Number(sizeFromUri || extractTag(blk, 'size') || 0);
+          const metaDescriptor = extractTag(blk, 'metadataDescriptor') || blk;
+          const recordType = classifyRecordType(metaDescriptor);
+
+          collected.push({
+            id: `hik-${ch}-${sMs}-${collected.length}`,
+            trackId,
+            channelNumber: ch,
+            startTime: normStart,
+            endTime: normEnd,
+            startMinute,
+            endMinute,
+            durationSec,
+            sizeBytes,
+            recordType,
+            playbackUri,
+          });
+        }
+
+        position += blocks.length;
+        if (
+          blocks.length === 0 ||
+          collected.length >= maxTotal ||
+          responseStatusStrg === 'OK' ||
+          responseStatusStrg === 'NO MATCHES' ||
+          (responseStatusStrg !== 'MORE' && blocks.length < 40)
+        ) {
+          break;
+        }
+      }
+
+      if (collected.length > 0) {
+        collected.sort((a, b) => Date.parse(a.startTime) - Date.parse(b.startTime));
+        nvrLog.info('SERVER', `Hikvision ISAPI архив: найдено ${collected.length} записей (кан. ${ch}, ${dateStr})`, {
+          detail: `${ip}:${httpPort} track=${trackId}`,
+        });
         return {
-          ok: false,
+          ok: true,
           ip,
           channelNumber: ch,
           date: dateStr,
           trackIdUsed: trackId,
-          items: [],
-          totalMatches: 0,
+          items: collected,
+          totalMatches: Math.max(totalMatches, collected.length),
           authUsed,
-          error: res.error || 'Hikvision DVR отклонил логин или пароль (HTTP 401)',
         };
       }
 
-      if (res.statusCode !== 200) {
-        lastError = res.error || `ISAPI ContentMgmt/search HTTP ${res.statusCode}`;
-        break;
-      }
-
-      trackSucceeded = true;
-      const respXml = res.body.toString('utf8');
-      const numMatches = Number(extractTag(respXml, 'numOfMatches')) || 0;
-      const totalTag = Number(extractTag(respXml, 'totalMatches')) || numMatches;
-      totalMatches = Math.max(totalMatches, totalTag);
-      const responseStatusStrg = (extractTag(respXml, 'responseStatusStrg') || '').toUpperCase();
-
-      const blocks = respXml.match(/<searchMatchItem\b[\s\S]*?<\/searchMatchItem>/gi) || [];
-      for (const blk of blocks) {
-        const rawStart = extractTag(blk, 'startTime') || '';
-        const rawEnd = extractTag(blk, 'endTime') || '';
-        const normStart = normalizeIsoTimestamp(rawStart);
-        const normEnd = normalizeIsoTimestamp(rawEnd);
-        const playbackUri = unescapeXml(extractTag(blk, 'playbackURI') || '');
-        if (!normStart || !normEnd || !playbackUri) continue;
-
-        const sMs = Date.parse(normStart);
-        const eMs = Date.parse(normEnd);
-        const durationSec = Math.max(1, Math.round((eMs - sMs) / 1000));
-
-        // Calculate local minute of day [0..1440] relative to queried day start
-        const startMinute = Math.max(0, Math.min(1439, Math.floor((sMs - startUtcMs) / 60_000)));
-        const endMinute = Math.max(startMinute + 1, Math.min(1440, Math.ceil((eMs - startUtcMs) / 60_000)));
-
-        const sizeFromUri = playbackUri.match(/[?&]size=(\d+)/i)?.[1];
-        const sizeBytes = Number(sizeFromUri || extractTag(blk, 'size') || 0);
-        const metaDescriptor = extractTag(blk, 'metadataDescriptor') || blk;
-        const recordType = classifyRecordType(metaDescriptor);
-
-        collected.push({
-          id: `hik-${ch}-${sMs}-${collected.length}`,
-          trackId,
-          channelNumber: ch,
-          startTime: normStart,
-          endTime: normEnd,
-          startMinute,
-          endMinute,
-          durationSec,
-          sizeBytes,
-          recordType,
-          playbackUri,
-        });
-      }
-
-      position += blocks.length;
-      if (
-        blocks.length === 0 ||
-        collected.length >= maxTotal ||
-        responseStatusStrg === 'OK' ||
-        responseStatusStrg === 'NO MATCHES' ||
-        (responseStatusStrg !== 'MORE' && blocks.length < 40)
-      ) {
-        break;
+      if (trackSucceeded && trackId === `${ch}01`) {
+        continue;
       }
     }
-
-    if (collected.length > 0) {
-      collected.sort((a, b) => Date.parse(a.startTime) - Date.parse(b.startTime));
-      nvrLog.info('SERVER', `Hikvision ISAPI архив: найдено ${collected.length} записей (кан. ${ch}, ${dateStr})`, {
-        detail: `${ip}:${httpPort} track=${trackId}`,
-      });
-      return {
-        ok: true,
-        ip,
-        channelNumber: ch,
-        date: dateStr,
-        trackIdUsed: trackId,
-        items: collected,
-        totalMatches: Math.max(totalMatches, collected.length),
-        authUsed,
-      };
-    }
-
-    if (trackSucceeded && trackId === `${ch}01`) {
-      // Valid empty day on primary track — still try secondary track only if no matches, else finish cleanly
-      continue;
-    }
+    if (lastError) break;
   }
 
   if (lastError) {
