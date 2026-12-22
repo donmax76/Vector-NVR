@@ -7,7 +7,7 @@
 (function () {
     'use strict';
 
-    var PLUGIN_VERSION = '2.9.4';
+    var PLUGIN_VERSION = '2.9.5';
     var PLUGIN_ID = 'vektor_lampa';
 
     function parseSemver(v) {
@@ -1634,10 +1634,15 @@
 
     function parseDigestHeader(hdr) {
         if (!hdr || !/digest/i.test(hdr)) return null;
+        var s = String(hdr);
+        var dIdx = s.search(/\bDigest\s+/i);
+        if (dIdx >= 0) s = s.slice(dIdx + 6);
+        var nextScheme = s.search(/,\s*(?:Basic|Bearer|NTLM|Negotiate)\s+/i);
+        if (nextScheme >= 0) s = s.slice(0, nextScheme);
         var out = {};
         var re = /([a-zA-Z0-9_-]+)=(?:"([^"]+)"|([^\s,]+))/g;
         var m;
-        while ((m = re.exec(hdr)) !== null) {
+        while ((m = re.exec(s)) !== null) {
             out[m[1].toLowerCase()] = m[2] !== undefined ? m[2] : m[3];
         }
         return out.realm && out.nonce ? out : null;
@@ -1991,7 +1996,7 @@
                 }
                 if (res && res.authFailed) {
                     unregisterDirectAbort(cancelAll);
-                    cb({ ok: false, authFailed: true, status: 401, error: res.error });
+                    cb({ ok: false, authFailed: true, locked: Boolean(res.locked), status: 401, error: res.error });
                     return;
                 }
                 // If DVR rejected explicit high-res query parameters with 400/403/500, remember and retry plain path
