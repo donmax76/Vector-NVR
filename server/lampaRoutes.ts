@@ -938,6 +938,7 @@ export function registerLampaRoutes(
     });
 
     const prefQuality = req.body?.quality === 'sub' ? 'sub' : 'main';
+    hlsManager.prewarmSession(prefQuality === 'sub' ? subSession.token : mainSession.token);
     const needSig = isAuthRequiredForRequest(req);
     const withSig = (playlistPath: string, token: string) =>
       needSig ? `${playlistPath}?sig=${signHlsToken(token)}` : playlistPath;
@@ -988,6 +989,7 @@ export function registerLampaRoutes(
       quality: 'main',
       processing,
     });
+    hlsManager.prewarmSession(session.token);
 
     const needSig = isAuthRequiredForRequest(req);
     const hlsUrl = needSig

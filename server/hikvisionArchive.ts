@@ -1062,10 +1062,10 @@ export class LampaHlsManager {
       params.quality === 'sub'
         ? 'yadif=0:-1:0,scale=640:360:flags=bilinear,setsar=1'
         : fullHd
-        ? 'yadif=0:-1:0,scale=1920:1080:flags=lanczos,setsar=1,unsharp=3:3:0.45:3:3:0.0'
-        : 'yadif=0:-1:0,scale=1280:720:flags=lanczos,setsar=1,unsharp=3:3:0.4:3:3:0.0';
-    const fps = params.quality === 'sub' ? '10' : fullHd ? '15' : '12';
-    const qv = params.quality === 'sub' ? '8' : fullHd ? '3' : '4';
+        ? 'yadif=0:-1:0,scale=1920:1080:flags=fast_bilinear,setsar=1'
+        : 'yadif=0:-1:0,scale=1280:720:flags=bilinear,setsar=1';
+    const fps = params.quality === 'sub' ? '12' : fullHd ? '25' : '15';
+    const qv = params.quality === 'sub' ? '7' : fullHd ? '4' : '4';
 
     const args = [
       '-hide_banner',
@@ -1080,9 +1080,9 @@ export class LampaHlsManager {
       '-flags',
       'low_delay',
       '-analyzeduration',
-      '1200000',
+      '1000000',
       '-probesize',
-      '1200000',
+      '1000000',
       '-i',
       params.rtspUrl,
       '-an',
@@ -1304,6 +1304,14 @@ export class LampaHlsManager {
       }
     }
     worker.clients.clear();
+  }
+
+  prewarmSession(token: string) {
+    if (!TOKEN_REGEX.test(token)) return;
+    const session = this.sessions.get(token);
+    if (!session || session.started) return;
+    session.lastTouchAt = Date.now();
+    this.startFfmpeg(session, false);
   }
 
   async getPlaylist(token: string): Promise<{ ok: boolean; content?: string; status: number; error?: string }> {
