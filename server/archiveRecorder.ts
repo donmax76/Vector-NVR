@@ -66,6 +66,7 @@ export class NvrArchiveRecorder {
       void this.flushAgedBuffers();
       this.enforceRetention();
     }, 10_000);
+    if (this.maintenanceTimer.unref) this.maintenanceTimer.unref();
   }
 
   private ensureDirs() {
@@ -380,7 +381,11 @@ export class NvrArchiveRecorder {
         resolve(ok);
       };
       try {
-        const proc = spawn(bin, args, { shell: false, stdio: ['ignore', 'ignore', 'pipe'] });
+        const proc = spawn(bin, args, {
+          shell: false,
+          stdio: ['ignore', 'ignore', 'pipe'],
+          windowsHide: true,
+        });
         const timer = setTimeout(() => {
           try {
             proc.kill('SIGKILL');

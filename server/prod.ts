@@ -69,13 +69,25 @@ export function startNvrServer(options: StartNvrServerOptions = {}): Promise<Run
     res.sendFile(indexPath);
   });
 
-  const port = Number(options.port ?? process.env.PORT) || 3000;
-  const host = options.host || process.env.VEKTOR_BIND_HOST || '127.0.0.1';
+  const rawPort =
+    options.port !== undefined
+      ? Number(options.port)
+      : process.env.PORT !== undefined
+      ? Number(process.env.PORT)
+      : 3000;
+  const port = Number.isInteger(rawPort) && rawPort >= 0 && rawPort <= 65535 ? rawPort : 3000;
+  const host = options.host || process.env.VEKTOR_BIND_HOST || '0.0.0.0';
 
   return new Promise((resolve, reject) => {
     const server = http.createServer(app);
     streamHub.attach(server);
-    server.on('close', () => streamHub.closeAll());
+    let closed = false;
+    const shutdownAll = () => {
+      if (closed) return;
+      closed = true;
+      streamHub.closeAll();
+    };
+    server.on('close', shutdownAll);
     server.once('error', (err) => reject(err));
     server.listen(port, host, () => {
       const addr = server.address();
@@ -88,8 +100,17 @@ export function startNvrServer(options: StartNvrServerOptions = {}): Promise<Run
 
 // Auto-start when invoked directly via `node dist-server/server.cjs`
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) {
-  startNvrServer().catch((err) => {
-    console.error('Failed to start Vektor NVR server:', err);
-    process.exit(1);
-  });
+  startNvrServer()
+    .then(({ server }) => {
+      const handleSignal = () => {
+        server.close(() => process.exit(0));
+        setTimeout(() => process.exit(0), 2500).unref();
+      };
+      process.once('SIGINT', handleSignal);
+      process.once('SIGTERM', handleSignal);
+    })
+    .catch((err) => {
+      console.error('Failed to start Vektor NVR server:', err);
+      process.exit(1);
+    });
 }

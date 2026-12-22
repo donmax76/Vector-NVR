@@ -15,17 +15,26 @@ import {
 import {
   clearHostAuthCaches,
   disableHikvisionStreamEncryption,
+  maskCredentialsInText,
   probeHikvisionIsapi,
   releaseHostWebSessions,
   switchHikvisionSubStreamsToH264,
 } from './digestAuth.ts';
+import {
+  applySecurityHeaders,
+  hasControlChars,
+  isAllowedFfmpegBinaryPath,
+  isExistingAllowedFfmpegFile,
+  isValidRasterImageDataUrl,
+  requireLocalLanAccess,
+} from './security.ts';
 import { nvrStore, SNAPSHOTS_DIR } from './store.ts';
 import { NvrArchiveRecorder } from './archiveRecorder.ts';
 import { NvrStreamHub } from './streamHub.ts';
 import { registerLampaRoutes } from './lampaRoutes.ts';
 import { LOG_FILE_PATH, nvrLog, type LogLevel, type LogSource } from './logger.ts';
 import { buildChannelRtspUrl, buildRtspUrl, getBrandProfile } from '../src/data/rtspProfiles.ts';
-import type { Camera, ScheduleMatrix, ScreenWorkspace, StreamTransportMode } from '../src/types/nvr.ts';
+import type { Camera, RecordingMode, ScheduleCellState, ScheduleMatrix, ScreenWorkspace, StreamTransportMode } from '../src/types/nvr.ts';
 
 function readAppVersion(): string {
   if (process.env.VEKTOR_APP_VERSION) {
@@ -52,17 +61,22 @@ export const APP_VERSION = readAppVersion();
 
 export function resolveFfmpegBinary(): { bin: string; available: boolean; bundled: boolean } {
   const envBin = process.env.VEKTOR_FFMPEG_PATH;
-  if (envBin && fs.existsSync(envBin)) {
+  if (envBin && isExistingAllowedFfmpegFile(envBin)) {
     return { bin: envBin, available: true, bundled: true };
   }
 
   const configuredPath = nvrStore.getPublicState().settings.ffmpegPath;
-  if (configuredPath && fs.existsSync(configuredPath)) {
+  if (configuredPath && isExistingAllowedFfmpegFile(configuredPath)) {
     return { bin: configuredPath, available: true, bundled: false };
   }
 
   try {
-    const res = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore', timeout: 1500, shell: false });
+    const res = spawnSync('ffmpeg', ['-version'], {
+      stdio: 'ignore',
+      timeout: 1500,
+      shell: false,
+      windowsHide: true,
+    });
     if (res.status === 0) {
       return { bin: 'ffmpeg', available: true, bundled: false };
     }
@@ -78,7 +92,12 @@ function getFfmpegVersionLine(bin: string, available: boolean): string {
   if (!available) return 'FFmpeg не найден';
   if (cachedFfmpegVersion) return cachedFfmpegVersion;
   try {
-    const res = spawnSync(bin, ['-version'], { encoding: 'utf8', timeout: 5000, shell: false });
+    const res = spawnSync(bin, ['-version'], {
+      encoding: 'utf8',
+      timeout: 5000,
+      shell: false,
+      windowsHide: true,
+    });
     const first = (res.stdout || res.stderr || '').split(/\r?\n/)[0]?.trim();
     cachedFfmpegVersion = first || 'unknown';
     return cachedFfmpegVersion;
@@ -88,6 +107,7 @@ function getFfmpegVersionLine(bin: string, available: boolean): string {
 }
 
 function isSafeStreamUrl(raw: string): boolean {
+  if (!raw || hasControlChars(raw)) return false;
   try {
     const parsed = new URL(raw);
     if (parsed.protocol !== 'rtsp:' && parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
@@ -246,6 +266,11 @@ function streamMp4WithRange(
   }
 
   const fileSize = stat.size;
+  if (fileSize <= 0) {
+    res.status(404).json({ error: 'Видеофайл пуст или повреждён' });
+    return;
+  }
+
   if (downloadFilename) {
     const safeName = downloadFilename.replace(/[^a-zA-Z0-9._-]/g, '_');
     res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
@@ -254,12 +279,40 @@ function streamMp4WithRange(
   res.setHeader('Content-Type', 'video/mp4');
   res.setHeader('Cache-Control', 'no-cache');
 
+  const pipeFileStream = (opts?: { start: number; end: number }) => {
+    const stream = opts ? fs.createReadStream(fullPath, opts) : fs.createReadStream(fullPath);
+    stream.on('error', () => {
+      if (!res.headersSent) {
+        res.status(500).end();
+      } else {
+        res.end();
+      }
+    });
+    res.on('close', () => {
+      stream.destroy();
+    });
+    stream.pipe(res);
+  };
+
   const rangeHeader = req.headers.range;
   if (rangeHeader && /^bytes=\d*-\d*$/.test(rangeHeader)) {
     const [startStr, endStr] = rangeHeader.replace(/^bytes=/, '').split('-');
-    const start = startStr ? parseInt(startStr, 10) : 0;
-    const end = endStr ? Math.min(parseInt(endStr, 10), fileSize - 1) : fileSize - 1;
-    if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= fileSize) {
+    let start: number;
+    let end: number;
+    if (!startStr && endStr) {
+      // RFC 7233 suffix-byte-range-spec: bytes=-500 (last 500 bytes)
+      const suffixLen = parseInt(endStr, 10);
+      if (Number.isNaN(suffixLen) || suffixLen <= 0) {
+        res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+        return;
+      }
+      start = Math.max(0, fileSize - suffixLen);
+      end = fileSize - 1;
+    } else {
+      start = startStr ? parseInt(startStr, 10) : 0;
+      end = endStr ? Math.min(parseInt(endStr, 10), fileSize - 1) : fileSize - 1;
+    }
+    if (Number.isNaN(start) || Number.isNaN(end) || start < 0 || start > end || start >= fileSize) {
       res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
       return;
     }
@@ -269,7 +322,7 @@ function streamMp4WithRange(
       'Content-Type': 'video/mp4',
       'Accept-Ranges': 'bytes',
     });
-    fs.createReadStream(fullPath, { start, end }).pipe(res);
+    pipeFileStream({ start, end });
     return;
   }
 
@@ -278,18 +331,39 @@ function streamMp4WithRange(
     'Content-Type': 'video/mp4',
     'Accept-Ranges': 'bytes',
   });
-  fs.createReadStream(fullPath).pipe(res);
+  pipeFileStream();
 }
 
 export function registerNvrApi(app: express.Express): NvrStreamHub {
   const archiveRecorder = new NvrArchiveRecorder(resolveFfmpegBinary);
   const streamHub = new NvrStreamHub(resolveFfmpegBinary, archiveRecorder);
+  let activeMjpegStreams = 0;
+  const MAX_CONCURRENT_MJPEG = 8;
+
+  app.disable('x-powered-by');
+  app.use(applySecurityHeaders);
   app.use(express.json({ limit: '8mb' }));
 
+  // Protect ALL administrative /api/* endpoints against remote reverse-proxy/tunnel access
+  // (e.g. Cloudflare Tunnel used for Lampa TV). Lampa routes (/api/lampa/*) enforce their own
+  // fail-closed key + HMAC auth; /api/health remains lightweight.
+  const allowProxyAdmin =
+    process.env.VEKTOR_ALLOW_PROXY_ADMIN === '1' || Boolean(process.env.K_SERVICE);
+  if (!allowProxyAdmin) {
+    app.use('/api', (req, res, next) => {
+      if (req.path === '/health' || req.path === '/lampa' || req.path.startsWith('/lampa/')) {
+        next();
+        return;
+      }
+      requireLocalLanAccess(req, res, next);
+    });
+  }
+
   // Start background recording workers shortly after boot for enabled cameras
-  setTimeout(() => {
+  const bootRecTimer = setTimeout(() => {
     streamHub.syncRecordingWorkers();
   }, 1200);
+  if (bootRecTimer.unref) bootRecTimer.unref();
 
   const startupFf = resolveFfmpegBinary();
   const startupFfVer = getFfmpegVersionLine(startupFf.bin, startupFf.available);
@@ -934,8 +1008,14 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
     const password = String(body.password || '');
 
     const customMain = typeof body.customRtspUrl === 'string' && body.customRtspUrl.trim() ? body.customRtspUrl.trim() : '';
+    if (customMain && !isSafeStreamUrl(customMain)) {
+      res.status(400).json({
+        error: 'Пользовательский RTSP/HTTP URL должен указывать на локальный LAN IP-адрес и не содержать спецсимволов переноса строки.',
+      });
+      return;
+    }
     const maskedMain = customMain
-      ? customMain.replace(/(:\/\/[^:@/]+):([^@/]+)@/, '$1:******@')
+      ? maskCredentialsInText(customMain)
       : buildRtspUrl(ip, port, profile.mainStreamPath, username, password, true);
     const maskedSub = customMain
       ? maskedMain
@@ -1144,6 +1224,20 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
     });
   });
 
+  const sanitizePtzPresets = (raw: unknown, fallback: Camera['ptz']['presets']): Camera['ptz']['presets'] => {
+    if (!Array.isArray(raw)) return fallback;
+    return raw.slice(0, 32).map((item, idx) => {
+      const p = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+      return {
+        id: typeof p.id === 'string' && p.id.trim() ? p.id.trim().slice(0, 32) : `p${idx + 1}`,
+        name: typeof p.name === 'string' && p.name.trim() ? p.name.trim().slice(0, 48) : `Позиция ${idx + 1}`,
+        pan: typeof p.pan === 'number' && Number.isFinite(p.pan) ? Math.max(-100, Math.min(100, p.pan)) : 0,
+        tilt: typeof p.tilt === 'number' && Number.isFinite(p.tilt) ? Math.max(-100, Math.min(100, p.tilt)) : 0,
+        zoom: typeof p.zoom === 'number' && Number.isFinite(p.zoom) ? Math.max(1, Math.min(4, p.zoom)) : 1,
+      };
+    });
+  };
+
   app.patch('/api/cameras/:id', (req, res) => {
     const id = req.params.id;
     const existing = nvrStore.getCameraById(id);
@@ -1159,8 +1253,17 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
     const patch: Partial<Camera> = {};
     if (typeof body.name === 'string') patch.name = body.name.slice(0, 60);
     if (typeof body.location === 'string') patch.location = body.location.slice(0, 60);
-    if (typeof body.username === 'string') patch.username = body.username;
-    if (typeof body.recordingMode === 'string') patch.recordingMode = body.recordingMode;
+    if (typeof body.username === 'string' && !hasControlChars(body.username)) {
+      patch.username = body.username.slice(0, 64);
+    }
+    if (
+      body.recordingMode === 'continuous' ||
+      body.recordingMode === 'motion' ||
+      body.recordingMode === 'scheduled' ||
+      body.recordingMode === 'off'
+    ) {
+      patch.recordingMode = body.recordingMode as RecordingMode;
+    }
     if (typeof body.isRecording === 'boolean') {
       patch.isRecording = body.isRecording;
       if (body.isRecording && !patch.recordingMode && existing.recordingMode === 'off') {
@@ -1168,7 +1271,9 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
       }
     }
     if (typeof body.audioMuted === 'boolean') patch.audioMuted = body.audioMuted;
-    if (typeof body.audioVolume === 'number') patch.audioVolume = Math.max(0, Math.min(100, body.audioVolume));
+    if (typeof body.audioVolume === 'number' && Number.isFinite(body.audioVolume)) {
+      patch.audioVolume = Math.max(0, Math.min(100, body.audioVolume));
+    }
     if (typeof body.irNightMode === 'boolean') patch.irNightMode = body.irNightMode;
     if (body.streamQuality === 'main' || body.streamQuality === 'sub') patch.streamQuality = body.streamQuality;
     if (
@@ -1179,8 +1284,42 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
     ) {
       patch.streamTransport = body.streamTransport;
     }
-    if (body.motion && typeof body.motion === 'object') patch.motion = body.motion;
-    if (body.ptz && typeof body.ptz === 'object') patch.ptz = body.ptz;
+    if (body.motion && typeof body.motion === 'object') {
+      const m = body.motion as Record<string, unknown>;
+      const zones =
+        Array.isArray(m.zones) && m.zones.length === 48
+          ? m.zones.map((z) => Boolean(z))
+          : existing.motion.zones;
+      patch.motion = {
+        enabled: typeof m.enabled === 'boolean' ? m.enabled : existing.motion.enabled,
+        sensitivity:
+          typeof m.sensitivity === 'number' && Number.isFinite(m.sensitivity)
+            ? Math.max(1, Math.min(100, Math.round(m.sensitivity)))
+            : existing.motion.sensitivity,
+        alarmSound: typeof m.alarmSound === 'boolean' ? m.alarmSound : existing.motion.alarmSound,
+        zones,
+      };
+    }
+    if (body.ptz && typeof body.ptz === 'object') {
+      const p = body.ptz as Record<string, unknown>;
+      patch.ptz = {
+        supported: typeof p.supported === 'boolean' ? p.supported : existing.ptz.supported,
+        pan:
+          typeof p.pan === 'number' && Number.isFinite(p.pan)
+            ? Math.max(-100, Math.min(100, p.pan))
+            : existing.ptz.pan,
+        tilt:
+          typeof p.tilt === 'number' && Number.isFinite(p.tilt)
+            ? Math.max(-100, Math.min(100, p.tilt))
+            : existing.ptz.tilt,
+        zoom:
+          typeof p.zoom === 'number' && Number.isFinite(p.zoom)
+            ? Math.max(1, Math.min(4, p.zoom))
+            : existing.ptz.zoom,
+        patrolling: typeof p.patrolling === 'boolean' ? p.patrolling : existing.ptz.patrolling,
+        presets: sanitizePtzPresets(p.presets, existing.ptz.presets),
+      };
+    }
 
     if (password) {
       const profile = getBrandProfile(existing.brandId);
@@ -1268,11 +1407,11 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
     const { pan, tilt, zoom, patrolling, presets } = req.body || {};
     const nextPtz = {
       ...cam.ptz,
-      pan: typeof pan === 'number' ? Math.max(-100, Math.min(100, pan)) : cam.ptz.pan,
-      tilt: typeof tilt === 'number' ? Math.max(-100, Math.min(100, tilt)) : cam.ptz.tilt,
-      zoom: typeof zoom === 'number' ? Math.max(1, Math.min(4, zoom)) : cam.ptz.zoom,
+      pan: typeof pan === 'number' && Number.isFinite(pan) ? Math.max(-100, Math.min(100, pan)) : cam.ptz.pan,
+      tilt: typeof tilt === 'number' && Number.isFinite(tilt) ? Math.max(-100, Math.min(100, tilt)) : cam.ptz.tilt,
+      zoom: typeof zoom === 'number' && Number.isFinite(zoom) ? Math.max(1, Math.min(4, zoom)) : cam.ptz.zoom,
       patrolling: typeof patrolling === 'boolean' ? patrolling : cam.ptz.patrolling,
-      presets: Array.isArray(presets) ? presets : cam.ptz.presets,
+      presets: sanitizePtzPresets(presets, cam.ptz.presets),
     };
     const updated = nvrStore.updateCamera(cam.id, { ptz: nextPtz });
     res.json({ camera: updated });
@@ -1282,6 +1421,11 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
     const cam = nvrStore.getCameraById(req.params.id);
     if (!cam) {
       res.status(404).json({ error: 'Камера или канал DVR не найдены' });
+      return;
+    }
+
+    if (activeMjpegStreams >= MAX_CONCURRENT_MJPEG) {
+      res.status(429).json({ error: 'Превышен лимит одновременных MJPEG-потоков' });
       return;
     }
 
@@ -1300,13 +1444,13 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
       return;
     }
 
-    res.writeHead(200, {
-      'Content-Type': 'multipart/x-mixed-replace; boundary=vektorframe',
-      'Cache-Control': 'no-cache, no-store, must-revalidate',
-      Connection: 'close',
-    });
-
+    activeMjpegStreams += 1;
+    let released = false;
+    let stallTimer: NodeJS.Timeout | null = null;
     const args = [
+      '-hide_banner',
+      '-loglevel',
+      'error',
       '-rtsp_transport',
       'tcp',
       '-i',
@@ -1322,16 +1466,55 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
       'pipe:1',
     ];
 
-    const ff = spawn(ffInfo.bin, args, { shell: false, stdio: ['ignore', 'pipe', 'ignore'] });
-    ff.stdout.pipe(res);
+    const ff = spawn(ffInfo.bin, args, {
+      shell: false,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+    });
 
-    req.on('close', () => {
+    const cleanup = () => {
+      if (released) return;
+      released = true;
+      activeMjpegStreams = Math.max(0, activeMjpegStreams - 1);
+      if (stallTimer) {
+        clearTimeout(stallTimer);
+        stallTimer = null;
+      }
       try {
         ff.kill('SIGKILL');
       } catch {
         // ignore
       }
+    };
+
+    const bumpStall = () => {
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        cleanup();
+        if (!res.writableEnded) res.end();
+      }, 30_000);
+    };
+
+    res.writeHead(200, {
+      'Content-Type': 'multipart/x-mixed-replace; boundary=vektorframe',
+      'Cache-Control': 'no-cache, no-store, must-revalidate',
+      Connection: 'close',
     });
+
+    bumpStall();
+    ff.stdout?.on('data', () => bumpStall());
+    ff.stdout?.pipe(res);
+
+    ff.on('error', () => {
+      cleanup();
+      if (!res.writableEnded) res.end();
+    });
+    ff.on('close', () => {
+      cleanup();
+      if (!res.writableEnded) res.end();
+    });
+    req.on('close', cleanup);
+    res.on('close', cleanup);
   });
 
   app.put('/api/screens', (req, res) => {
@@ -1345,12 +1528,23 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
   });
 
   app.put('/api/schedules/:cameraId', (req, res) => {
-    const matrix = req.body?.matrix as ScheduleMatrix;
-    if (!Array.isArray(matrix) || matrix.length !== 7) {
+    if (!nvrStore.getCameraById(req.params.cameraId)) {
+      res.status(404).json({ error: 'Камера не найдена' });
+      return;
+    }
+    const rawMatrix = req.body?.matrix;
+    if (
+      !Array.isArray(rawMatrix) ||
+      rawMatrix.length !== 7 ||
+      rawMatrix.some((row) => !Array.isArray(row) || row.length !== 24)
+    ) {
       res.status(400).json({ error: 'Неверный формат расписания 7×24' });
       return;
     }
-    const saved = nvrStore.updateSchedule(req.params.cameraId, matrix);
+    const cleanMatrix: ScheduleMatrix = rawMatrix.map((row: unknown[]) =>
+      row.map((cell): ScheduleCellState => (cell === 0 || cell === 1 || cell === 2 ? cell : 0))
+    );
+    const saved = nvrStore.updateSchedule(req.params.cameraId, cleanMatrix);
     streamHub.syncRecordingWorkers();
     res.json({ matrix: saved });
   });
@@ -1362,14 +1556,19 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
       return;
     }
     const safeType =
-      type === 'alarm' || type === 'offline' || type === 'recording' || type === 'snapshot' ? type : 'motion';
+      type === 'alarm' || type === 'offline' || type === 'connection' || type === 'snapshot' ? type : 'motion';
+    const safeSeverity =
+      severity === 'critical' || severity === 'info' ? severity : 'warning';
+    const safeThumb = isValidRasterImageDataUrl(thumbnailUrl, 2 * 1024 * 1024)
+      ? thumbnailUrl
+      : undefined;
     const evt = nvrStore.addEvent({
-      cameraId: String(cameraId),
-      cameraName: String(cameraName || 'Камера'),
+      cameraId: String(cameraId).slice(0, 64),
+      cameraName: String(cameraName || 'Камера').slice(0, 64),
       type: safeType,
-      severity: severity || 'warning',
+      severity: safeSeverity,
       message: String(message).slice(0, 200),
-      thumbnailUrl: typeof thumbnailUrl === 'string' && thumbnailUrl.startsWith('data:image/') ? thumbnailUrl : undefined,
+      thumbnailUrl: safeThumb,
     });
     if (safeType === 'motion' || safeType === 'alarm') {
       archiveRecorder.notifyMotionEvent(String(cameraId), safeType);
@@ -1394,22 +1593,22 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
 
   app.post('/api/snapshots', (req, res) => {
     const { cameraId, cameraName, dataUrl, resolution } = req.body || {};
-    if (!cameraId || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) {
-      res.status(400).json({ error: 'Неверный формат снимка' });
+    if (!cameraId || !isValidRasterImageDataUrl(dataUrl)) {
+      res.status(400).json({ error: 'Неверный формат снимка (допускаются только PNG/JPEG/WebP)' });
       return;
     }
     const snapshot = nvrStore.saveSnapshot({
-      cameraId: String(cameraId),
-      cameraName: String(cameraName || 'Камера'),
+      cameraId: String(cameraId).slice(0, 64),
+      cameraName: String(cameraName || 'Камера').slice(0, 64),
       dataUrl,
-      resolution: String(resolution || '1920×1080'),
+      resolution: String(resolution || '1920×1080').slice(0, 32),
     });
     res.status(201).json({ snapshot, events: nvrStore.getPublicState().events });
   });
 
   app.get('/api/snapshots/:filename', (req, res) => {
     const filename = String(req.params.filename || '');
-    if (!/^[a-zA-Z0-9_-]+\.png$/.test(filename)) {
+    if (!/^[a-zA-Z0-9_-]+\.(png|jpg|jpeg|webp)$/i.test(filename)) {
       res.status(400).json({ error: 'Некорректное имя файла' });
       return;
     }
@@ -1558,7 +1757,17 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
   });
 
   app.put('/api/settings', (req, res) => {
-    const updated = nvrStore.updateSettings(req.body || {});
+    const body = (req.body || {}) as Record<string, unknown>;
+    if (typeof body.ffmpegPath === 'string' && body.ffmpegPath.trim()) {
+      if (!isAllowedFfmpegBinaryPath(body.ffmpegPath.trim())) {
+        res.status(400).json({
+          error: 'Путь к FFmpeg должен указывать непосредственно на исполняемый файл ffmpeg или ffmpeg.exe.',
+        });
+        return;
+      }
+    }
+    const updated = nvrStore.updateSettings(body);
+    cachedFfmpegVersion = null;
     archiveRecorder.enforceRetention();
     streamHub.syncRecordingWorkers();
     const state = nvrStore.getPublicState();
@@ -1644,10 +1853,11 @@ export function registerNvrApi(app: express.Express): NvrStreamHub {
     res.json({ ok: true });
   });
 
-  registerLampaRoutes(app, {
+  const lampaHandle = registerLampaRoutes(app, {
     appVersion: APP_VERSION,
     resolveFfmpegBinary,
   });
+  streamHub.registerCloseHook(() => lampaHandle.shutdown());
 
   return streamHub;
 }

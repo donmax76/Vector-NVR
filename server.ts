@@ -34,6 +34,13 @@ async function startServer() {
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Vektor NVR server running on http://localhost:${PORT}`);
   });
+
+  const handleSignal = () => {
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2500).unref();
+  };
+  process.once('SIGINT', handleSignal);
+  process.once('SIGTERM', handleSignal);
 }
 
 startServer();

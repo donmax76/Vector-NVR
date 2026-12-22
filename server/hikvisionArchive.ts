@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import {
@@ -12,6 +11,8 @@ import {
   probeHikvisionIsapi,
 } from './digestAuth.ts';
 import { nvrLog } from './logger.ts';
+import { DATA_DIR } from './store.ts';
+import { hasControlChars } from './security.ts';
 
 export interface HikvisionArchiveItem {
   id: string;
@@ -556,33 +557,75 @@ interface HlsSession {
   fallbackTranscode: boolean;
 }
 
-export const LAMPA_HLS_TMP_DIR = path.resolve(os.tmpdir(), 'vektor-lampa-hls');
+export const LAMPA_HLS_TMP_DIR = path.resolve(DATA_DIR, 'tmp-lampa-hls');
 const TOKEN_REGEX = /^[a-f0-9]{24,64}$/;
 const SEG_REGEX = /^seg_\d{1,6}\.ts$/;
+
+function isSafeLanRtspUrl(raw: string): boolean {
+  if (!raw || hasControlChars(raw)) return false;
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'rtsp:') return false;
+    return isPrivateLanIpv4(u.hostname);
+  } catch {
+    return false;
+  }
+}
 
 interface CachedRtspSnap {
   buffer: Buffer;
   at: number;
 }
 
+export interface MjpegStreamWriter {
+  writableEnded: boolean;
+  destroyed: boolean;
+  writableLength?: number;
+  write(chunk: Buffer | string): boolean;
+  end(): void;
+  on(event: string, listener: () => void): void;
+  setHeader(name: string, value: string): void;
+  flushHeaders?: () => void;
+}
+
+interface LiveMjpegWorker {
+  key: string;
+  rtspUrl: string;
+  maskedUrl: string;
+  quality: 'main' | 'sub';
+  fullHd: boolean;
+  proc: ChildProcess | null;
+  clients: Set<MjpegStreamWriter>;
+  waiters: Array<(frame: Buffer | null) => void>;
+  latestFrame: Buffer | null;
+  latestFrameAt: number;
+  lastTouchAt: number;
+  carry: Buffer;
+}
+
+const JPEG_SOI = Buffer.from([0xff, 0xd8]);
+const JPEG_EOI = Buffer.from([0xff, 0xd9]);
+const MJPEG_BOUNDARY = 'vektorframe';
+
 export class LampaHlsManager {
   private sessions = new Map<string, HlsSession>();
   private snapCache = new Map<string, CachedRtspSnap>();
   private snapInFlight = new Map<string, Promise<Buffer | null>>();
+  private liveWorkers = new Map<string, LiveMjpegWorker>();
   private ffmpegResolver: () => { bin: string; available: boolean };
   private cleanupTimer: NodeJS.Timeout | null = null;
 
   constructor(ffmpegResolver: () => { bin: string; available: boolean }) {
     this.ffmpegResolver = ffmpegResolver;
     this.resetTempRoot();
-    this.cleanupTimer = setInterval(() => this.sweepIdleSessions(), 10_000);
+    this.cleanupTimer = setInterval(() => this.sweepIdleSessions(), 5_000);
     if (this.cleanupTimer.unref) this.cleanupTimer.unref();
   }
 
   private resetTempRoot() {
     try {
       fs.rmSync(LAMPA_HLS_TMP_DIR, { recursive: true, force: true });
-      fs.mkdirSync(LAMPA_HLS_TMP_DIR, { recursive: true });
+      fs.mkdirSync(LAMPA_HLS_TMP_DIR, { recursive: true, mode: 0o700 });
     } catch {
       // best effort
     }
@@ -595,6 +638,10 @@ export class LampaHlsManager {
     quality?: 'main' | 'sub';
     processing?: LampaHlsProcessingMode;
   }): { token: string; playlistPath: string; maskedUrl: string; processing: LampaHlsProcessingMode } {
+    if (!isSafeLanRtspUrl(params.rtspUrl)) {
+      throw new Error('Разрешены только локальные RTSP-адреса в частной сети LAN');
+    }
+
     // Limit concurrent TV streams to 8 to protect DVR & PC
     if (this.sessions.size >= 8) {
       let oldestKey: string | null = null;
@@ -673,12 +720,12 @@ export class LampaHlsManager {
       // Real yadif deinterlace + 16:9 square-pixel Lanczos upscale + subtle sharpening for LG TV
       const vfFilter =
         session.quality === 'sub'
-          ? 'yadif=0:-1:0,scale=960:540:flags=lanczos,setsar=1,unsharp=3:3:0.35:3:3:0.0'
+          ? 'yadif=0:-1:0,scale=854:480:flags=bilinear,setsar=1'
           : 'yadif=0:-1:0,scale=1920:1080:flags=lanczos,setsar=1,unsharp=3:3:0.5:3:3:0.0';
       const bitrateArgs =
         session.quality === 'sub'
-          ? ['-b:v', '1200k', '-maxrate', '1600k', '-bufsize', '2400k']
-          : ['-b:v', '4000k', '-maxrate', '5200k', '-bufsize', '8000k'];
+          ? ['-b:v', '900k', '-maxrate', '1200k', '-bufsize', '1800k']
+          : ['-b:v', '4200k', '-maxrate', '5500k', '-bufsize', '8400k'];
 
       videoArgs = [
         '-vf',
@@ -762,6 +809,14 @@ export class LampaHlsManager {
       }
     });
 
+    proc.on('error', (err) => {
+      if (session.proc === proc) {
+        session.proc = null;
+      }
+      session.lastError = `Ошибка запуска FFmpeg: ${err.message}`;
+      nvrLog.error('FFMPEG', `Lampa TV HLS spawn error: ${err.message}`, { camera: session.label });
+    });
+
     proc.on('exit', (code) => {
       if (session.proc === proc) {
         session.proc = null;
@@ -791,12 +846,13 @@ export class LampaHlsManager {
     deinterlace169?: boolean;
     timeoutMs?: number;
   }): Promise<Buffer | null> {
+    if (!isSafeLanRtspUrl(params.rtspUrl)) return null;
     const ff = this.ffmpegResolver();
     if (!ff.available) return null;
 
     const now = Date.now();
     const cached = this.snapCache.get(params.cacheKey);
-    if (cached && now - cached.at < 2500) {
+    if (cached && now - cached.at < 450) {
       return cached.buffer;
     }
 
@@ -810,8 +866,8 @@ export class LampaHlsManager {
         params.deinterlace169 === false
           ? 'scale=iw:ih'
           : params.quality === 'sub'
-          ? 'yadif=0:-1:0,scale=960:540:flags=lanczos,setsar=1,unsharp=3:3:0.35:3:3:0.0'
-          : 'yadif=0:-1:0,scale=1920:1080:flags=lanczos,setsar=1,unsharp=3:3:0.45:3:3:0.0';
+          ? 'yadif=0:-1:0,scale=640:360:flags=bilinear,setsar=1'
+          : 'yadif=0:-1:0,scale=1280:720:flags=lanczos,setsar=1,unsharp=3:3:0.4:3:3:0.0';
 
       const args = [
         '-hide_banner',
@@ -822,9 +878,9 @@ export class LampaHlsManager {
         '-rw_timeout',
         '6000000',
         '-analyzeduration',
-        '1500000',
+        '1200000',
         '-probesize',
-        '1500000',
+        '1200000',
         '-i',
         params.rtspUrl,
         '-frames:v',
@@ -833,7 +889,7 @@ export class LampaHlsManager {
         '-vf',
         vf,
         '-q:v',
-        params.quality === 'sub' ? '5' : '3',
+        params.quality === 'sub' ? '7' : '3',
         '-f',
         'image2pipe',
         '-vcodec',
@@ -895,6 +951,314 @@ export class LampaHlsManager {
     } finally {
       this.snapInFlight.delete(params.cacheKey);
     }
+  }
+
+  private pushFrameToClient(client: MjpegStreamWriter, frame: Buffer): boolean {
+    if (client.writableEnded || client.destroyed) return false;
+    // Skip frame if socket send buffer is backed up so slow TVs never build latency
+    if (typeof client.writableLength === 'number' && client.writableLength > 512 * 1024) {
+      return true;
+    }
+    try {
+      client.write(
+        `--${MJPEG_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.length}\r\n\r\n`
+      );
+      client.write(frame);
+      client.write('\r\n');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private ensureLiveWorker(params: {
+    workerKey: string;
+    rtspUrl: string;
+    quality: 'main' | 'sub';
+    fullHd?: boolean;
+  }): LiveMjpegWorker | null {
+    if (!isSafeLanRtspUrl(params.rtspUrl)) return null;
+    const ff = this.ffmpegResolver();
+    if (!ff.available) return null;
+
+    const fullHd = Boolean(params.fullHd && params.quality === 'main');
+    const key = `${params.workerKey}:${params.quality}:${fullHd ? 'fhd' : 'std'}`;
+    const existing = this.liveWorkers.get(key);
+    if (existing && existing.proc) {
+      existing.lastTouchAt = Date.now();
+      return existing;
+    }
+    if (existing) {
+      this.destroyLiveWorker(key);
+    }
+
+    // Cap concurrent warm MJPEG workers to 8 (evict oldest idle worker first)
+    if (this.liveWorkers.size >= 8) {
+      let evictKey: string | null = null;
+      let oldestTs = Infinity;
+      for (const [k, w] of this.liveWorkers.entries()) {
+        if (w.clients.size === 0 && w.lastTouchAt < oldestTs) {
+          oldestTs = w.lastTouchAt;
+          evictKey = k;
+        }
+      }
+      if (!evictKey) {
+        for (const [k, w] of this.liveWorkers.entries()) {
+          if (w.lastTouchAt < oldestTs) {
+            oldestTs = w.lastTouchAt;
+            evictKey = k;
+          }
+        }
+      }
+      if (evictKey) this.destroyLiveWorker(evictKey);
+    }
+
+    const vf =
+      params.quality === 'sub'
+        ? 'yadif=0:-1:0,scale=640:360:flags=bilinear,setsar=1'
+        : fullHd
+        ? 'yadif=0:-1:0,scale=1920:1080:flags=lanczos,setsar=1,unsharp=3:3:0.45:3:3:0.0'
+        : 'yadif=0:-1:0,scale=1280:720:flags=lanczos,setsar=1,unsharp=3:3:0.4:3:3:0.0';
+    const fps = params.quality === 'sub' ? '10' : fullHd ? '15' : '12';
+    const qv = params.quality === 'sub' ? '8' : fullHd ? '3' : '4';
+
+    const args = [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-rtsp_transport',
+      'tcp',
+      '-rw_timeout',
+      '10000000',
+      '-fflags',
+      '+nobuffer+discardcorrupt',
+      '-flags',
+      'low_delay',
+      '-analyzeduration',
+      '1200000',
+      '-probesize',
+      '1200000',
+      '-i',
+      params.rtspUrl,
+      '-an',
+      '-vf',
+      vf,
+      '-r',
+      fps,
+      '-q:v',
+      qv,
+      '-f',
+      'image2pipe',
+      '-vcodec',
+      'mjpeg',
+      'pipe:1',
+    ];
+
+    const proc = spawn(ff.bin, args, {
+      stdio: ['ignore', 'pipe', 'ignore'],
+      shell: false,
+      windowsHide: true,
+    });
+
+    const worker: LiveMjpegWorker = {
+      key,
+      rtspUrl: params.rtspUrl,
+      maskedUrl: maskCredentialsInText(params.rtspUrl),
+      quality: params.quality,
+      fullHd,
+      proc,
+      clients: new Set<MjpegStreamWriter>(),
+      waiters: [],
+      latestFrame: null,
+      latestFrameAt: 0,
+      lastTouchAt: Date.now(),
+      carry: Buffer.alloc(0),
+    };
+    this.liveWorkers.set(key, worker);
+
+    proc.stdout?.on('data', (chunk: Buffer) => {
+      if (this.liveWorkers.get(key) !== worker) return;
+      worker.carry = worker.carry.length > 0 ? Buffer.concat([worker.carry, chunk]) : chunk;
+      // Guard against runaway buffer if no EOI found
+      if (worker.carry.length > 3 * 1024 * 1024) {
+        worker.carry = Buffer.alloc(0);
+        return;
+      }
+
+      while (worker.carry.length >= 4) {
+        const start = worker.carry.indexOf(JPEG_SOI);
+        if (start < 0) {
+          worker.carry = Buffer.alloc(0);
+          break;
+        }
+        if (start > 0) {
+          worker.carry = worker.carry.subarray(start);
+        }
+        const end = worker.carry.indexOf(JPEG_EOI, 2);
+        if (end < 0) break;
+
+        const frameEnd = end + 2;
+        const frame = Buffer.from(worker.carry.subarray(0, frameEnd));
+        worker.carry = worker.carry.subarray(frameEnd);
+
+        if (frame.length < 512) continue;
+
+        worker.latestFrame = frame;
+        worker.latestFrameAt = Date.now();
+        if (worker.clients.size > 0) {
+          worker.lastTouchAt = worker.latestFrameAt;
+        }
+
+        if (worker.waiters.length > 0) {
+          const pending = worker.waiters.splice(0, worker.waiters.length);
+          for (const cb of pending) {
+            try {
+              cb(frame);
+            } catch {
+              // ignore
+            }
+          }
+        }
+
+        for (const client of Array.from(worker.clients)) {
+          const ok = this.pushFrameToClient(client, frame);
+          if (!ok) {
+            worker.clients.delete(client);
+          }
+        }
+      }
+    });
+
+    const handleStop = () => {
+      if (worker.proc === proc) {
+        worker.proc = null;
+      }
+      if (worker.waiters.length > 0) {
+        const pending = worker.waiters.splice(0, worker.waiters.length);
+        for (const cb of pending) {
+          try {
+            cb(worker.latestFrame);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      for (const client of Array.from(worker.clients)) {
+        try {
+          if (!client.writableEnded && !client.destroyed) client.end();
+        } catch {
+          // ignore
+        }
+      }
+      worker.clients.clear();
+      if (this.liveWorkers.get(key) === worker) {
+        this.liveWorkers.delete(key);
+      }
+    };
+
+    proc.on('error', handleStop);
+    proc.on('close', handleStop);
+    return worker;
+  }
+
+  async getWarmLiveFrame(params: {
+    workerKey: string;
+    rtspUrl: string;
+    quality: 'main' | 'sub';
+    fullHd?: boolean;
+    timeoutMs?: number;
+  }): Promise<Buffer | null> {
+    const worker = this.ensureLiveWorker(params);
+    if (!worker) return null;
+    worker.lastTouchAt = Date.now();
+
+    if (worker.latestFrame && Date.now() - worker.latestFrameAt < 2000) {
+      return worker.latestFrame;
+    }
+
+    return new Promise<Buffer | null>((resolve) => {
+      let settled = false;
+      const done = (buf: Buffer | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(buf);
+      };
+      const timer = setTimeout(() => {
+        const idx = worker.waiters.indexOf(done);
+        if (idx >= 0) worker.waiters.splice(idx, 1);
+        done(worker.latestFrame);
+      }, params.timeoutMs || 4200);
+
+      worker.waiters.push(done);
+    });
+  }
+
+  subscribeLiveMjpeg(
+    params: {
+      workerKey: string;
+      rtspUrl: string;
+      quality: 'main' | 'sub';
+      fullHd?: boolean;
+    },
+    res: MjpegStreamWriter
+  ): boolean {
+    const worker = this.ensureLiveWorker(params);
+    if (!worker) return false;
+
+    res.setHeader('Content-Type', `multipart/x-mixed-replace; boundary=${MJPEG_BOUNDARY}`);
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    if (typeof res.flushHeaders === 'function') {
+      res.flushHeaders();
+    }
+
+    worker.clients.add(res);
+    worker.lastTouchAt = Date.now();
+
+    if (worker.latestFrame && Date.now() - worker.latestFrameAt < 3000) {
+      this.pushFrameToClient(res, worker.latestFrame);
+    }
+
+    res.on('close', () => {
+      worker.clients.delete(res);
+      worker.lastTouchAt = Date.now();
+    });
+    return true;
+  }
+
+  destroyLiveWorker(key: string) {
+    const worker = this.liveWorkers.get(key);
+    if (!worker) return;
+    this.liveWorkers.delete(key);
+    if (worker.proc) {
+      try {
+        worker.proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      worker.proc = null;
+    }
+    if (worker.waiters.length > 0) {
+      const pending = worker.waiters.splice(0, worker.waiters.length);
+      for (const cb of pending) {
+        try {
+          cb(null);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    for (const client of Array.from(worker.clients)) {
+      try {
+        if (!client.writableEnded && !client.destroyed) client.end();
+      } catch {
+        // ignore
+      }
+    }
+    worker.clients.clear();
   }
 
   async getPlaylist(token: string): Promise<{ ok: boolean; content?: string; status: number; error?: string }> {
@@ -994,10 +1358,19 @@ export class LampaHlsManager {
         this.destroySession(token);
       }
     }
+    for (const [key, worker] of this.liveWorkers.entries()) {
+      const idleMs = now - worker.lastTouchAt;
+      if (worker.clients.size === 0 && idleMs > 12_000) {
+        this.destroyLiveWorker(key);
+      } else if (worker.latestFrameAt > 0 && now - worker.latestFrameAt > 25_000) {
+        // Kill stalled FFmpeg stream
+        this.destroyLiveWorker(key);
+      }
+    }
   }
 
   getActiveCount(): number {
-    return this.sessions.size;
+    return this.sessions.size + this.liveWorkers.size;
   }
 
   shutdown() {
@@ -1007,6 +1380,9 @@ export class LampaHlsManager {
     }
     for (const token of Array.from(this.sessions.keys())) {
       this.destroySession(token);
+    }
+    for (const key of Array.from(this.liveWorkers.keys())) {
+      this.destroyLiveWorker(key);
     }
     this.resetTempRoot();
   }

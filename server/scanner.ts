@@ -27,6 +27,7 @@ import {
   probeOnvifHttpService,
   releaseHostWebSessions,
 } from './digestAuth.ts';
+import { hasControlChars } from './security.ts';
 
 // Primary fast sweep ports for IP cameras and DVR/NVR recorders
 const PRIMARY_CAMERA_DVR_PORTS = [554, 8000, 37777, 34567, 8899, 8554, 9000];
@@ -853,7 +854,7 @@ export async function discoverRealNetworkDevices(options: {
       openPorts: ports,
       onvifUrl: onvif?.xaddr,
       httpBanner: [httpBanner, sadp?.softwareVersion ? `FW ${sadp.softwareVersion}` : ''].filter(Boolean).join(' · ') || undefined,
-      suggestedRtsp: `rtsp://${ip}:${ports.includes(554) ? 554 : 554}${classified.suggestedPath}`,
+      suggestedRtsp: `rtsp://${ip}:${ports.includes(554) ? 554 : ports.includes(8554) ? 8554 : 554}${classified.suggestedPath}`,
       requiresAuth: true,
       alreadyAdded: options.existingIps.has(ip),
       ptzSupported: Boolean(onvif) || classified.deviceKind === 'dvr',
@@ -901,6 +902,10 @@ export async function sendRtspDescribe(
   sdpSummary?: string;
   wwwAuthenticate?: string;
 }> {
+  if (!isPrivateLanIp(ip) || !rtspUrl || hasControlChars(rtspUrl) || !/^rtsp:\/\//i.test(rtspUrl)) {
+    return { statusCode: 0, ok: false, authRequired: false, authMode: 'none' };
+  }
+
   return new Promise((resolve) => {
     const socket = new net.Socket();
     let settled = false;
@@ -1086,34 +1091,44 @@ export async function probeCameraConnection(params: {
   // Quick check Hikvision HTTP ISAPI (port 80) in parallel to get exact model & channel count
   const isapiPromise = probeHikvisionIsapi(params.ip, httpPort, params.username, params.password);
 
-  if (params.customRtspUrl && params.customRtspUrl.startsWith('rtsp://')) {
-    const [res, isapi] = await Promise.all([
-      sendRtspDescribe(params.ip, port, params.customRtspUrl, params.username, params.password, 1800),
-      isapiPromise,
-    ]);
-    if (res.ok) {
-      return {
-        success: true,
-        authRequired: false,
-        resolvedMainUrl: params.customRtspUrl,
-        resolvedSubUrl: params.customRtspUrl,
-        detectedBrandId: isapi.ok ? 'hikvision' : params.brandId,
-        detectedModel: isapi.model,
-        detectedChannels: isapi.channelCount,
-        protocol: 'RTSP',
-        message: `Подключение подтверждено (RTSP 200 OK · ${res.authMode.toUpperCase()}).`,
-      };
+  if (params.customRtspUrl && params.customRtspUrl.startsWith('rtsp://') && !hasControlChars(params.customRtspUrl)) {
+    let safeCustom = false;
+    try {
+      const parsed = new URL(params.customRtspUrl);
+      safeCustom = parsed.protocol === 'rtsp:' && isPrivateLanIp(parsed.hostname);
+    } catch {
+      safeCustom = false;
     }
-    if (res.authRequired) {
-      return {
-        success: false,
-        authRequired: true,
-        resolvedMainUrl: params.customRtspUrl,
-        resolvedSubUrl: params.customRtspUrl,
-        detectedBrandId: params.brandId,
-        protocol: 'RTSP',
-        message: 'Устройство ответило 401 Unauthorized — проверьте логин и пароль.',
-      };
+    if (safeCustom) {
+      const [res, isapi] = await Promise.all([
+        sendRtspDescribe(params.ip, port, params.customRtspUrl, params.username, params.password, 1800),
+        isapiPromise,
+      ]);
+      const maskedCustom = maskCredentialsInText(params.customRtspUrl);
+      if (res.ok) {
+        return {
+          success: true,
+          authRequired: false,
+          resolvedMainUrl: maskedCustom,
+          resolvedSubUrl: maskedCustom,
+          detectedBrandId: isapi.ok ? 'hikvision' : params.brandId,
+          detectedModel: isapi.model,
+          detectedChannels: isapi.channelCount,
+          protocol: 'RTSP',
+          message: `Подключение подтверждено (RTSP 200 OK · ${res.authMode.toUpperCase()}).`,
+        };
+      }
+      if (res.authRequired) {
+        return {
+          success: false,
+          authRequired: true,
+          resolvedMainUrl: maskedCustom,
+          resolvedSubUrl: maskedCustom,
+          detectedBrandId: params.brandId,
+          protocol: 'RTSP',
+          message: 'Устройство ответило 401 Unauthorized — проверьте логин и пароль.',
+        };
+      }
     }
   }
 
@@ -1253,7 +1268,7 @@ function testFfmpegSingleFrame(
         'mjpeg',
         'pipe:1',
       ],
-      { shell: false, stdio: ['ignore', 'pipe', 'pipe'] }
+      { shell: false, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
     );
 
     const finish = (ok: boolean) => {

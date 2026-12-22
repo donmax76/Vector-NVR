@@ -39,7 +39,8 @@ interface HikvisionTestItem {
 }
 
 function buildLampaSimulatorSrcDoc(originUrl: string): string {
-  const cleanOrigin = originUrl.replace(/\/+$/, '');
+  const safeOrigin = /^https?:\/\/[^\s"'<>]+$/i.test(originUrl) ? originUrl : 'http://127.0.0.1:3000';
+  const cleanOrigin = safeOrigin.replace(/\/+$/, '');
   return `<!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -795,7 +796,8 @@ export const LampaTvPluginView: React.FC<LampaTvPluginViewProps> = ({
   };
 
   const sendRemote = (action: 'up' | 'down' | 'left' | 'right' | 'enter' | 'back' | 'menu' | 'long') => {
-    iframeRef.current?.contentWindow?.postMessage({ type: 'vektor-remote', action }, '*');
+    const targetOrigin = typeof window !== 'undefined' ? window.location.origin : '*';
+    iframeRef.current?.contentWindow?.postMessage({ type: 'vektor-remote', action }, targetOrigin);
   };
 
   const handleTestHikvisionArchive = async (e: React.FormEvent) => {

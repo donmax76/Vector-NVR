@@ -7,7 +7,7 @@
 (function () {
     'use strict';
 
-    var PLUGIN_VERSION = '2.6.1';
+    var PLUGIN_VERSION = '2.7.0';
     var PLUGIN_ID = 'vektor_lampa';
 
     function parseSemver(v) {
@@ -60,11 +60,22 @@
         DEINTERLACE: 'vektor_cctv_deinterlace',
         FILTER_MODE: 'vektor_cctv_filter_v2',
         GRID_COLS: 'vektor_cctv_grid_cols',
-        PREVIEW_SEC: 'vektor_cctv_preview_mode_v2',
+        PREVIEW_SEC: 'vektor_cctv_preview_mode_v3',
         PLAYER_MODE: 'vektor_cctv_player_mode',
         SCAN_SUBNET: 'vektor_cctv_scan_subnet',
         DEVICES: 'vektor_cctv_devices_v1',
         CLOUD_ENABLED: 'vektor_cctv_cloud_enabled',
+        CLOUD_AUTH_MODE: 'vektor_cctv_cloud_auth_mode',
+        CLOUD_SERVER: 'vektor_cctv_cloud_server',
+        CLOUD_ACCOUNT: 'vektor_cctv_cloud_account',
+        CLOUD_PASSWORD: 'vektor_cctv_cloud_password',
+        CLOUD_DDNS_HOST: 'vektor_cctv_cloud_ddns_host',
+        CLOUD_DDNS_PORT: 'vektor_cctv_cloud_ddns_port',
+        CLOUD_DDNS_RTSP: 'vektor_cctv_cloud_ddns_rtsp',
+        CLOUD_DDNS_HTTPS: 'vektor_cctv_cloud_ddns_https',
+        CLOUD_HC_DEVICES: 'vektor_cctv_cloud_hc_devices_v1',
+        CLOUD_HC_DOMAIN: 'vektor_cctv_cloud_hc_domain',
+        CLOUD_HC_SESSION: 'vektor_cctv_cloud_hc_session',
         CLOUD_NAME: 'vektor_cctv_cloud_name',
         CLOUD_REGION: 'vektor_cctv_cloud_region',
         CLOUD_SERIAL: 'vektor_cctv_cloud_serial',
@@ -74,6 +85,14 @@
         CLOUD_ACCESS_TOKEN: 'vektor_cctv_cloud_access_token',
         CLOUD_CHANNELS: 'vektor_cctv_cloud_channels',
         MULTI_MODE: 'vektor_cctv_multi_mode'
+    };
+
+    var HIKCONNECT_SERVERS = {
+        auto: { label: 'Авто · api.hik-connect.com', base: 'https://api.hik-connect.com' },
+        sg: { label: 'Сингапур · apiisgp.hik-connect.com', base: 'https://apiisgp.hik-connect.com' },
+        eu: { label: 'Европа · apiieu.hik-connect.com', base: 'https://apiieu.hik-connect.com' },
+        ru: { label: 'РФ / СНГ · apiiru.hik-connect.com', base: 'https://apiiru.hik-connect.com' },
+        us: { label: 'США · apiius.hik-connect.com', base: 'https://apiius.hik-connect.com' }
     };
 
     var EZVIZ_REGIONS = {
@@ -98,6 +117,8 @@
         bridgeAutoScanRunning: false,
         deviceTokens: {},
         cloudTokens: {},
+        hikConnectSessionId: '',
+        hikConnectApiDomain: '',
         digestChallenges: {},
         preferredStreamByCam: {},
         hiResParamDisabled: {},
@@ -107,6 +128,7 @@
         activeLiveCamKey: '',
         activeLiveCameras: [],
         homeActiveCount: 0,
+        fullscreenRefCount: 0,
         devicesDirty: false,
         booted: false,
         bootFallbackTimer: null,
@@ -374,6 +396,50 @@
         };
     }
 
+    function setFullscreenChromeHidden(active) {
+        try {
+            if (!document || !document.body) return;
+            if (active) {
+                runtimeState.fullscreenRefCount += 1;
+                if (document.body.className.indexOf('vk-tv-fullscreen') < 0) {
+                    document.body.className = (document.body.className ? (document.body.className + ' ') : '') + 'vk-tv-fullscreen';
+                }
+            } else {
+                runtimeState.fullscreenRefCount = Math.max(0, runtimeState.fullscreenRefCount - 1);
+                if (runtimeState.fullscreenRefCount <= 0) {
+                    document.body.className = document.body.className.replace(/\s*\bvk-tv-fullscreen\b/g, '').trim();
+                }
+            }
+        } catch (e) {}
+    }
+
+    function resetFullscreenChrome() {
+        runtimeState.fullscreenRefCount = 0;
+        try {
+            if (document && document.body) {
+                document.body.className = document.body.className.replace(/\s*\bvk-tv-fullscreen\b/g, '').trim();
+            }
+        } catch (e) {}
+    }
+
+    function focusModalRowAt(wrap, rowIdx) {
+        if (!wrap || !wrap.length) return;
+        setTimeout(function () {
+            try {
+                var rows = wrap.find('.selector');
+                if (!rows.length) return;
+                var idx = Math.max(0, Math.min(rows.length - 1, parseInt(rowIdx, 10) || 0));
+                var target = rows[idx];
+                if (window.Lampa && Lampa.Controller && typeof Lampa.Controller.collectionFocus === 'function') {
+                    Lampa.Controller.collectionFocus(target, wrap);
+                }
+                if (target && typeof target.scrollIntoView === 'function') {
+                    try { target.scrollIntoView({ block: 'nearest' }); } catch (e0) {}
+                }
+            } catch (e) {}
+        }, 50);
+    }
+
     function openModalInput(opts, onApply, onReopen) {
         try { Lampa.Modal.close(); } catch (e) {}
         setTimeout(function () {
@@ -472,13 +538,14 @@
     }
 
     function getPreviewMode() {
-        var raw = String(getPref(KEYS.PREVIEW_SEC, 'once'));
-        if (raw === 'once' || raw === '0' || raw === '10' || raw === '15') return raw;
-        return 'once';
+        var raw = String(getPref(KEYS.PREVIEW_SEC, 'live'));
+        if (raw === 'live' || raw === '5' || raw === '10' || raw === 'once' || raw === '0') return raw;
+        return 'live';
     }
 
     function getPreviewModeLabel(modeVal) {
         var m = modeVal || getPreviewMode();
+        if (m === 'live') return 'Живое обновление (~2 сек)';
         if (m === 'once') return 'Один кадр при входе';
         if (m === '0') return 'Выкл';
         return 'Раз в ' + m + ' сек';
@@ -591,11 +658,48 @@
     }
 
     function getMultiMode() {
-        return String(getPref(KEYS.MULTI_MODE, 'parallel')) === 'mjpeg' ? 'mjpeg' : 'parallel';
+        return String(getPref(KEYS.MULTI_MODE, 'mjpeg')) === 'parallel' ? 'parallel' : 'mjpeg';
     }
 
     function getMultiModeLabel(m) {
-        return (m || getMultiMode()) === 'mjpeg' ? 'MJPEG' : 'Параллель';
+        return (m || getMultiMode()) === 'mjpeg' ? 'Живой MJPEG' : 'Быстрые кадры';
+    }
+
+    function getHikConnectServerLabel(srvKey) {
+        var key = String(srvKey || 'auto').trim().toLowerCase();
+        if (HIKCONNECT_SERVERS[key]) return HIKCONNECT_SERVERS[key].label;
+        return key || HIKCONNECT_SERVERS.auto.label;
+    }
+
+    function getCloudAuthModeLabel(mode) {
+        if (mode === 'ddns') return 'Hik-Connect DDNS (Сервер + Пароль)';
+        if (mode === 'ezviz') return 'EZVIZ Open Platform (AppKey)';
+        return 'Аккаунт Hik-Connect (Сервер + Пароль)';
+    }
+
+    function getHikConnectDevicesFromPrefs() {
+        var raw = getPref(KEYS.CLOUD_HC_DEVICES, '');
+        if (!raw) return { devices: [], cameras: [] };
+        try {
+            var parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+            if (parsed && typeof parsed === 'object') {
+                return {
+                    devices: Object.prototype.toString.call(parsed.devices) === '[object Array]' ? parsed.devices : [],
+                    cameras: Object.prototype.toString.call(parsed.cameras) === '[object Array]' ? parsed.cameras : []
+                };
+            }
+        } catch (e) {}
+        return { devices: [], cameras: [] };
+    }
+
+    function saveHikConnectDevicesToPrefs(data) {
+        try {
+            setPref(KEYS.CLOUD_HC_DEVICES, JSON.stringify({
+                devices: (data && data.devices) || [],
+                cameras: (data && data.cameras) || []
+            }));
+            runtimeState.devicesDirty = true;
+        } catch (e) {}
     }
 
     function getCloudConfigFromPrefs() {
@@ -604,9 +708,27 @@
         var chCount = parseInt(getPref(KEYS.CLOUD_CHANNELS, '8'), 10);
         if (!chCount || chCount < 1) chCount = 8;
         if (chCount > 32) chCount = 32;
+        var authMode = String(getPref(KEYS.CLOUD_AUTH_MODE, '') || '').trim();
+        if (authMode !== 'hikconnect' && authMode !== 'ddns' && authMode !== 'ezviz') {
+            // Preserve legacy EZVIZ mode only if user actually configured AppKey/Token previously
+            var hasLegacyEzviz = Boolean(getPref(KEYS.CLOUD_APP_KEY, '') || getPref(KEYS.CLOUD_ACCESS_TOKEN, ''));
+            authMode = hasLegacyEzviz ? 'ezviz' : 'hikconnect';
+        }
+        var ddnsPort = parseInt(getPref(KEYS.CLOUD_DDNS_PORT, '80'), 10);
+        if (!ddnsPort || ddnsPort < 1 || ddnsPort > 65535) ddnsPort = 80;
+        var ddnsRtsp = parseInt(getPref(KEYS.CLOUD_DDNS_RTSP, '554'), 10);
+        if (!ddnsRtsp || ddnsRtsp < 1 || ddnsRtsp > 65535) ddnsRtsp = 554;
         return {
             enabled: String(getPref(KEYS.CLOUD_ENABLED, '0')) === '1',
-            name: String(getPref(KEYS.CLOUD_NAME, 'Облако Hikvision') || 'Облако Hikvision').trim(),
+            authMode: authMode,
+            cloudServer: String(getPref(KEYS.CLOUD_SERVER, 'auto') || 'auto').trim(),
+            cloudAccount: String(getPref(KEYS.CLOUD_ACCOUNT, '') || '').trim(),
+            cloudPassword: String(getPref(KEYS.CLOUD_PASSWORD, '') || ''),
+            ddnsHost: String(getPref(KEYS.CLOUD_DDNS_HOST, '') || '').trim(),
+            ddnsPort: ddnsPort,
+            ddnsRtsp: ddnsRtsp,
+            ddnsHttps: String(getPref(KEYS.CLOUD_DDNS_HTTPS, '0')) === '1',
+            name: String(getPref(KEYS.CLOUD_NAME, 'Облако Hik-Connect') || 'Облако Hik-Connect').trim(),
             cloudRegion: reg,
             cloudSerial: String(getPref(KEYS.CLOUD_SERIAL, '') || '').trim().toUpperCase(),
             cloudVerifyCode: String(getPref(KEYS.CLOUD_VERIFY_CODE, '') || '').trim(),
@@ -619,7 +741,15 @@
 
     function saveCloudConfigToPrefs(cfg) {
         setPref(KEYS.CLOUD_ENABLED, cfg.enabled ? '1' : '0');
-        setPref(KEYS.CLOUD_NAME, String(cfg.name || 'Облако Hikvision').trim());
+        setPref(KEYS.CLOUD_AUTH_MODE, (cfg.authMode === 'ddns' || cfg.authMode === 'ezviz') ? cfg.authMode : 'hikconnect');
+        setPref(KEYS.CLOUD_SERVER, String(cfg.cloudServer || 'auto').trim());
+        setPref(KEYS.CLOUD_ACCOUNT, String(cfg.cloudAccount || '').trim());
+        setPref(KEYS.CLOUD_PASSWORD, String(cfg.cloudPassword || ''));
+        setPref(KEYS.CLOUD_DDNS_HOST, String(cfg.ddnsHost || '').trim());
+        setPref(KEYS.CLOUD_DDNS_PORT, String(cfg.ddnsPort || (cfg.ddnsHttps ? 443 : 80)));
+        setPref(KEYS.CLOUD_DDNS_RTSP, String(cfg.ddnsRtsp || 554));
+        setPref(KEYS.CLOUD_DDNS_HTTPS, cfg.ddnsHttps ? '1' : '0');
+        setPref(KEYS.CLOUD_NAME, String(cfg.name || 'Облако Hik-Connect').trim());
         setPref(KEYS.CLOUD_REGION, EZVIZ_REGIONS[cfg.cloudRegion] ? cfg.cloudRegion : 'sg');
         setPref(KEYS.CLOUD_SERIAL, String(cfg.cloudSerial || '').trim().toUpperCase());
         setPref(KEYS.CLOUD_VERIFY_CODE, String(cfg.cloudVerifyCode || '').trim());
@@ -635,15 +765,11 @@
         var helpWrap = $(
             '<div class="vk-tv-list" style="padding:0.4em 0;">' +
                 '<div class="vk-tv-notice" style="margin-bottom:0.8em;">' +
-                    '<b>Как подключить ваш Hikvision DVR (Platform Access / Hik-Connect):</b><br/><br/>' +
-                    '1. <b>Соответствие сервера (Server Address на DVR):</b><br/>' +
-                    '• <span style="color:#93C5FD;">litedev.sgp.hik-connect.com</span> → <b>Сингапур (isgpopen.ezvizlife.com)</b><br/>' +
-                    '• <span style="color:#93C5FD;">litedev.eu.hik-connect.com</span> → Европа (ieuopen.ezvizlife.com)<br/>' +
-                    '• <span style="color:#93C5FD;">litedev.rus.hik-connect.com</span> → РФ / СНГ (iruopen.ezvizlife.com)<br/><br/>' +
-                    '2. <b>QR-код «Add device via Hik-Connect»:</b> содержит модель, серийный номер (9 символов) и иногда код подтверждения. Отсканируйте его телефоном и вставьте текст в пункт «Вставить из QR-кода / сервера».<br/><br/>' +
-                    '3. <b>Почему одного QR-кода мало на Smart TV:</b> приложение Hik-Connect в телефоне использует закрытый P2P-протокол, который не работает в браузере телевизора. Для работы на ТВ через облако нужны <b>AppKey + AppSecret</b> (или <b>Access Token</b>) из кабинета <span style="color:#93C5FD;">open.ezvizlife.com</span> для аккаунта, к которому привязан DVR (статус <b>Bound</b>).<br/><br/>' +
-                    '4. <b>Шифрование потока (Stream Encryption):</b> если галочка на DVR снята, поле <b>Verification Code</b> можно оставить пустым.<br/><br/>' +
-                    '5. <b>Без облачных ключей и без ПК:</b> можно также подключиться напрямую по DDNS / внешнему IP роутера с пробросом порта (HTTP/RTSP) через «+ DVR / DDNS».' +
+                    '<b>Как подключить облако Hik-Connect (без AppKey и ключей разработчика):</b><br/><br/>' +
+                    '1. <b>Аккаунт Hik-Connect (как в мобильном приложении):</b> выберите сервер (обычно <b>Авто</b> или Сингапур/Европа/РФ), введите ваш <b>логин</b> (Email или телефон Hik-Connect) и <b>пароль</b>, затем нажмите «Войти и загрузить камеры». Регистратор и все его каналы загрузятся автоматически.<br/><br/>' +
+                    '2. <b>Hik-Connect DDNS / Внешний сервер:</b> если в приложении Hik-Connect включён DDNS (например <span style="color:#93C5FD;">myhome.hik-connect.com</span>), просто укажите сервер, логин (<span style="color:#93C5FD;">admin</span>) и пароль регистратора — сразу заработает живое видео HD/SD и архив.<br/><br/>' +
+                    '3. <b>Подсказка для Smart TV:</b> если браузер телевизора блокирует прямой запрос к <span style="color:#93C5FD;">api.hik-connect.com</span> из-за CORS, подключите ПК-шлюз Vektor NVR — он автоматически выполнит вход в Hik-Connect за телевизор.<br/><br/>' +
+                    '4. <b>EZVIZ Open Platform:</b> нужен только тем, у кого уже есть AppKey / AppSecret в кабинете open.ezvizlife.com.' +
                 '</div>' +
             '</div>'
         );
@@ -654,7 +780,7 @@
         });
         helpWrap.append(closeRow);
         Lampa.Modal.open({
-            title: 'Справка: Hik-Connect / QR-код на ТВ',
+            title: 'Справка: Облако Hik-Connect',
             html: helpWrap,
             size: 'medium',
             onBack: function () {
@@ -666,12 +792,19 @@
 
     function openCloudSettingsModal(onSaved, onBackCancel) {
         var cfg = getCloudConfigFromPrefs();
+        var hcServerOrder = ['auto', 'sg', 'eu', 'ru', 'us'];
         var regionOrder = ['sg', 'eu', 'ru', 'global', 'us', 'cn'];
+        var authModes = ['hikconnect', 'ddns', 'ezviz'];
+        var modalOpen = false;
+        var wrap = $('<div class="vk-tv-list" style="padding:0.35em 0;"></div>');
 
-        function renderCloudModal() {
-            var wrap = $('<div class="vk-tv-list" style="padding:0.35em 0;"></div>');
+        function populateWrap(restoreFocusIdx) {
+            wrap.empty();
+            var rowCount = 0;
 
             function addRow(title, sub, val, fn, rowStyle) {
+                var myIdx = rowCount;
+                rowCount += 1;
                 var r = $(
                     '<div class="vk-tv-row selector"' + (rowStyle ? (' style="' + rowStyle + '"') : '') + '>' +
                         '<div class="vk-tv-row-main">' +
@@ -681,176 +814,466 @@
                         '<div class="vk-tv-row-right">' + escHtml(val) + '</div>' +
                     '</div>'
                 );
-                r.on('hover:enter', fn);
+                var rightNode = r.find('.vk-tv-row-right')[0];
+                var subNode = r.find('.vk-tv-row-sub')[0] || null;
+                r.on('hover:enter', function () {
+                    fn(r, rightNode, subNode, myIdx);
+                });
                 wrap.append(r);
+                return r;
             }
 
+            // Row 0: Connection Method (updates wrap IN-PLACE without closing/reopening Modal!)
             addRow(
-                'Вставить из QR-кода Hik-Connect / сервера',
-                'Автоподбор региона (напр. litedev.sgp.hik-connect.com → Сингапур), серийного номера и кода',
-                'Вставить',
-                function () {
-                    openModalInput({
-                        title: 'Текст QR-кода «Add device» или сервер (напр. litedev.sgp.hik-connect.com)',
-                        value: '',
-                        free: true,
-                        nosave: true
-                    }, function (v) {
-                        if (!v) return;
-                        var parsed = parseHikConnectQrText(v);
-                        var hits = [];
-                        if (parsed.region) {
-                            cfg.cloudRegion = parsed.region;
-                            hits.push('регион ' + parsed.region.toUpperCase());
-                        }
-                        if (parsed.serial) {
-                            cfg.cloudSerial = parsed.serial;
-                            hits.push('SN ' + parsed.serial);
-                        }
-                        if (parsed.verifyCode) {
-                            cfg.cloudVerifyCode = parsed.verifyCode;
-                            hits.push('код задан');
-                        }
-                        if (hits.length > 0) {
-                            notify('Распознано: ' + hits.join(', '));
-                        } else {
-                            notify('Не удалось распознать QR/сервер — заполните поля вручную ниже');
-                        }
-                    }, renderCloudModal);
+                'Способ подключения к облаку',
+                'Нажмите OK для переключения: Аккаунт Hik-Connect · DDNS · EZVIZ Open Platform',
+                getCloudAuthModeLabel(cfg.authMode),
+                function (_r, _right, _sub, myIdx) {
+                    var idx = authModes.indexOf(cfg.authMode);
+                    cfg.authMode = authModes[(idx + 1) % authModes.length];
+                    saveCloudConfigToPrefs(cfg);
+                    populateWrap(myIdx);
                 },
                 'background:#13203A;border-color:#2563EB;'
             );
 
+            // Row 1: Enable/Disable toggle (updates IN-PLACE, zero reload!)
             addRow(
-                'Облако Hikvision / EZVIZ (без ПК)',
-                'При включении камеры из облака сразу появляются на главном экране и в мультиэкране',
+                'Облако Hik-Connect',
+                'Все изменения сохраняются автоматически без перезагрузки окна',
                 cfg.enabled ? 'ВКЛЮЧЕНО' : 'ВЫКЛЮЧЕНО',
-                function () {
+                function (r, rightNode) {
                     cfg.enabled = !cfg.enabled;
                     saveCloudConfigToPrefs(cfg);
-                    Lampa.Modal.close();
-                    renderCloudModal();
+                    if (rightNode) rightNode.textContent = cfg.enabled ? 'ВКЛЮЧЕНО' : 'ВЫКЛЮЧЕНО';
+                    if (r && r[0]) {
+                        r[0].style.background = cfg.enabled ? '#11261B' : '';
+                        r[0].style.borderColor = cfg.enabled ? '#22C55E' : '';
+                    }
+                    notify(cfg.enabled ? 'Облако включено' : 'Облако выключено');
                 },
                 cfg.enabled ? 'background:#11261B;border-color:#22C55E;' : ''
             );
 
-            addRow('Сервер DVR / регион облака', 'litedev.sgp.hik-connect.com → Сингапур · сверьте с полем Server Address на DVR', getCloudRegionLabel(cfg.cloudRegion), function () {
-                var idx = regionOrder.indexOf(cfg.cloudRegion);
-                cfg.cloudRegion = regionOrder[(idx + 1) % regionOrder.length];
-                Lampa.Modal.close();
-                renderCloudModal();
-            });
-
-            addRow('Серийный номер DVR (Serial)', '9 символов из QR-кода «Add device via Hik-Connect» или с наклейки регистратора', cfg.cloudSerial || 'Не указан', function () {
-                openModalInput({ title: 'Серийный номер DVR (напр. C12345678)', value: cfg.cloudSerial, free: true, nosave: true }, function (v) {
-                    if (v !== undefined && v !== null) cfg.cloudSerial = String(v).trim().toUpperCase();
-                }, renderCloudModal);
-            });
-
-            addRow('Verification Code (если включено шифрование)', 'Если галочка «Stream Encryption» на DVR снята — можно оставить пустым', cfg.cloudVerifyCode ? '•••••• (задан)' : 'Пусто (без шифр.)', function () {
-                openModalInput({ title: 'Verification Code (6 символов, опционально)', value: cfg.cloudVerifyCode, free: true, nosave: true }, function (v) {
-                    if (v !== undefined && v !== null) cfg.cloudVerifyCode = String(v).trim();
-                }, renderCloudModal);
-            });
-
-            addRow('AppKey (EZVIZ Open Platform)', 'Из кабинета разработчика open.ezvizlife.com', cfg.cloudAppKey ? (cfg.cloudAppKey.slice(0, 6) + '…') : 'Не задан', function () {
-                openModalInput({ title: 'AppKey (EZVIZ Open Platform)', value: cfg.cloudAppKey, free: true, nosave: true }, function (v) {
-                    if (v !== undefined && v !== null) cfg.cloudAppKey = String(v).trim();
-                }, renderCloudModal);
-            });
-
-            addRow('AppSecret (EZVIZ Open Platform)', 'Секретный ключ приложения рядом с AppKey', cfg.cloudAppSecret ? '•••••• (задан)' : 'Не задан', function () {
-                openModalInput({ title: 'AppSecret (EZVIZ Open Platform)', value: cfg.cloudAppSecret, free: true, nosave: true }, function (v) {
-                    if (v !== undefined && v !== null) cfg.cloudAppSecret = String(v).trim();
-                }, renderCloudModal);
-            });
-
-            addRow('Access Token (если уже есть готовый)', 'Необязательно, если указаны AppKey и AppSecret', cfg.cloudAccessToken ? '•••••• (задан)' : 'Авто по AppKey', function () {
-                openModalInput({ title: 'Access Token (опционально)', value: cfg.cloudAccessToken, free: true, nosave: true }, function (v) {
-                    if (v !== undefined && v !== null) cfg.cloudAccessToken = String(v).trim();
-                }, renderCloudModal);
-            });
-
-            addRow('Количество каналов регистратора', 'Сколько камер показать в списке (1–32)', String(cfg.channelCount) + ' кан.', function () {
-                var choices = [4, 8, 16, 32, 1, 2];
-                var idx = choices.indexOf(cfg.channelCount);
-                cfg.channelCount = choices[(idx + 1) % choices.length];
-                Lampa.Modal.close();
-                renderCloudModal();
-            });
-
-            addRow('Название в списке', 'Отображаемое имя облачного регистратора', cfg.name, function () {
-                openModalInput({ title: 'Название облачного DVR', value: cfg.name, free: true, nosave: true }, function (v) {
-                    if (v && String(v).trim()) cfg.name = String(v).trim();
-                }, renderCloudModal);
-            });
-
-            addRow('Где взять ключи и как включить? (Справка)', 'Пошаговая инструкция для ТВ без ПК', 'Открыть', function () {
-                Lampa.Modal.close();
-                openCloudHelpModalStandalone(renderCloudModal);
-            });
-
-            addRow('Проверить подключение к облаку (канал 1)', 'Запросить реальный HLS-поток напрямую с сервера Hikvision / EZVIZ', 'Тест', function () {
-                if (!cfg.cloudSerial || cfg.cloudSerial.length < 5) {
-                    notify('Введите серийный номер регистратора (9 символов)');
-                    return;
-                }
-                if (!cfg.cloudAccessToken && (!cfg.cloudAppKey || !cfg.cloudAppSecret)) {
-                    notify('Введите AppKey + AppSecret или готовый Access Token');
-                    return;
-                }
-                notify('Проверка облака ' + getCloudRegionLabel(cfg.cloudRegion) + '...');
-                resolveCloudCameraLiveUrl({
-                    deviceId: 'cloud-prefs',
-                    channelNumber: 1,
-                    cloudRegion: cfg.cloudRegion,
-                    cloudSerial: cfg.cloudSerial,
-                    cloudVerifyCode: cfg.cloudVerifyCode,
-                    cloudAppKey: cfg.cloudAppKey,
-                    cloudAppSecret: cfg.cloudAppSecret,
-                    cloudAccessToken: cfg.cloudAccessToken
-                }, 'main', function (res) {
-                    if (res && res.ok) {
-                        notify('Успешно! Облако Hikvision отвечает, HLS поток готов');
-                    } else {
-                        notify('Ошибка облака: ' + (res && res.error ? res.error : 'нет ответа сервера'));
+            if (cfg.authMode === 'hikconnect') {
+                // SIMPLE HIK-CONNECT MOBILE FLOW: Server + Account + Password ONLY!
+                addRow(
+                    'Сервер облака Hik-Connect',
+                    'Обычно «Авто» (сервер подбирается сам по аккаунту, как в приложении Hik-Connect)',
+                    getHikConnectServerLabel(cfg.cloudServer),
+                    function (_r, rightNode) {
+                        var idx = hcServerOrder.indexOf(cfg.cloudServer);
+                        cfg.cloudServer = hcServerOrder[(idx + 1) % hcServerOrder.length];
+                        saveCloudConfigToPrefs(cfg);
+                        if (rightNode) rightNode.textContent = getHikConnectServerLabel(cfg.cloudServer);
                     }
+                );
+
+                addRow(
+                    'Логин (Email или телефон Hik-Connect)',
+                    'Учётная запись из мобильного приложения Hik-Connect',
+                    cfg.cloudAccount || 'Не задан',
+                    function (_r, _right, _sub, myIdx) {
+                        openModalInput({
+                            title: 'Логин Hik-Connect (Email или номер телефона)',
+                            value: cfg.cloudAccount,
+                            free: true,
+                            nosave: true
+                        }, function (v) {
+                            if (v !== undefined && v !== null) {
+                                cfg.cloudAccount = String(v).trim();
+                                saveCloudConfigToPrefs(cfg);
+                            }
+                        }, function () { openOrRefresh(myIdx); });
+                    }
+                );
+
+                addRow(
+                    'Пароль Hik-Connect',
+                    'Пароль от аккаунта Hik-Connect (AppKey и AppSecret НЕ нужны)',
+                    cfg.cloudPassword ? '•••••• (задан)' : 'Не задан',
+                    function (_r, _right, _sub, myIdx) {
+                        openModalInput({
+                            title: 'Пароль аккаунта Hik-Connect',
+                            value: cfg.cloudPassword,
+                            free: true,
+                            nosave: true
+                        }, function (v) {
+                            if (v !== undefined && v !== null) {
+                                cfg.cloudPassword = String(v);
+                                saveCloudConfigToPrefs(cfg);
+                            }
+                        }, function () { openOrRefresh(myIdx); });
+                    }
+                );
+
+                addRow(
+                    'Код подтверждения / пароль DVR (необязательно)',
+                    'Оставьте пустым, если не нужно; используется для расшифровки или прямого видео',
+                    cfg.cloudVerifyCode ? '•••••• (задан)' : 'Не задан',
+                    function (_r, _right, _sub, myIdx) {
+                        openModalInput({
+                            title: 'Verification Code или пароль DVR (опционально)',
+                            value: cfg.cloudVerifyCode,
+                            free: true,
+                            nosave: true
+                        }, function (v) {
+                            if (v !== undefined && v !== null) {
+                                cfg.cloudVerifyCode = String(v).trim();
+                                saveCloudConfigToPrefs(cfg);
+                            }
+                        }, function () { openOrRefresh(myIdx); });
+                    }
+                );
+
+                var cachedHc = getHikConnectDevicesFromPrefs();
+                var hcCountSub = cachedHc.cameras.length > 0
+                    ? ('Загружено устройств: ' + cachedHc.devices.length + ', камер: ' + cachedHc.cameras.length)
+                    : 'Войти по логину и паролю, получить список ваших регистраторов и камер';
+
+                addRow(
+                    'Войти в облако Hik-Connect и загрузить камеры',
+                    hcCountSub,
+                    'Подключить',
+                    function (_r, rightNode, subNode) {
+                        if (!cfg.cloudAccount || !cfg.cloudPassword) {
+                            notify('Введите логин и пароль аккаунта Hik-Connect');
+                            return;
+                        }
+                        if (rightNode) rightNode.textContent = 'Вход...';
+                        notify('Подключение к облаку Hik-Connect...');
+                        loginHikConnectAccount(cfg, function (res) {
+                            if (res && res.ok) {
+                                cfg.enabled = true;
+                                saveCloudConfigToPrefs(cfg);
+                                var camCnt = (res.cameras && res.cameras.length) ? res.cameras.length : 0;
+                                var devCnt = (res.devices && res.devices.length) ? res.devices.length : 0;
+                                if (rightNode) rightNode.textContent = 'Готово ✓';
+                                if (subNode) subNode.textContent = 'Подключено! Устройств: ' + devCnt + ', камер: ' + camCnt + ' (' + (res.apiDomain || 'Hik-Connect') + ')';
+                                notify('Облако Hik-Connect подключено! Найдено камер: ' + camCnt);
+                            } else {
+                                if (rightNode) rightNode.textContent = 'Повторить';
+                                var errText = (res && res.error) ? res.error : 'Нет ответа сервера Hik-Connect';
+                                if (subNode) subNode.textContent = errText;
+                                notify('Hik-Connect: ' + errText);
+                            }
+                        });
+                    },
+                    'background:#2563EB;border-color:#3B82F6;'
+                );
+            } else if (cfg.authMode === 'ddns') {
+                // SIMPLE HIK-CONNECT DDNS / SERVER + PASSWORD FLOW!
+                addRow(
+                    'Сервер / Домен Hik-Connect DDNS (или IP)',
+                    'Например: myhome.hik-connect.com или внешний IP-адрес регистратора',
+                    cfg.ddnsHost || 'Не указан',
+                    function (_r, _right, _sub, myIdx) {
+                        openModalInput({
+                            title: 'Домен Hik-Connect DDNS или IP-адрес',
+                            value: cfg.ddnsHost,
+                            free: true,
+                            nosave: true
+                        }, function (v) {
+                            if (v !== undefined && v !== null) {
+                                cfg.ddnsHost = String(v).trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+                                saveCloudConfigToPrefs(cfg);
+                            }
+                        }, function () { openOrRefresh(myIdx); });
+                    }
+                );
+
+                addRow(
+                    'Логин регистратора',
+                    'Обычно admin',
+                    cfg.cloudAccount || 'admin',
+                    function (_r, _right, _sub, myIdx) {
+                        openModalInput({
+                            title: 'Логин регистратора Hikvision (обычно admin)',
+                            value: cfg.cloudAccount || 'admin',
+                            free: true,
+                            nosave: true
+                        }, function (v) {
+                            if (v !== undefined && v !== null) {
+                                cfg.cloudAccount = String(v).trim();
+                                saveCloudConfigToPrefs(cfg);
+                            }
+                        }, function () { openOrRefresh(myIdx); });
+                    }
+                );
+
+                addRow(
+                    'Пароль регистратора',
+                    'Пароль от видеорегистратора Hikvision',
+                    cfg.cloudPassword ? '•••••• (задан)' : 'Не задан',
+                    function (_r, _right, _sub, myIdx) {
+                        openModalInput({
+                            title: 'Пароль регистратора Hikvision',
+                            value: cfg.cloudPassword,
+                            free: true,
+                            nosave: true
+                        }, function (v) {
+                            if (v !== undefined && v !== null) {
+                                cfg.cloudPassword = String(v);
+                                saveCloudConfigToPrefs(cfg);
+                            }
+                        }, function () { openOrRefresh(myIdx); });
+                    }
+                );
+
+                addRow(
+                    'Протокол (HTTP / HTTPS)',
+                    'Для удалённого доступа по порту 443 включите HTTPS',
+                    cfg.ddnsHttps ? ('HTTPS :' + cfg.ddnsPort) : ('HTTP :' + cfg.ddnsPort),
+                    function (_r, rightNode) {
+                        cfg.ddnsHttps = !cfg.ddnsHttps;
+                        if (cfg.ddnsHttps && cfg.ddnsPort === 80) cfg.ddnsPort = 443;
+                        else if (!cfg.ddnsHttps && cfg.ddnsPort === 443) cfg.ddnsPort = 80;
+                        saveCloudConfigToPrefs(cfg);
+                        if (rightNode) rightNode.textContent = cfg.ddnsHttps ? ('HTTPS :' + cfg.ddnsPort) : ('HTTP :' + cfg.ddnsPort);
+                    }
+                );
+
+                addRow(
+                    'Порт HTTP/HTTPS и RTSP',
+                    'Нажмите OK, чтобы изменить HTTP-порт (обычно 80, 8080 или 443)',
+                    'HTTP :' + cfg.ddnsPort + ' / RTSP :' + cfg.ddnsRtsp,
+                    function (_r, _right, _sub, myIdx) {
+                        openModalInput({
+                            title: 'HTTP/HTTPS порт регистратора (80, 8080, 443)',
+                            value: String(cfg.ddnsPort),
+                            free: true,
+                            nosave: true
+                        }, function (v) {
+                            var p = parseInt(v, 10);
+                            if (p > 0 && p <= 65535) {
+                                cfg.ddnsPort = p;
+                                saveCloudConfigToPrefs(cfg);
+                            }
+                        }, function () { openOrRefresh(myIdx); });
+                    }
+                );
+
+                addRow(
+                    'Количество каналов',
+                    'Сколько каналов показать (автоопределяется при проверке)',
+                    String(cfg.channelCount) + ' кан.',
+                    function (_r, rightNode) {
+                        var choices = [4, 8, 16, 32, 1, 2];
+                        var idx = choices.indexOf(cfg.channelCount);
+                        cfg.channelCount = choices[(idx + 1) % choices.length];
+                        saveCloudConfigToPrefs(cfg);
+                        if (rightNode) rightNode.textContent = String(cfg.channelCount) + ' кан.';
+                    }
+                );
+
+                addRow(
+                    'Проверить и включить Hik-Connect DDNS',
+                    'Проверить соединение по ISAPI и сразу добавить каналы',
+                    'Подключить',
+                    function (_r, rightNode, subNode) {
+                        if (!isValidHostOrIp(cfg.ddnsHost)) {
+                            notify('Укажите корректный сервер/домен DDNS или IP-адрес');
+                            return;
+                        }
+                        if (rightNode) rightNode.textContent = 'Проверка...';
+                        var testDev = {
+                            ip: cfg.ddnsHost,
+                            httpPort: cfg.ddnsPort,
+                            rtspPort: cfg.ddnsRtsp,
+                            useHttps: cfg.ddnsHttps,
+                            username: cfg.cloudAccount || 'admin',
+                            password: cfg.cloudPassword || ''
+                        };
+                        inspectHikvisionDirect(testDev, function (info) {
+                            cfg.enabled = true;
+                            if (info && info.ok) {
+                                if (info.channelCount) cfg.channelCount = info.channelCount;
+                                if (info.deviceName) cfg.name = info.deviceName;
+                                saveCloudConfigToPrefs(cfg);
+                                if (rightNode) rightNode.textContent = 'Готово ✓';
+                                if (subNode) subNode.textContent = 'Подключено: ' + (info.model || 'Hikvision') + ' (' + cfg.channelCount + ' кан.)';
+                                notify('DDNS подключён: ' + (info.model || cfg.ddnsHost) + ' (' + cfg.channelCount + ' кан.)');
+                            } else {
+                                saveCloudConfigToPrefs(cfg);
+                                if (rightNode) rightNode.textContent = 'Сохранено';
+                                var msg = (info && info.error) ? info.error : 'Сохранено (откройте камеры на главном экране)';
+                                if (subNode) subNode.textContent = msg;
+                                notify('DDNS сохранён и включён (' + cfg.channelCount + ' кан.)');
+                            }
+                        });
+                    },
+                    'background:#2563EB;border-color:#3B82F6;'
+                );
+            } else {
+                // OPTIONAL ADVANCED MODE: EZVIZ Open Platform (AppKey / AppSecret / Token)
+                addRow(
+                    'Вставить из QR-кода Hik-Connect / сервера',
+                    'Автоподбор региона, серийного номера и кода подтверждения',
+                    'Вставить',
+                    function (_r, _right, _sub, myIdx) {
+                        openModalInput({
+                            title: 'Текст QR-кода или сервер (напр. litedev.sgp.hik-connect.com)',
+                            value: '',
+                            free: true,
+                            nosave: true
+                        }, function (v) {
+                            if (!v) return;
+                            var parsed = parseHikConnectQrText(v);
+                            var hits = [];
+                            if (parsed.region) { cfg.cloudRegion = parsed.region; hits.push('регион ' + parsed.region.toUpperCase()); }
+                            if (parsed.serial) { cfg.cloudSerial = parsed.serial; hits.push('SN ' + parsed.serial); }
+                            if (parsed.verifyCode) { cfg.cloudVerifyCode = parsed.verifyCode; hits.push('код задан'); }
+                            saveCloudConfigToPrefs(cfg);
+                            notify(hits.length > 0 ? ('Распознано: ' + hits.join(', ')) : 'Не удалось распознать QR/сервер');
+                        }, function () { openOrRefresh(myIdx); });
+                    }
+                );
+
+                addRow('Регион облака EZVIZ', 'Сверьте с Server Address на DVR', getCloudRegionLabel(cfg.cloudRegion), function (_r, rightNode) {
+                    var idx = regionOrder.indexOf(cfg.cloudRegion);
+                    cfg.cloudRegion = regionOrder[(idx + 1) % regionOrder.length];
+                    saveCloudConfigToPrefs(cfg);
+                    if (rightNode) rightNode.textContent = getCloudRegionLabel(cfg.cloudRegion);
                 });
+
+                addRow('Серийный номер DVR (Serial)', '9 символов с наклейки регистратора', cfg.cloudSerial || 'Не указан', function (_r, _right, _sub, myIdx) {
+                    openModalInput({ title: 'Серийный номер DVR (напр. C12345678)', value: cfg.cloudSerial, free: true, nosave: true }, function (v) {
+                        if (v !== undefined && v !== null) {
+                            cfg.cloudSerial = String(v).trim().toUpperCase();
+                            saveCloudConfigToPrefs(cfg);
+                        }
+                    }, function () { openOrRefresh(myIdx); });
+                });
+
+                addRow('Verification Code (опционально)', 'Нужен только если на DVR включено шифрование потока', cfg.cloudVerifyCode ? '•••••• (задан)' : 'Пусто', function (_r, _right, _sub, myIdx) {
+                    openModalInput({ title: 'Verification Code (6 символов)', value: cfg.cloudVerifyCode, free: true, nosave: true }, function (v) {
+                        if (v !== undefined && v !== null) {
+                            cfg.cloudVerifyCode = String(v).trim();
+                            saveCloudConfigToPrefs(cfg);
+                        }
+                    }, function () { openOrRefresh(myIdx); });
+                });
+
+                addRow('AppKey (open.ezvizlife.com)', 'Ключ приложения EZVIZ Open Platform', cfg.cloudAppKey ? (cfg.cloudAppKey.slice(0, 6) + '…') : 'Не задан', function (_r, _right, _sub, myIdx) {
+                    openModalInput({ title: 'AppKey (EZVIZ Open Platform)', value: cfg.cloudAppKey, free: true, nosave: true }, function (v) {
+                        if (v !== undefined && v !== null) {
+                            cfg.cloudAppKey = String(v).trim();
+                            saveCloudConfigToPrefs(cfg);
+                        }
+                    }, function () { openOrRefresh(myIdx); });
+                });
+
+                addRow('AppSecret (open.ezvizlife.com)', 'Секретный ключ приложения', cfg.cloudAppSecret ? '•••••• (задан)' : 'Не задан', function (_r, _right, _sub, myIdx) {
+                    openModalInput({ title: 'AppSecret (EZVIZ Open Platform)', value: cfg.cloudAppSecret, free: true, nosave: true }, function (v) {
+                        if (v !== undefined && v !== null) {
+                            cfg.cloudAppSecret = String(v).trim();
+                            saveCloudConfigToPrefs(cfg);
+                        }
+                    }, function () { openOrRefresh(myIdx); });
+                });
+
+                addRow('Access Token (вместо AppKey/Secret)', 'Опционально, если уже есть готовый токен', cfg.cloudAccessToken ? '•••••• (задан)' : 'Авто по AppKey', function (_r, _right, _sub, myIdx) {
+                    openModalInput({ title: 'Access Token (опционально)', value: cfg.cloudAccessToken, free: true, nosave: true }, function (v) {
+                        if (v !== undefined && v !== null) {
+                            cfg.cloudAccessToken = String(v).trim();
+                            saveCloudConfigToPrefs(cfg);
+                        }
+                    }, function () { openOrRefresh(myIdx); });
+                });
+
+                addRow('Количество каналов', 'Сколько камер показать (1–32)', String(cfg.channelCount) + ' кан.', function (_r, rightNode) {
+                    var choices = [4, 8, 16, 32, 1, 2];
+                    var idx = choices.indexOf(cfg.channelCount);
+                    cfg.channelCount = choices[(idx + 1) % choices.length];
+                    saveCloudConfigToPrefs(cfg);
+                    if (rightNode) rightNode.textContent = String(cfg.channelCount) + ' кан.';
+                });
+
+                addRow('Проверить EZVIZ Open Platform (канал 1)', 'Запросить HLS-поток по AppKey/Token', 'Тест', function (_r, rightNode, subNode) {
+                    if (!cfg.cloudSerial || cfg.cloudSerial.length < 5) {
+                        notify('Введите серийный номер регистратора');
+                        return;
+                    }
+                    if (!cfg.cloudAccessToken && (!cfg.cloudAppKey || !cfg.cloudAppSecret)) {
+                        notify('Укажите AppKey + AppSecret или Access Token (или переключите режим на «Аккаунт Hik-Connect» сверху)');
+                        return;
+                    }
+                    if (rightNode) rightNode.textContent = 'Тест...';
+                    resolveCloudCameraLiveUrl({
+                        deviceId: 'cloud-prefs',
+                        channelNumber: 1,
+                        cloudRegion: cfg.cloudRegion,
+                        cloudSerial: cfg.cloudSerial,
+                        cloudVerifyCode: cfg.cloudVerifyCode,
+                        cloudAppKey: cfg.cloudAppKey,
+                        cloudAppSecret: cfg.cloudAppSecret,
+                        cloudAccessToken: cfg.cloudAccessToken
+                    }, 'main', function (res) {
+                        if (res && res.ok) {
+                            cfg.enabled = true;
+                            saveCloudConfigToPrefs(cfg);
+                            if (rightNode) rightNode.textContent = 'Готово ✓';
+                            if (subNode) subNode.textContent = 'Облако EZVIZ отвечает, HLS поток готов';
+                            notify('Успешно! Облако EZVIZ отвечает, HLS поток готов');
+                        } else {
+                            if (rightNode) rightNode.textContent = 'Ошибка';
+                            var em = (res && res.error) ? res.error : 'нет ответа сервера';
+                            if (subNode) subNode.textContent = em;
+                            notify('Ошибка облака: ' + em);
+                        }
+                    });
+                }, 'background:#2563EB;border-color:#3B82F6;');
+            }
+
+            addRow('Справка по подключению облака Hik-Connect', 'Как подключиться без AppKey', 'Открыть', function () {
+                modalOpen = false;
+                Lampa.Modal.close();
+                openCloudHelpModalStandalone(function () { openOrRefresh(0); });
             });
 
-            addRow('Сохранить и включить облачные камеры', 'Применить настройки прямо на телевизоре (без ПК)', 'Готово', function () {
-                if (cfg.cloudSerial && cfg.cloudSerial.length >= 5) {
-                    cfg.enabled = true;
-                }
-                if (cfg.enabled && (!cfg.cloudSerial || cfg.cloudSerial.length < 5)) {
-                    notify('Укажите серийный номер DVR (Serial)');
-                    return;
-                }
-                if (cfg.enabled && !cfg.cloudAccessToken && (!cfg.cloudAppKey || !cfg.cloudAppSecret)) {
-                    notify('Укажите AppKey + AppSecret или Access Token');
-                    return;
-                }
+            addRow('Готово (перейти к камерам)', 'Все параметры уже сохранены', 'Закрыть', function () {
                 saveCloudConfigToPrefs(cfg);
+                modalOpen = false;
                 Lampa.Modal.close();
-                notify(cfg.enabled ? ('Облако включено: ' + cfg.channelCount + ' кан.') : 'Настройки облака сохранены (выключено)');
                 if (onSaved) onSaved(cfg);
                 else Lampa.Controller.toggle('content');
-            }, 'background:#2563EB;border-color:#3B82F6;');
+            });
 
+            if (modalOpen) {
+                try {
+                    if (window.Lampa && Lampa.Controller && typeof Lampa.Controller.collectionSet === 'function') {
+                        Lampa.Controller.collectionSet(wrap);
+                    }
+                } catch (e) {}
+                if (restoreFocusIdx !== undefined && restoreFocusIdx !== null) {
+                    focusModalRowAt(wrap, restoreFocusIdx);
+                }
+            }
+        }
+
+        function openOrRefresh(focusIdx) {
+            modalOpen = false;
+            populateWrap(focusIdx);
+            modalOpen = true;
             Lampa.Modal.open({
-                title: 'Облако Hikvision / EZVIZ (прямо с ТВ, без ПК)',
+                title: 'Облако Hik-Connect (Сервер + Пароль)',
                 html: wrap,
                 size: 'medium',
                 onBack: function () {
+                    modalOpen = false;
+                    saveCloudConfigToPrefs(cfg);
                     Lampa.Modal.close();
                     if (onBackCancel) onBackCancel();
                     else if (onSaved) onSaved(cfg);
                     else Lampa.Controller.toggle('content');
                 }
             });
+            if (focusIdx !== undefined && focusIdx !== null && focusIdx > 0) {
+                focusModalRowAt(wrap, focusIdx);
+            }
         }
 
-        renderCloudModal();
+        openOrRefresh(0);
     }
 
     function registerDirectAbort(fn) {
@@ -1863,6 +2286,258 @@
     }
 
     // -------------------------------------------------------------------------
+    // Hik-Connect Cloud Account Client (Server + Account + Password, NO AppKey)
+    // -------------------------------------------------------------------------
+
+    function resolveHikConnectClientBase(serverKey) {
+        var s = String(serverKey || 'auto').trim().toLowerCase();
+        if (HIKCONNECT_SERVERS[s]) return HIKCONNECT_SERVERS[s].base;
+        if (s.indexOf('sgp') >= 0 || s.indexOf('isgp') >= 0) return HIKCONNECT_SERVERS.sg.base;
+        if (s.indexOf('rus') >= 0 || s.indexOf('iru') >= 0) return HIKCONNECT_SERVERS.ru.base;
+        if (s.indexOf('.eu.') >= 0 || s.indexOf('ieu') >= 0) return HIKCONNECT_SERVERS.eu.base;
+        if (s.indexOf('.us.') >= 0 || s.indexOf('ius') >= 0) return HIKCONNECT_SERVERS.us.base;
+        return HIKCONNECT_SERVERS.auto.base;
+    }
+
+    function loginHikConnectAccount(cfg, cb) {
+        var account = String((cfg && cfg.cloudAccount) || '').trim();
+        var password = String((cfg && cfg.cloudPassword) || '');
+        var serverKey = String((cfg && cfg.cloudServer) || 'auto').trim();
+        if (!account || !password) {
+            cb({ ok: false, error: 'Введите логин (email/телефон) и пароль аккаунта Hik-Connect' });
+            return;
+        }
+        var pwdMd5 = md5Hex(password).toLowerCase();
+
+        function saveAndFinish(res) {
+            var sess = String(res.sessionId || '').trim();
+            var dom = String(res.apiDomain || 'api.hik-connect.com').trim();
+            runtimeState.hikConnectSessionId = sess;
+            runtimeState.hikConnectApiDomain = dom;
+            setPref(KEYS.CLOUD_HC_SESSION, sess);
+            setPref(KEYS.CLOUD_HC_DOMAIN, dom);
+            saveHikConnectDevicesToPrefs({
+                devices: res.devices || [],
+                cameras: res.cameras || []
+            });
+            cb({
+                ok: true,
+                sessionId: sess,
+                apiDomain: dom,
+                devices: res.devices || [],
+                cameras: res.cameras || []
+            });
+        }
+
+        function tryBridgeHikConnectLogin(directErr) {
+            if (!shouldUseBridge()) {
+                cb({
+                    ok: false,
+                    error: directErr || 'Браузер ТВ заблокировал прямой запрос к api.hik-connect.com (CORS). Подключите ПК Vektor NVR или используйте режим «Hik-Connect DDNS».'
+                });
+                return;
+            }
+            httpJson('POST', getBridgeUrl() + '/api/lampa/cloud/hikconnect/login', {
+                server: serverKey,
+                account: account,
+                passwordMd5: pwdMd5
+            }, 12000, function (res) {
+                if (res && res.ok) {
+                    saveAndFinish(res);
+                } else {
+                    cb({ ok: false, error: (res && res.error) ? res.error : (directErr || 'Ошибка входа Hik-Connect') });
+                }
+            }, function (err) {
+                cb({ ok: false, error: directErr || ('Ошибка входа Hik-Connect: ' + err) });
+            });
+        }
+
+        // If Vektor NVR PC bridge is online, use it directly first (bypasses Smart TV browser CORS completely!)
+        if (shouldUseBridge()) {
+            tryBridgeHikConnectLogin('');
+            return;
+        }
+
+        // Direct TV XHR login to Hik-Connect Cloud API (for Android TV / Tizen / WebOS builds allowing cross-origin)
+        var featureCode = md5Hex('vektor-lampa-' + account.toLowerCase()).toLowerCase();
+        var startBase = resolveHikConnectClientBase(serverKey);
+
+        function sendDirectLogin(baseUrl, canRedirect) {
+            var xhr = new XMLHttpRequest();
+            var done = false;
+            xhr.open('POST', baseUrl + '/v3/users/login/v2', true);
+            xhr.timeout = 10000;
+            try {
+                xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
+                xhr.setRequestHeader('clientType', '55');
+                xhr.setRequestHeader('featureCode', featureCode);
+                xhr.setRequestHeader('customno', '1000002');
+                xhr.setRequestHeader('appChannel', 'hikvision');
+                xhr.setRequestHeader('lang', 'ru-RU');
+                xhr.setRequestHeader('clientVersion', '4.14.1.0407');
+            } catch (eh) {}
+            xhr.onreadystatechange = function () {
+                if (xhr.readyState !== 4 || done) return;
+                done = true;
+                if (xhr.status === 0) {
+                    tryBridgeHikConnectLogin('');
+                    return;
+                }
+                var data = null;
+                try { data = JSON.parse(xhr.responseText || '{}'); } catch (ep) { data = null; }
+                if (!data) {
+                    cb({ ok: false, error: 'Некорректный ответ Hik-Connect (HTTP ' + xhr.status + ')' });
+                    return;
+                }
+                var meta = data.meta || {};
+                var code = String(meta.code !== undefined ? meta.code : (data.code || xhr.status));
+                if (code !== '200') {
+                    var redir = data.loginArea && data.loginArea.apiDomain ? String(data.loginArea.apiDomain).trim() : '';
+                    if (canRedirect && redir && /^[a-z0-9.-]+\.(hik-connect|ezvizlife|ezviz)\.com$/i.test(redir)) {
+                        sendDirectLogin('https://' + redir, false);
+                        return;
+                    }
+                    cb({ ok: false, error: meta.message ? ('Hik-Connect (' + code + '): ' + meta.message) : ('Ошибка входа Hik-Connect (код ' + code + ')') });
+                    return;
+                }
+                var sessId = data.loginSession && data.loginSession.sessionId ? String(data.loginSession.sessionId).trim() : '';
+                var apiDom = (data.loginArea && data.loginArea.apiDomain)
+                    ? String(data.loginArea.apiDomain).trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '')
+                    : baseUrl.replace(/^https?:\/\//i, '');
+                if (!sessId) {
+                    cb({ ok: false, error: 'Hik-Connect не вернул sessionId (возможно требуется 2FA в мобильном приложении)' });
+                    return;
+                }
+                fetchDirectHikConnectPageList(apiDom, sessId, featureCode, function (listRes) {
+                    saveAndFinish({
+                        sessionId: sessId,
+                        apiDomain: apiDom,
+                        devices: (listRes && listRes.devices) || [],
+                        cameras: (listRes && listRes.cameras) || []
+                    });
+                });
+            };
+            xhr.ontimeout = function () { if (!done) { done = true; tryBridgeHikConnectLogin('Таймаут ответа Hik-Connect'); } };
+            xhr.onerror = function () { if (!done) { done = true; tryBridgeHikConnectLogin(''); } };
+            try {
+                xhr.send(
+                    'account=' + encodeURIComponent(account) +
+                    '&password=' + encodeURIComponent(pwdMd5) +
+                    '&featureCode=' + encodeURIComponent(featureCode) +
+                    '&cuName=VektorTV'
+                );
+            } catch (es) {
+                if (!done) { done = true; tryBridgeHikConnectLogin(''); }
+            }
+        }
+
+        sendDirectLogin(startBase, true);
+    }
+
+    function fetchDirectHikConnectPageList(apiDomain, sessionId, featureCode, cb) {
+        var xhr = new XMLHttpRequest();
+        var done = false;
+        xhr.open('GET', 'https://' + apiDomain + '/v3/userdevices/v1/resources/pagelist?groupId=-1&limit=50&offset=0&filter=CONNECTION,STATUS,HIDDNS,P2P', true);
+        xhr.timeout = 10000;
+        try {
+            xhr.setRequestHeader('sessionId', sessionId);
+            xhr.setRequestHeader('clientType', '55');
+            xhr.setRequestHeader('featureCode', featureCode);
+            xhr.setRequestHeader('customno', '1000002');
+            xhr.setRequestHeader('appChannel', 'hikvision');
+        } catch (e) {}
+        xhr.onreadystatechange = function () {
+            if (xhr.readyState !== 4 || done) return;
+            done = true;
+            var json = {};
+            try { json = JSON.parse(xhr.responseText || '{}'); } catch (ep) { json = {}; }
+            var rawDevs = Object.prototype.toString.call(json.deviceInfos) === '[object Array]' ? json.deviceInfos : [];
+            var rawCams = Object.prototype.toString.call(json.cameraInfos) === '[object Array]' ? json.cameraInfos : [];
+            var connMap = (json.CONNECTION && typeof json.CONNECTION === 'object') ? json.CONNECTION : {};
+            var ddnsMap = (json.HIDDNS && typeof json.HIDDNS === 'object') ? json.HIDDNS : {};
+            var devices = [];
+            for (var i = 0; i < rawDevs.length; i++) {
+                var d = rawDevs[i] || {};
+                var ser = String(d.deviceSerial || d.fullSerial || '').trim().toUpperCase();
+                var conn = connMap[ser] || {};
+                var ddns = ddnsMap[ser] || {};
+                devices.push({
+                    deviceSerial: ser,
+                    name: String(d.name || d.deviceName || ser || 'Hikvision DVR').trim(),
+                    model: String(d.deviceType || d.model || 'Hikvision').trim(),
+                    status: Number(d.status) === 1 ? 'online' : 'offline',
+                    localIp: String(conn.localIp || d.localIp || '').trim(),
+                    localHttpPort: parseInt(conn.localHttpPort || d.localHttpPort || '80', 10) || 80,
+                    localRtspPort: parseInt(conn.localRtspPort || d.localRtspPort || '554', 10) || 554,
+                    netIp: String(conn.netIp || ddns.domainIp || d.netIp || '').trim(),
+                    netHttpPort: parseInt(ddns.httpPort || conn.netHttpPort || '0', 10) || 0,
+                    netRtspPort: parseInt(ddns.rtspPort || conn.netRtspPort || '0', 10) || 0,
+                    ddnsDomain: String(ddns.domain || d.ddnsDomain || '').trim(),
+                    isEncrypted: Number(d.isEncrypt) === 1
+                });
+            }
+            var cameras = [];
+            for (var j = 0; j < rawCams.length; j++) {
+                var c = rawCams[j];
+                if (!c || c.isShown === 0) continue;
+                cameras.push({
+                    deviceSerial: String(c.deviceSerial || '').trim().toUpperCase(),
+                    channelNo: Math.max(1, parseInt(c.cameraNo || '1', 10) || 1),
+                    name: String(c.cameraName || ('Канал ' + (c.cameraNo || 1))).trim(),
+                    coverUrl: (typeof c.cameraCover === 'string' && isSafeHttpUrl(c.cameraCover)) ? c.cameraCover : ''
+                });
+            }
+            cb({ devices: devices, cameras: cameras });
+        };
+        xhr.ontimeout = function () { if (!done) { done = true; cb({ devices: [], cameras: [] }); } };
+        xhr.onerror = function () { if (!done) { done = true; cb({ devices: [], cameras: [] }); } };
+        try { xhr.send(); } catch (es) { if (!done) { done = true; cb({ devices: [], cameras: [] }); } }
+    }
+
+    function fetchHikConnectCloudSnapshot(cam, cb) {
+        var sessId = runtimeState.hikConnectSessionId || String(getPref(KEYS.CLOUD_HC_SESSION, '') || '').trim();
+        var apiDom = runtimeState.hikConnectApiDomain || String(getPref(KEYS.CLOUD_HC_DOMAIN, 'api.hik-connect.com') || 'api.hik-connect.com').trim();
+        var serial = String(cam.cloudSerial || '').trim().toUpperCase();
+        var chNo = cam.channelNumber || 1;
+        if (!sessId || !serial) {
+            if (cam.cloudCoverUrl && isSafeHttpUrl(cam.cloudCoverUrl)) {
+                cb({ ok: true, url: cam.cloudCoverUrl, isBlob: false, mode: 'Hik-Connect Cover' });
+            } else {
+                cb({ ok: false, error: 'Выполните вход в облако Hik-Connect в настройках' });
+            }
+            return;
+        }
+        if (shouldUseBridge()) {
+            httpJson('POST', getBridgeUrl() + '/api/lampa/cloud/hikconnect/snapshot', {
+                apiDomain: apiDom,
+                sessionId: sessId,
+                deviceSerial: serial,
+                channelNo: chNo
+            }, 9000, function (res) {
+                if (res && res.ok && isSafeHttpUrl(res.picUrl)) {
+                    cb({ ok: true, url: res.picUrl, isBlob: false, mode: 'Hik-Connect Cloud' });
+                } else if (cam.cloudCoverUrl && isSafeHttpUrl(cam.cloudCoverUrl)) {
+                    cb({ ok: true, url: cam.cloudCoverUrl, isBlob: false, mode: 'Hik-Connect Cover' });
+                } else {
+                    cb({ ok: false, error: (res && res.error) ? res.error : 'Нет снимка из облака Hik-Connect' });
+                }
+            }, function () {
+                if (cam.cloudCoverUrl && isSafeHttpUrl(cam.cloudCoverUrl)) {
+                    cb({ ok: true, url: cam.cloudCoverUrl, isBlob: false, mode: 'Hik-Connect Cover' });
+                } else {
+                    cb({ ok: false, error: 'Ошибка запроса снимка Hik-Connect' });
+                }
+            });
+            return;
+        }
+        if (cam.cloudCoverUrl && isSafeHttpUrl(cam.cloudCoverUrl)) {
+            cb({ ok: true, url: cam.cloudCoverUrl, isBlob: false, mode: 'Hik-Connect Cover' });
+        } else {
+            cb({ ok: false, error: 'Для живого снимка Hik-Connect подключите ПК-шлюз или DDNS' });
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Unified Camera List (Local TV Devices + Cloud Devices + Vektor NVR)
     // -------------------------------------------------------------------------
 
@@ -1905,39 +2580,129 @@
         var result = [];
         var seenKey = {};
 
-        // 1) Direct Hikvision / EZVIZ Cloud configured in Lampa Settings or Quick Cloud Modal (NO PC required)
+        // 1) Hik-Connect Cloud / DDNS / EZVIZ configured in Cloud Modal or Settings
         var cloudCfg = getCloudConfigFromPrefs();
-        if (cloudCfg.enabled && cloudCfg.cloudSerial && cloudCfg.cloudSerial.length >= 5) {
-            for (var pCh = 1; pCh <= cloudCfg.channelCount; pCh++) {
-                var pKey = 'cloud:' + cloudCfg.cloudSerial + ':' + pCh;
-                if (seenKey[pKey]) continue;
-                seenKey[pKey] = true;
-                result.push({
-                    key: pKey,
-                    source: 'cloud',
-                    deviceId: 'cloud-prefs',
-                    cameraId: null,
-                    name: cloudCfg.name + ' · Канал ' + pad2(pCh),
-                    deviceName: cloudCfg.name,
-                    deviceKind: 'cloud',
-                    ip: 'cloud:' + cloudCfg.cloudSerial,
-                    httpPort: 443,
-                    rtspPort: 554,
-                    useHttps: true,
-                    isRemoteHost: true,
-                    channelNumber: pCh,
-                    username: '',
-                    password: '',
-                    cloudRegion: cloudCfg.cloudRegion,
-                    cloudSerial: cloudCfg.cloudSerial,
-                    cloudVerifyCode: cloudCfg.cloudVerifyCode,
-                    cloudAppKey: cloudCfg.cloudAppKey,
-                    cloudAppSecret: cloudCfg.cloudAppSecret,
-                    cloudAccessToken: cloudCfg.cloudAccessToken,
-                    model: 'Облако Hikvision / EZVIZ',
-                    resolution: 'HLS Cloud',
-                    status: 'online'
-                });
+        if (cloudCfg.enabled) {
+            if (cloudCfg.authMode === 'hikconnect') {
+                var hcData = getHikConnectDevicesFromPrefs();
+                var devBySerial = {};
+                for (var hd = 0; hd < hcData.devices.length; hd++) {
+                    var dObj = hcData.devices[hd];
+                    if (dObj && dObj.deviceSerial) devBySerial[dObj.deviceSerial] = dObj;
+                }
+                for (var hc = 0; hc < hcData.cameras.length; hc++) {
+                    var cObj = hcData.cameras[hc];
+                    if (!cObj || !cObj.deviceSerial) continue;
+                    var parentDev = devBySerial[cObj.deviceSerial] || {};
+                    var hCh = cObj.channelNo || 1;
+                    var hcKey = 'hc:' + cObj.deviceSerial + ':' + hCh;
+                    if (seenKey[hcKey]) continue;
+                    seenKey[hcKey] = true;
+
+                    // Prefer direct LAN IP or Hik-Connect DDNS when available so live video works smoothly!
+                    var directHost = '';
+                    var directHttp = 80;
+                    var directRtsp = 554;
+                    if (parentDev.localIp && isValidPrivateIp(parentDev.localIp)) {
+                        directHost = parentDev.localIp;
+                        directHttp = parentDev.localHttpPort || 80;
+                        directRtsp = parentDev.localRtspPort || 554;
+                    } else if (parentDev.ddnsDomain && isValidHostOrIp(parentDev.ddnsDomain)) {
+                        directHost = parentDev.ddnsDomain;
+                        directHttp = parentDev.netHttpPort || 80;
+                        directRtsp = parentDev.netRtspPort || 554;
+                    } else if (parentDev.netIp && parentDev.netHttpPort > 0 && isValidHostOrIp(parentDev.netIp)) {
+                        directHost = parentDev.netIp;
+                        directHttp = parentDev.netHttpPort;
+                        directRtsp = parentDev.netRtspPort || 554;
+                    }
+
+                    var hasDirectVideo = Boolean(directHost);
+                    result.push({
+                        key: hcKey,
+                        source: 'cloud',
+                        deviceId: 'cloud-prefs',
+                        cameraId: null,
+                        name: cObj.name || ((parentDev.name || 'Hik-Connect') + ' · Канал ' + pad2(hCh)),
+                        deviceName: parentDev.name || 'Hik-Connect',
+                        deviceKind: hasDirectVideo ? 'dvr' : 'cloud',
+                        cloudKind: 'hikconnect',
+                        isHikConnectCloud: true,
+                        ip: hasDirectVideo ? directHost : ('cloud:' + cObj.deviceSerial),
+                        httpPort: directHttp,
+                        rtspPort: directRtsp,
+                        useHttps: false,
+                        isRemoteHost: hasDirectVideo ? !isValidPrivateIp(directHost) : true,
+                        channelNumber: hCh,
+                        username: 'admin',
+                        password: cloudCfg.cloudVerifyCode || cloudCfg.cloudPassword || '',
+                        cloudSerial: cObj.deviceSerial,
+                        cloudCoverUrl: cObj.coverUrl || '',
+                        cloudVerifyCode: cloudCfg.cloudVerifyCode || '',
+                        model: (parentDev.model || 'Hik-Connect') + (hasDirectVideo ? ' (Hik-Connect)' : ' (Облако)'),
+                        resolution: hasDirectVideo ? 'HD' : 'Hik-Connect Cloud',
+                        status: parentDev.status || 'online'
+                    });
+                }
+            } else if (cloudCfg.authMode === 'ddns' && isValidHostOrIp(cloudCfg.ddnsHost)) {
+                for (var dCh = 1; dCh <= cloudCfg.channelCount; dCh++) {
+                    var dKey = cloudCfg.ddnsHost + ':' + dCh;
+                    if (seenKey[dKey]) continue;
+                    seenKey[dKey] = true;
+                    result.push({
+                        key: 'ddns:' + cloudCfg.ddnsHost + ':' + dCh,
+                        source: 'local',
+                        deviceId: 'cloud-prefs',
+                        cameraId: null,
+                        name: (cloudCfg.name || 'Hik-Connect DDNS') + ' · Канал ' + pad2(dCh),
+                        deviceName: cloudCfg.name || 'Hik-Connect DDNS',
+                        deviceKind: 'dvr',
+                        ip: cloudCfg.ddnsHost,
+                        httpPort: cloudCfg.ddnsPort || (cloudCfg.ddnsHttps ? 443 : 80),
+                        rtspPort: cloudCfg.ddnsRtsp || 554,
+                        useHttps: Boolean(cloudCfg.ddnsHttps),
+                        isRemoteHost: !isValidPrivateIp(cloudCfg.ddnsHost),
+                        channelNumber: dCh,
+                        username: cloudCfg.cloudAccount || 'admin',
+                        password: cloudCfg.cloudPassword || '',
+                        model: 'Hik-Connect DDNS',
+                        resolution: 'HD',
+                        status: 'online'
+                    });
+                }
+            } else if (cloudCfg.cloudSerial && cloudCfg.cloudSerial.length >= 5) {
+                for (var pCh = 1; pCh <= cloudCfg.channelCount; pCh++) {
+                    var pKey = 'cloud:' + cloudCfg.cloudSerial + ':' + pCh;
+                    if (seenKey[pKey]) continue;
+                    seenKey[pKey] = true;
+                    result.push({
+                        key: pKey,
+                        source: 'cloud',
+                        deviceId: 'cloud-prefs',
+                        cameraId: null,
+                        name: cloudCfg.name + ' · Канал ' + pad2(pCh),
+                        deviceName: cloudCfg.name,
+                        deviceKind: 'cloud',
+                        cloudKind: 'ezviz',
+                        ip: 'cloud:' + cloudCfg.cloudSerial,
+                        httpPort: 443,
+                        rtspPort: 554,
+                        useHttps: true,
+                        isRemoteHost: true,
+                        channelNumber: pCh,
+                        username: '',
+                        password: '',
+                        cloudRegion: cloudCfg.cloudRegion,
+                        cloudSerial: cloudCfg.cloudSerial,
+                        cloudVerifyCode: cloudCfg.cloudVerifyCode,
+                        cloudAppKey: cloudCfg.cloudAppKey,
+                        cloudAppSecret: cloudCfg.cloudAppSecret,
+                        cloudAccessToken: cloudCfg.cloudAccessToken,
+                        model: 'Облако EZVIZ Open Platform',
+                        resolution: 'HLS Cloud',
+                        status: 'online'
+                    });
+                }
             }
         }
 
@@ -1963,6 +2728,7 @@
                         name: cTitle,
                         deviceName: d.name || 'Облако Hikvision',
                         deviceKind: 'cloud',
+                        cloudKind: 'ezviz',
                         ip: String(d.cloudSerial).toUpperCase(),
                         httpPort: 443,
                         rtspPort: 554,
@@ -2112,6 +2878,29 @@
         });
     }
 
+    function getMjpegUrlForCamera(cam, quality, fullHd, cb) {
+        if (!shouldUseBridge() || !runtimeState.bridgeFfmpeg || cam.deviceKind === 'cloud') {
+            cb(null);
+            return;
+        }
+        ensureDeviceToken(cam, function (tok) {
+            if (!tok) {
+                cb(null);
+                return;
+            }
+            var q = quality === 'sub' ? 'sub' : 'main';
+            var fullParam = fullHd ? '&full=1' : '';
+            var base = getBridgeUrl();
+            var bKey = getBridgeKey();
+            var keySuffix = bKey ? ('&key=' + encodeURIComponent(bKey)) : '';
+            if (tok.indexOf('cam:') === 0) {
+                cb(base + '/api/lampa/mjpeg/camera/' + encodeURIComponent(tok.slice(4)) + '?quality=' + q + fullParam + keySuffix + '&t=' + Date.now());
+            } else {
+                cb(base + '/api/lampa/mjpeg/token/' + encodeURIComponent(tok) + '/' + (cam.channelNumber || 1) + '?quality=' + q + fullParam + keySuffix + '&t=' + Date.now());
+            }
+        });
+    }
+
     // -------------------------------------------------------------------------
     // Playback Launcher (Live & Hikvision Archive -> Lampa.Player)
     // -------------------------------------------------------------------------
@@ -2160,7 +2949,11 @@
         });
     }
 
-    function playCloudCamera(cam) {
+    function playCloudCamera(cam, allCameras) {
+        if (cam && cam.cloudKind === 'hikconnect') {
+            openDirectLiveViewer(cam, allCameras);
+            return;
+        }
         var prefQuality = getDefaultQuality();
         notify('Подключение к облаку Hikvision / EZVIZ (' + cam.name + ')...');
         resolveCloudCameraLiveUrl(cam, prefQuality, function (primaryRes) {
@@ -2186,7 +2979,7 @@
 
     function playLiveCamera(cam, allCameras, forceMode) {
         if (cam && cam.deviceKind === 'cloud') {
-            playCloudCamera(cam);
+            playCloudCamera(cam, allCameras);
             return;
         }
 
@@ -2704,13 +3497,18 @@
         var existing = document.getElementById('vektor-cctv-styles');
         if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
         var css = '' +
-            '.vk-tv-root { padding: 0.8em 3.5em 5em 3.5em; box-sizing: border-box; width: 100%; color: #E2E8F0; font-variant-numeric: tabular-nums; }' +
-            '.vk-tv-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 1em; padding: 1.1em 0 1.2em; border-bottom: 1px solid #1F2A3C; margin-bottom: 1.4em; }' +
+            /* Prevent Lampa .head / .menu / .navigation-bar from overlapping Fullscreen Multi-Screen and Live Viewer */
+            'body.vk-tv-fullscreen .head, body.vk-tv-fullscreen .menu, body.vk-tv-fullscreen .navigation-bar { display: none !important; visibility: hidden !important; opacity: 0 !important; pointer-events: none !important; }' +
+            'body.vk-tv-fullscreen .wrap, body.vk-tv-fullscreen .wrap__content, body.vk-tv-fullscreen .activity, body.vk-tv-fullscreen .activity__body { padding: 0 !important; margin: 0 !important; left: 0 !important; top: 0 !important; width: 100% !important; height: 100% !important; max-width: none !important; }' +
+
+            /* Opaque dark control-room backdrop so Lampa posters/background never bleed behind CCTV text */
+            '.vk-tv-root { position: relative; z-index: 2; min-height: 100vh; background: #080B10; padding: 1.8em 3.2em 5.5em 3.2em; box-sizing: border-box; width: 100%; color: #E2E8F0; font-variant-numeric: tabular-nums; }' +
+            '.vk-tv-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 1em; padding: 1em 1.25em; background: #0F141D; border: 1px solid #1F2A3C; border-radius: 0.6em; margin-bottom: 1.3em; }' +
             '.vk-tv-title-group { display: flex; flex-direction: column; gap: 0.25em; }' +
-            '.vk-tv-title { font-size: 1.75em; font-weight: 700; color: #FFFFFF; letter-spacing: -0.01em; }' +
-            '.vk-tv-subtitle { font-size: 0.92em; color: #8B9BB4; }' +
-            '.vk-tv-toolbar { display: flex; flex-wrap: wrap; gap: 0.65em; align-items: center; }' +
-            '.vk-tv-btn { display: inline-flex; align-items: center; gap: 0.55em; padding: 0.68em 1.15em; background: #151C28; border: 1px solid #263449; border-radius: 0.45em; color: #E2E8F0; font-size: 0.95em; font-weight: 600; cursor: pointer; transition: transform 0.14s ease, background 0.14s ease, border-color 0.14s ease; white-space: nowrap; }' +
+            '.vk-tv-title { font-size: 1.65em; font-weight: 700; color: #FFFFFF; letter-spacing: -0.01em; }' +
+            '.vk-tv-subtitle { font-size: 0.9em; color: #8B9BB4; }' +
+            '.vk-tv-toolbar { display: flex; flex-wrap: wrap; gap: 0.6em; align-items: center; }' +
+            '.vk-tv-btn { display: inline-flex; align-items: center; gap: 0.55em; padding: 0.65em 1.1em; background: #151C28; border: 1px solid #263449; border-radius: 0.45em; color: #E2E8F0; font-size: 0.94em; font-weight: 600; cursor: pointer; transition: transform 0.14s ease, background 0.14s ease, border-color 0.14s ease; white-space: nowrap; }' +
             '.vk-tv-btn.vk-primary { background: #2563EB; border-color: #3B82F6; color: #FFFFFF; }' +
             '.vk-tv-btn.vk-active { background: #1E3A8A; border-color: #60A5FA; color: #FFFFFF; }' +
             '.vk-tv-btn.vk-danger { background: #2A1215; border-color: #7F1D1D; color: #FCA5A5; }' +
@@ -2726,7 +3524,8 @@
             '.vk-tv-thumb { position: relative; width: 100%; padding-top: 56.25%; height: 0; background: #080B10; overflow: hidden; }' +
             '.vk-tv-thumb img { position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: fill; display: block; }' +
             '.vk-tv-thumb-placeholder { position: absolute; top: 0; right: 0; bottom: 0; left: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0.4em; color: #64748B; font-size: 0.9em; padding: 0.6em; text-align: center; z-index: 1; box-sizing: border-box; }' +
-            '.vk-tv-thumb-osd { position: absolute; left: 0; right: 0; bottom: 0; padding: 1.4em 0.8em 0.55em; background: linear-gradient(to top, rgba(8,11,16,0.92), rgba(8,11,16,0)); display: flex; justify-content: space-between; align-items: flex-end; font-size: 0.85em; color: #CBD5E1; z-index: 3; pointer-events: none; box-sizing: border-box; }' +
+            '.vk-tv-thumb-osd { position: absolute; left: 0; right: 0; bottom: 0; padding: 1.4em 0.8em 0.55em; background: linear-gradient(to top, rgba(8,11,16,0.92), rgba(8,11,16,0)); display: flex; justify-content: space-between; align-items: flex-end; font-size: 0.82em; color: #CBD5E1; z-index: 3; pointer-events: none; box-sizing: border-box; }' +
+            '.vk-tv-thumb-live { position: absolute; top: 0.45em; left: 0.55em; padding: 0.16em 0.48em; background: rgba(5,8,13,0.78); border: 1px solid rgba(74,222,128,0.35); border-radius: 0.3em; font-size: 0.72em; font-weight: 700; color: #4ADE80; z-index: 4; pointer-events: none; }' +
             '.vk-tv-card-body { padding: 0.8em 0.95em; display: flex; flex-direction: column; gap: 0.25em; box-sizing: border-box; }' +
             '.vk-tv-card-title { font-size: 1.05em; font-weight: 600; color: #FFFFFF; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }' +
             '.vk-tv-card-meta { font-size: 0.84em; color: #8B9BB4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }' +
@@ -2761,7 +3560,7 @@
             '.vk-tv-scrollbar-thumb { position: absolute; left: 0; right: 0; top: 0; height: 24%; background: #3B82F6; border-radius: 4px; transition: top 0.16s ease, height 0.16s ease; }' +
 
             /* Dedicated non-overlapping Full-Viewport Multi-Screen Wall (WebOS 4 / Tizen 4 / Android TV safe) */
-            '.vk-multi-wall { position: fixed; top: 0; right: 0; bottom: 0; left: 0; background: #05080D; z-index: 90; display: flex; flex-direction: column; padding: 0.7em 1.8em 0.85em 1.8em; box-sizing: border-box; color: #E2E8F0; overflow: hidden; }' +
+            '.vk-multi-wall { position: fixed; top: 0; right: 0; bottom: 0; left: 0; background: #05080D; z-index: 50; display: flex; flex-direction: column; padding: 0.7em 1.8em 0.85em 1.8em; box-sizing: border-box; color: #E2E8F0; overflow: hidden; }' +
             '.vk-multi-top { display: flex; flex-wrap: nowrap; align-items: center; justify-content: space-between; gap: 0.8em; padding-bottom: 0.55em; flex-shrink: 0; }' +
             '.vk-multi-title-wrap { min-width: 0; overflow: hidden; }' +
             '.vk-multi-title { font-size: 1.25em; font-weight: 700; color: #FFFFFF; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }' +
@@ -2783,7 +3582,7 @@
             '.vk-multi-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 0.45em; padding-top: 0.6em; flex-shrink: 0; }' +
             '.vk-multi-bar .vk-tv-btn { padding: 0.48em 0.9em; font-size: 0.86em; }' +
 
-            '.vk-live-wrap { position: fixed; top: 0; right: 0; bottom: 0; left: 0; background: #000000; z-index: 95; display: flex; flex-direction: column; padding: 1.1em 2.8em 1.3em 2.8em; box-sizing: border-box; color: #E2E8F0; }' +
+            '.vk-live-wrap { position: fixed; top: 0; right: 0; bottom: 0; left: 0; background: #000000; z-index: 55; display: flex; flex-direction: column; padding: 1.1em 2.8em 1.3em 2.8em; box-sizing: border-box; color: #E2E8F0; }' +
             '.vk-live-top { display: flex; align-items: center; justify-content: space-between; gap: 1em; padding-bottom: 0.7em; }' +
             '.vk-live-title { font-size: 1.38em; font-weight: 700; color: #FFFFFF; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }' +
             '.vk-live-meta { font-size: 0.88em; color: #94A3B8; font-variant-numeric: tabular-nums; white-space: nowrap; }' +
@@ -2881,12 +3680,18 @@
             });
         }
 
-        function renderModal() {
-            var wrap = $('<div class="vk-tv-list" style="padding:0.4em 0;"></div>');
+        var modalOpen = false;
+        var wrap = $('<div class="vk-tv-list" style="padding:0.4em 0;"></div>');
 
-            function addField(label, valueText, onClick, subText) {
+        function populateModal(restoreFocusIdx) {
+            wrap.empty();
+            var rowCount = 0;
+
+            function addField(label, valueText, onClick, subText, rowStyle) {
+                var myIdx = rowCount;
+                rowCount += 1;
                 var row = $(
-                    '<div class="vk-tv-row selector">' +
+                    '<div class="vk-tv-row selector"' + (rowStyle ? (' style="' + rowStyle + '"') : '') + '>' +
                         '<div class="vk-tv-row-main">' +
                             '<div class="vk-tv-row-title">' + escHtml(label) + '</div>' +
                             (subText ? '<div class="vk-tv-row-sub">' + escHtml(subText) + '</div>' : '') +
@@ -2894,17 +3699,23 @@
                         '<div class="vk-tv-row-right">' + escHtml(valueText) + '</div>' +
                     '</div>'
                 );
-                row.on('hover:enter', onClick);
+                var rightNode = row.find('.vk-tv-row-right')[0];
+                var subNode = row.find('.vk-tv-row-sub')[0] || null;
+                var titleNode = row.find('.vk-tv-row-title')[0] || null;
+                row.on('hover:enter', function () {
+                    onClick(row, rightNode, subNode, myIdx, titleNode);
+                });
                 wrap.append(row);
+                return row;
             }
 
             var kindLabel = dev.deviceKind === 'cloud'
-                ? 'Облако Hikvision / EZVIZ (другая сеть)'
+                ? 'Облако EZVIZ Open Platform'
                 : (dev.deviceKind === 'camera'
                     ? 'Отдельная IP-камера (IP или DDNS)'
                     : 'Видеорегистратор Hikvision (IP или DDNS)');
 
-            addField('Тип подключения', kindLabel, function () {
+            addField('Тип подключения', kindLabel, function (_r, _right, _sub, myIdx) {
                 if (dev.deviceKind === 'dvr') {
                     dev.deviceKind = 'camera';
                     dev.channelCount = 1;
@@ -2919,79 +3730,82 @@
                     if (dev.name === 'Облако Hikvision') dev.name = 'Hikvision DVR';
                     dev.model = 'Hikvision DVR/NVR';
                 }
-                Lampa.Modal.close();
-                renderModal();
+                populateModal(myIdx);
             });
 
-            addField('Название', dev.name, function () {
+            addField('Название', dev.name, function (_r, _right, _sub, myIdx) {
+                modalOpen = false;
                 openModalInput({ title: 'Название устройства', value: dev.name, free: true, nosave: true }, function (v) {
                     if (v && String(v).trim()) dev.name = String(v).trim();
-                }, renderModal);
+                }, function () { openOrRefresh(myIdx); });
             });
 
             if (dev.deviceKind === 'cloud') {
-                var regionOrder = ['eu', 'global', 'sg', 'us', 'ru', 'cn'];
-                addField('Регион облака', getCloudRegionLabel(dev.cloudRegion), function () {
+                var regionOrder = ['sg', 'eu', 'ru', 'global', 'us', 'cn'];
+                addField('Регион облака', getCloudRegionLabel(dev.cloudRegion), function (_r, rightNode) {
                     var idx = regionOrder.indexOf(dev.cloudRegion);
                     dev.cloudRegion = regionOrder[(idx + 1) % regionOrder.length];
-                    Lampa.Modal.close();
-                    renderModal();
-                }, 'Должен совпадать с регионом вашего аккаунта Hik-Connect / EZVIZ');
+                    if (rightNode) rightNode.textContent = getCloudRegionLabel(dev.cloudRegion);
+                }, 'Должен совпадать с регионом вашего аккаунта');
 
-                addField('Серийный номер (Serial)', dev.cloudSerial || 'Не указан', function () {
+                addField('Серийный номер (Serial)', dev.cloudSerial || 'Не указан', function (_r, _right, _sub, myIdx) {
+                    modalOpen = false;
                     openModalInput({ title: 'Серийный номер DVR (9 символов, напр. C12345678)', value: dev.cloudSerial, free: true, nosave: true }, function (v) {
                         if (v !== undefined && v !== null) dev.cloudSerial = String(v).trim().toUpperCase();
-                    }, renderModal);
+                    }, function () { openOrRefresh(myIdx); });
                 });
 
-                addField('Код подтверждения (Verification Code)', dev.cloudVerifyCode ? '•••••• (задан)' : 'Не задан', function () {
+                addField('Код подтверждения (Verification Code)', dev.cloudVerifyCode ? '•••••• (задан)' : 'Не задан', function (_r, _right, _sub, myIdx) {
+                    modalOpen = false;
                     openModalInput({ title: '6-значный код шифрования потока с наклейки DVR', value: dev.cloudVerifyCode, free: true, nosave: true }, function (v) {
                         if (v !== undefined && v !== null) dev.cloudVerifyCode = String(v).trim();
-                    }, renderModal);
+                    }, function () { openOrRefresh(myIdx); });
                 }, 'Нужен если на регистраторе включено шифрование потока');
 
-                addField('AppKey (EZVIZ Open Platform)', dev.cloudAppKey ? (String(dev.cloudAppKey).slice(0, 6) + '…') : 'Не задан', function () {
+                addField('AppKey (EZVIZ Open Platform)', dev.cloudAppKey ? (String(dev.cloudAppKey).slice(0, 6) + '…') : 'Не задан', function (_r, _right, _sub, myIdx) {
+                    modalOpen = false;
                     openModalInput({ title: 'AppKey из кабинета EZVIZ Open Platform', value: dev.cloudAppKey, free: true, nosave: true }, function (v) {
                         if (v !== undefined && v !== null) dev.cloudAppKey = String(v).trim();
-                    }, renderModal);
+                    }, function () { openOrRefresh(myIdx); });
                 });
 
-                addField('AppSecret (EZVIZ Open Platform)', dev.cloudAppSecret ? '•••••• (задан)' : 'Не задан', function () {
+                addField('AppSecret (EZVIZ Open Platform)', dev.cloudAppSecret ? '•••••• (задан)' : 'Не задан', function (_r, _right, _sub, myIdx) {
+                    modalOpen = false;
                     openModalInput({ title: 'AppSecret из кабинета EZVIZ Open Platform', value: dev.cloudAppSecret, free: true, nosave: true }, function (v) {
                         if (v !== undefined && v !== null) dev.cloudAppSecret = String(v).trim();
-                    }, renderModal);
+                    }, function () { openOrRefresh(myIdx); });
                 });
 
-                addField('Access Token (вместо AppKey/Secret)', dev.cloudAccessToken ? '•••••• (задан)' : 'Авто по AppKey', function () {
+                addField('Access Token (вместо AppKey/Secret)', dev.cloudAccessToken ? '•••••• (задан)' : 'Авто по AppKey', function (_r, _right, _sub, myIdx) {
+                    modalOpen = false;
                     openModalInput({ title: 'Готовый Access Token (опционально)', value: dev.cloudAccessToken, free: true, nosave: true }, function (v) {
                         if (v !== undefined && v !== null) dev.cloudAccessToken = String(v).trim();
-                    }, renderModal);
+                    }, function () { openOrRefresh(myIdx); });
                 });
 
-                addField('Количество каналов', String(dev.channelCount) + ' кан.', function () {
+                addField('Количество каналов', String(dev.channelCount) + ' кан.', function (_r, rightNode) {
                     var choices = [4, 8, 16, 32, 1, 2];
                     var idx = choices.indexOf(dev.channelCount);
                     dev.channelCount = choices[(idx + 1) % choices.length];
-                    Lampa.Modal.close();
-                    renderModal();
+                    if (rightNode) rightNode.textContent = String(dev.channelCount) + ' кан.';
                 });
 
-                addField('Справка: где взять код и ключи облака', 'Открыть', function () {
+                addField('Справка по облаку', 'Открыть', function () {
+                    modalOpen = false;
                     Lampa.Modal.close();
                     openCloudHelpModal();
                 });
 
-                var testCloudBtn = $('<div class="vk-tv-row selector"><div class="vk-tv-row-main"><div class="vk-tv-row-title">Проверить облако (получить HLS для канала 1)</div><div class="vk-tv-row-sub">Проверка серийного номера, кода шифрования и ключей API</div></div><div class="vk-tv-row-right">Тест</div></div>');
-                testCloudBtn.on('hover:enter', function () {
+                addField('Проверить облако (получить HLS для канала 1)', 'Тест', function (_r, rightNode) {
                     if (!dev.cloudSerial || dev.cloudSerial.length < 5) {
                         notify('Введите серийный номер регистратора (9 символов)');
                         return;
                     }
                     if (!dev.cloudAccessToken && (!dev.cloudAppKey || !dev.cloudAppSecret)) {
-                        notify('Укажите AppKey + AppSecret или готовый Access Token');
+                        notify('Для входа без AppKey откройте «Облако Hik-Connect» на главном экране');
                         return;
                     }
-                    notify('Проверка облака Hikvision (' + dev.cloudSerial + ')...');
+                    if (rightNode) rightNode.textContent = 'Тест...';
                     resolveCloudCameraLiveUrl({
                         deviceId: dev.id,
                         channelNumber: 1,
@@ -3003,90 +3817,119 @@
                         cloudAccessToken: dev.cloudAccessToken
                     }, 'main', function (res) {
                         if (res && res.ok) {
-                            notify('Облако подключено! Поток HLS готов (' + (res.via === 'bridge' ? 'через шлюз' : 'напрямую') + ')');
+                            if (rightNode) rightNode.textContent = 'Готово ✓';
+                            notify('Облако подключено! Поток HLS готов');
                         } else {
+                            if (rightNode) rightNode.textContent = 'Ошибка';
                             notify('Ошибка облака: ' + (res && res.error ? res.error : 'нет ответа'));
                         }
                     });
-                });
-                wrap.append(testCloudBtn);
+                }, 'Проверка серийного номера, кода шифрования и ключей API');
 
-                var saveCloudRow = $('<div class="vk-tv-row selector" style="background:#2563EB;border-color:#3B82F6;"><div class="vk-tv-row-main"><div class="vk-tv-row-title">Сохранить облачный DVR и открыть камеры</div></div><div class="vk-tv-row-right">Готово</div></div>');
-                saveCloudRow.on('hover:enter', function () {
+                addField('Сохранить облачный DVR и открыть камеры', 'Готово', function () {
                     if (!dev.cloudSerial || dev.cloudSerial.length < 5) {
                         notify('Введите серийный номер регистратора');
-                        return;
-                    }
-                    if (!dev.cloudAccessToken && (!dev.cloudAppKey || !dev.cloudAppSecret)) {
-                        notify('Укажите AppKey + AppSecret или Access Token');
                         return;
                     }
                     dev.ip = 'cloud:' + dev.cloudSerial;
                     dev.model = 'Hikvision Cloud (' + getCloudRegionLabel(dev.cloudRegion) + ')';
                     upsertLocalDevice(dev);
+                    modalOpen = false;
                     Lampa.Modal.close();
                     notify('Облако сохранено: ' + dev.name);
                     if (onSaved) onSaved(dev, 'saved');
-                });
-                wrap.append(saveCloudRow);
+                }, '', 'background:#2563EB;border-color:#3B82F6;');
             } else {
-                addField('IP-адрес или домен (Hik-Connect DDNS)', dev.ip, function () {
+                addField('IP-адрес или домен (Hik-Connect DDNS)', dev.ip, function (_r, _right, _sub, myIdx) {
+                    modalOpen = false;
                     openModalInput({ title: 'Локальный IP, внешний IP или домен DDNS', value: dev.ip, free: true, nosave: true }, function (v) {
                         if (v && String(v).trim()) dev.ip = String(v).trim();
-                    }, renderModal);
+                    }, function () { openOrRefresh(myIdx); });
                 }, 'Напр. 192.168.1.64 или myhome.hik-connect.com');
 
-                addField('Протокол подключения', dev.useHttps ? 'HTTPS (защищённый)' : 'HTTP (стандартный)', function () {
+                var httpPortTitleNode = null;
+                var httpPortRightNode = null;
+
+                addField('Протокол подключения', dev.useHttps ? 'HTTPS (защищённый)' : 'HTTP (стандартный)', function (_r, rightNode) {
                     dev.useHttps = !dev.useHttps;
                     if (dev.useHttps && dev.httpPort === 80) dev.httpPort = 443;
                     else if (!dev.useHttps && dev.httpPort === 443) dev.httpPort = 80;
-                    Lampa.Modal.close();
-                    renderModal();
+                    if (rightNode) rightNode.textContent = dev.useHttps ? 'HTTPS (защищённый)' : 'HTTP (стандартный)';
+                    if (httpPortTitleNode) httpPortTitleNode.textContent = (dev.useHttps ? 'HTTPS' : 'HTTP') + '-порт (ISAPI / фотопоток)';
+                    if (httpPortRightNode) httpPortRightNode.textContent = String(dev.httpPort);
                 }, 'Включите HTTPS для удалённого DDNS / проброса порта 443');
 
-                addField('Логин', dev.username, function () {
+                addField('Логин', dev.username, function (_r, _right, _sub, myIdx) {
+                    modalOpen = false;
                     openModalInput({ title: 'Логин Hikvision (обычно admin)', value: dev.username, free: true, nosave: true }, function (v) {
                         if (v !== undefined && v !== null) dev.username = String(v).trim();
-                    }, renderModal);
+                    }, function () { openOrRefresh(myIdx); });
                 });
 
-                addField('Пароль', dev.password ? '•••••• (задан)' : 'Не задан', function () {
+                addField('Пароль', dev.password ? '•••••• (задан)' : 'Не задан', function (_r, _right, _sub, myIdx) {
+                    modalOpen = false;
                     openModalInput({ title: 'Пароль устройства', value: dev.password, free: true, nosave: true }, function (v) {
                         if (v !== undefined && v !== null) dev.password = String(v);
-                    }, renderModal);
+                    }, function () { openOrRefresh(myIdx); });
                 });
 
                 if (dev.deviceKind === 'dvr') {
-                    addField('Количество каналов', String(dev.channelCount) + ' кан.', function () {
+                    addField('Количество каналов', String(dev.channelCount) + ' кан.', function (_r, rightNode) {
                         var choices = [4, 8, 16, 32, 1, 2];
                         var idx = choices.indexOf(dev.channelCount);
                         dev.channelCount = choices[(idx + 1) % choices.length];
-                        Lampa.Modal.close();
-                        renderModal();
+                        if (rightNode) rightNode.textContent = String(dev.channelCount) + ' кан.';
                     });
                 }
 
-                addField((dev.useHttps ? 'HTTPS' : 'HTTP') + '-порт (ISAPI / фотопоток)', String(dev.httpPort), function () {
+                var portRow = addField((dev.useHttps ? 'HTTPS' : 'HTTP') + '-порт (ISAPI / фотопоток)', String(dev.httpPort), function (_r, _right, _sub, myIdx) {
+                    modalOpen = false;
                     openModalInput({ title: 'Порт Hikvision (80, 8080 или 443 для HTTPS)', value: String(dev.httpPort), free: true, nosave: true }, function (v) {
                         var p = parseInt(v, 10);
                         if (p > 0 && p <= 65535) dev.httpPort = p;
-                    }, renderModal);
+                    }, function () { openOrRefresh(myIdx); });
                 });
+                httpPortTitleNode = portRow.find('.vk-tv-row-title')[0] || null;
+                httpPortRightNode = portRow.find('.vk-tv-row-right')[0] || null;
 
-                addField('RTSP-порт (для плеера RTSP)', String(dev.rtspPort), function () {
+                addField('RTSP-порт (для плеера RTSP)', String(dev.rtspPort), function (_r, _right, _sub, myIdx) {
+                    modalOpen = false;
                     openModalInput({ title: 'RTSP порт Hikvision (обычно 554)', value: String(dev.rtspPort), free: true, nosave: true }, function (v) {
                         var p = parseInt(v, 10);
                         if (p > 0 && p <= 65535) dev.rtspPort = p;
-                    }, renderModal);
+                    }, function () { openOrRefresh(myIdx); });
                 });
 
-                var probeBtn = $('<div class="vk-tv-row selector"><div class="vk-tv-row-main"><div class="vk-tv-row-title">Проверить пароль и автоопределить каналы (ISAPI)</div><div class="vk-tv-row-sub">Опросить Hikvision напрямую (HTTP Digest) или через шлюз</div></div><div class="vk-tv-row-right">Проверить</div></div>');
-                probeBtn.on('hover:enter', function () {
+                addField('Проверить пароль и автоопределить каналы (ISAPI)', 'Проверить', function (_r, rightNode, subNode, myIdx) {
                     if (!isValidHostOrIp(dev.ip)) {
                         notify('Введите корректный IP-адрес или домен (например 192.168.1.64 или home.ddns.net)');
                         return;
                     }
+                    if (rightNode) rightNode.textContent = 'Опрос...';
                     notify('Опрос Hikvision ISAPI ' + dev.ip + '...');
+                    var onInfo = function (info) {
+                        if (info && info.ok) {
+                            dev.model = info.model || dev.model;
+                            if (info.deviceName) dev.name = info.deviceName;
+                            dev.channelCount = info.channelCount || dev.channelCount;
+                            dev.deviceKind = dev.channelCount > 1 ? 'dvr' : 'camera';
+                            if (info.channels && Object.prototype.toString.call(info.channels) === '[object Array]') {
+                                dev.channelNames = [];
+                                for (var k = 0; k < info.channels.length; k++) {
+                                    dev.channelNames.push(info.channels[k].name || ('Канал ' + pad2(k + 1)));
+                                }
+                            } else if (info.channelNames && info.channelNames.length) {
+                                dev.channelNames = info.channelNames;
+                            }
+                            notify('Подключено: ' + dev.model + ' (' + dev.channelCount + ' кан.)');
+                            populateModal(myIdx);
+                        } else {
+                            if (rightNode) rightNode.textContent = 'Проверить';
+                            var em = (info && info.error) ? info.error : 'нет ответа (можно сохранить и открыть камеру)';
+                            if (subNode) subNode.textContent = em;
+                            notify('Проверка ISAPI: ' + em);
+                        }
+                    };
                     if (shouldUseBridge() && isValidPrivateIp(dev.ip) && !dev.useHttps) {
                         httpJson('POST', getBridgeUrl() + '/api/lampa/hikvision/inspect', {
                             ip: dev.ip,
@@ -3094,83 +3937,75 @@
                             rtspPort: dev.rtspPort,
                             username: dev.username,
                             password: dev.password
-                        }, 7000, function (info) {
-                            if (info && info.ok) {
-                                dev.model = info.model || dev.model;
-                                if (info.deviceName) dev.name = info.deviceName;
-                                dev.channelCount = info.channelCount || dev.channelCount;
-                                dev.deviceKind = dev.channelCount > 1 ? 'dvr' : 'camera';
-                                dev.channelNames = [];
-                                if (Object.prototype.toString.call(info.channels) === '[object Array]') {
-                                    for (var k = 0; k < info.channels.length; k++) {
-                                        dev.channelNames.push(info.channels[k].name || ('Канал ' + pad2(k + 1)));
-                                    }
-                                }
-                                notify('Подключено: ' + dev.model + ' (' + dev.channelCount + ' кан.)');
-                                Lampa.Modal.close();
-                                renderModal();
-                            } else {
-                                notify('Ошибка: ' + (info && info.error ? info.error : 'нет ответа'));
-                            }
-                        }, function (err) {
+                        }, 7000, onInfo, function (err) {
+                            if (rightNode) rightNode.textContent = 'Проверить';
                             notify('Ошибка проверки: ' + err);
                         });
                     } else {
-                        inspectHikvisionDirect(dev, function (info) {
-                            if (info && info.ok) {
-                                dev.model = info.model || dev.model;
-                                if (info.deviceName) dev.name = info.deviceName;
-                                dev.channelCount = info.channelCount || dev.channelCount;
-                                dev.deviceKind = dev.channelCount > 1 ? 'dvr' : 'camera';
-                                if (info.channelNames && info.channelNames.length) dev.channelNames = info.channelNames;
-                                notify('Подключено: ' + dev.model + ' (' + dev.channelCount + ' кан.)');
-                                Lampa.Modal.close();
-                                renderModal();
-                            } else {
-                                notify('Проверка ISAPI: ' + (info && info.error ? info.error : 'нет ответа (можно сохранить и открыть камеру)'));
-                            }
-                        });
+                        inspectHikvisionDirect(dev, onInfo);
                     }
-                });
-                wrap.append(probeBtn);
+                }, 'Опросить Hikvision напрямую (HTTP Digest) или через шлюз');
 
-                var saveRow = $('<div class="vk-tv-row selector" style="background:#2563EB;border-color:#3B82F6;"><div class="vk-tv-row-main"><div class="vk-tv-row-title">Сохранить и открыть камеры</div></div><div class="vk-tv-row-right">Готово</div></div>');
-                saveRow.on('hover:enter', function () {
+                addField('Сохранить и открыть камеры', 'Готово', function () {
                     if (!isValidHostOrIp(dev.ip)) {
                         notify('Укажите корректный IP-адрес или домен DDNS');
                         return;
                     }
                     upsertLocalDevice(dev);
+                    modalOpen = false;
                     Lampa.Modal.close();
                     notify('Сохранено: ' + dev.name);
                     if (onSaved) onSaved(dev, 'saved');
-                });
-                wrap.append(saveRow);
+                }, '', 'background:#2563EB;border-color:#3B82F6;');
             }
 
             if (isExistingSaved) {
-                var delRow = $('<div class="vk-tv-row selector" style="background:#2A1215;border-color:#7F1D1D;"><div class="vk-tv-row-main"><div class="vk-tv-row-title" style="color:#FCA5A5;">Удалить устройство</div></div><div class="vk-tv-row-right">Удалить</div></div>');
-                delRow.on('hover:enter', function () {
+                addField('Удалить устройство', 'Удалить', function () {
                     removeLocalDevice(dev.id);
+                    modalOpen = false;
                     Lampa.Modal.close();
                     notify('Устройство удалено');
                     if (onSaved) onSaved(null, 'deleted');
-                });
-                wrap.append(delRow);
+                }, '', 'background:#2A1215;border-color:#7F1D1D;');
             }
 
-            Lampa.Modal.open({
-                title: isExistingSaved ? 'Настройка устройства' : 'Добавить Hikvision (LAN / DDNS / Облако)',
-                html: wrap,
-                size: 'medium',
-                onBack: function () {
-                    Lampa.Modal.close();
-                    Lampa.Controller.toggle('content');
+            if (modalOpen) {
+                try {
+                    if (window.Lampa && Lampa.Controller && typeof Lampa.Controller.collectionSet === 'function') {
+                        Lampa.Controller.collectionSet(wrap);
+                    }
+                } catch (e) {}
+                if (restoreFocusIdx !== undefined && restoreFocusIdx !== null) {
+                    focusModalRowAt(wrap, restoreFocusIdx);
                 }
-            });
+            }
         }
 
-        renderModal();
+        function openOrRefresh(focusIdx) {
+            populateModal(focusIdx);
+            if (!modalOpen) {
+                modalOpen = true;
+                Lampa.Modal.open({
+                    title: isExistingSaved ? 'Настройка устройства' : 'Добавить Hikvision (LAN / DDNS)',
+                    html: wrap,
+                    size: 'medium',
+                    onBack: function () {
+                        modalOpen = false;
+                        Lampa.Modal.close();
+                        Lampa.Controller.toggle('content');
+                    }
+                });
+                if (focusIdx !== undefined && focusIdx !== null && focusIdx > 0) {
+                    focusModalRowAt(wrap, focusIdx);
+                }
+            }
+        }
+
+        function renderModal() {
+            openOrRefresh(0);
+        }
+
+        openOrRefresh(0);
     }
 
     function navigateToCamerasHome() {
@@ -3436,11 +4271,11 @@
 
         function startMjpegDirect(cam, myToken, onFail) {
             // Hikvision httpPreview works primarily on sub-stream (X02), try current quality first then sub
-            var urls = [
-                buildHikvisionMjpegUrl(cam, quality, true),
-                buildHikvisionMjpegUrl(cam, 'sub', true),
-                buildHikvisionMjpegUrl(cam, quality, false),
-                buildHikvisionMjpegUrl(cam, 'sub', false)
+            var candidates = [
+                { url: buildHikvisionMjpegUrl(cam, quality, true), q: quality },
+                { url: buildHikvisionMjpegUrl(cam, 'sub', true), q: 'sub' },
+                { url: buildHikvisionMjpegUrl(cam, quality, false), q: quality },
+                { url: buildHikvisionMjpegUrl(cam, 'sub', false), q: 'sub' }
             ];
             var layers = root.find('.vk-live-layer');
             var img = layers[0];
@@ -3450,10 +4285,11 @@
 
             function tryIdx(i) {
                 if (destroyed || myToken !== runningToken) return;
-                if (i >= urls.length) {
+                if (i >= candidates.length) {
                     if (onFail) onFail();
                     return;
                 }
+                var cand = candidates[i];
                 var settled = false;
                 var timer = setTimeout(function () {
                     if (settled || destroyed || myToken !== runningToken) return;
@@ -3470,7 +4306,7 @@
                     frameWidth = img.naturalWidth || 0;
                     frameHeight = img.naturalHeight || 0;
                     lastFrameBytes = 0;
-                    activeProtocolLabel = 'MJPEG поток';
+                    activeProtocolLabel = 'MJPEG (' + (cand.q === 'sub' ? 'SD' : 'HD') + ')';
                     root.find('.vk-live-diag').hide();
                     root.find('.vk-live-frame-box').show();
                     applyAspectGeometry();
@@ -3484,9 +4320,78 @@
                     clearTimeout(timer);
                     tryIdx(i + 1);
                 };
-                img.src = urls[i];
+                img.src = cand.url;
             }
             tryIdx(0);
+        }
+
+        function startBridgeMjpeg(cam, myToken, onFail) {
+            var layers = root.find('.vk-live-layer');
+            var img = layers[0];
+            if (!img) { if (onFail) onFail(); return; }
+            var cv = root.find('.vk-live-canvas')[0];
+            if (cv) cv.style.display = 'none';
+            getMjpegUrlForCamera(cam, quality, true, function (mUrl) {
+                if (destroyed || myToken !== runningToken) return;
+                if (!mUrl) { if (onFail) onFail(); return; }
+                var settled = false;
+                var timer = setTimeout(function () {
+                    if (settled || destroyed || myToken !== runningToken) return;
+                    settled = true;
+                    img.onload = null;
+                    img.onerror = null;
+                    if (onFail) onFail();
+                }, 5500);
+                img.onload = function () {
+                    if (destroyed || myToken !== runningToken) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    frameWidth = img.naturalWidth || (quality === 'sub' ? 640 : 1920);
+                    frameHeight = img.naturalHeight || (quality === 'sub' ? 360 : 1080);
+                    lastFrameBytes = 0;
+                    activeProtocolLabel = 'Шлюз MJPEG ' + (quality === 'sub' ? 'SD 10 к/с' : 'Full HD 15 к/с');
+                    root.find('.vk-live-diag').hide();
+                    root.find('.vk-live-frame-box').show();
+                    applyAspectGeometry();
+                    img.className = 'vk-live-layer vk-visible';
+                    if (layers[1]) layers[1].className = 'vk-live-layer';
+                    updateHeaderMeta(cam);
+                };
+                img.onerror = function () {
+                    if (settled || destroyed || myToken !== runningToken) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    if (onFail) onFail();
+                };
+                img.src = mUrl;
+            });
+        }
+
+        function startHikConnectCloudLoop(cam, myToken) {
+            function pullCloud() {
+                if (destroyed || myToken !== runningToken) return;
+                var t0 = Date.now();
+                fetchHikConnectCloudSnapshot(cam, function (res) {
+                    if (destroyed || myToken !== runningToken) return;
+                    if (res && res.ok && res.url) {
+                        lastLatencyMs = Date.now() - t0;
+                        activeProtocolLabel = res.mode || 'Hik-Connect Cloud';
+                        commitFrameIntoDoubleBuffer(cam, myToken, res, function () {
+                            if (destroyed || myToken !== runningToken) return;
+                            nextFrameTimer = setTimeout(pullCloud, 2200);
+                        });
+                    } else {
+                        activeProtocolLabel = 'Облако Hik-Connect';
+                        updateHeaderMeta(cam);
+                        showDiag(
+                            'Камера в облаке Hik-Connect (' + (cam.cloudSerial || '') + ')',
+                            ((res && res.error) || 'Нет кадра из облака') + '. Для плавного видео 25 к/с включите Hik-Connect DDNS на регистраторе или подключите ПК Vektor NVR.',
+                            true
+                        );
+                    }
+                });
+            }
+            pullCloud();
         }
 
         function commitFrameIntoDoubleBuffer(cam, myToken, res, onCommitted) {
@@ -3659,8 +4564,8 @@
             abortAllDirectRequests();
             var cam = getCurrentCam();
             if (!cam) return;
-            if (cam.deviceKind === 'cloud') {
-                playCloudCamera(cam);
+            if (cam.deviceKind === 'cloud' && cam.cloudKind !== 'hikconnect') {
+                playCloudCamera(cam, cameras);
                 return;
             }
             streamRunning = true;
@@ -3673,9 +4578,24 @@
             fpsWindowStart = Date.now();
             currentFps = 0;
             lastLatencyMs = 0;
-            activeProtocolLabel = streamMode === 'mjpeg' ? 'MJPEG...' : 'Загрузка HD...';
+            activeProtocolLabel = cam.deviceKind === 'cloud'
+                ? 'Облако Hik-Connect...'
+                : (streamMode === 'mjpeg' ? 'MJPEG...' : ('Загрузка ' + (quality === 'sub' ? 'SD...' : 'HD...')));
             updateHeaderMeta(cam);
-            showDiag('Подключение к ' + cam.name + '...', 'Запрос канала CH ' + pad2(cam.channelNumber) + ' с ' + cam.ip + ':' + (cam.httpPort || 80) + '...', false);
+            showDiag('Подключение к ' + cam.name + '...', 'Запрос канала CH ' + pad2(cam.channelNumber) + ' (' + cam.ip + ')...', false);
+
+            if (cam.deviceKind === 'cloud' && cam.cloudKind === 'hikconnect') {
+                startHikConnectCloudLoop(cam, myToken);
+                return;
+            }
+
+            if (shouldUseBridge() && runtimeState.bridgeFfmpeg && (cam.source === 'bridge' || isValidPrivateIp(cam.ip)) && streamMode !== 'snapshot') {
+                startBridgeMjpeg(cam, myToken, function () {
+                    if (destroyed || myToken !== runningToken) return;
+                    startSnapshotLoop(cam, myToken);
+                });
+                return;
+            }
 
             if (streamMode === 'mjpeg') {
                 startMjpegDirect(cam, myToken, function () {
@@ -3895,24 +4815,38 @@
             Lampa.Controller.toggle('content');
         }
 
+        var chromeHidden = false;
+        function setChrome(hide) {
+            if (hide && !chromeHidden) {
+                chromeHidden = true;
+                setFullscreenChromeHidden(true);
+            } else if (!hide && chromeHidden) {
+                chromeHidden = false;
+                setFullscreenChromeHidden(false);
+            }
+        }
+
         this.create = function () {
             window.addEventListener('resize', onWindowResize);
+            setChrome(true);
             renderViewer();
             this.activity.toggle();
             if (!streamRunning) startCurrentCamera();
             return this.render();
         };
         this.start = function () {
+            setChrome(true);
             bindLiveCtrl();
             if (!destroyed && !streamRunning) {
                 startCurrentCamera();
             }
         };
-        this.pause = function () { stopStream(); };
-        this.stop = function () { stopStream(); };
+        this.pause = function () { setChrome(false); stopStream(); };
+        this.stop = function () { setChrome(false); stopStream(); };
         this.render = function () { return root; };
         this.destroy = function () {
             destroyed = true;
+            setChrome(false);
             window.removeEventListener('resize', onWindowResize);
             stopStream();
             root.remove();
@@ -3960,64 +4894,88 @@
             }
         }
 
-        function applyTileImage(camKey, imgUrl, isBlob) {
+        function fmtHomeClock(ms) {
+            var d = new Date(ms || Date.now());
+            return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+        }
+
+        function applyTileImage(camKey, imgUrl, isBlob, onLoaded) {
             if (destroyed || !imgUrl) {
                 if (isBlob) safeRevokeBlobUrl(imgUrl, 50);
+                if (onLoaded) onLoaded(false);
                 return;
             }
             var safeKey = String(camKey || '').replace(/"/g, '');
             var imgEl = html.find('img[data-cam-key="' + safeKey + '"]');
             if (!imgEl.length) {
                 if (isBlob) safeRevokeBlobUrl(imgUrl, 50);
+                if (onLoaded) onLoaded(false);
                 return;
             }
             var prevBlob = tileBlobs[camKey];
-            if (isBlob) tileBlobs[camKey] = imgUrl;
-            else delete tileBlobs[camKey];
 
-            var node = imgEl[0];
-            node.onload = function () {
-                node.onload = null;
-                if (destroyed) return;
+            // Preload offscreen so card NEVER flickers black while updating in real time
+            var pre = new Image();
+            pre.onload = function () {
+                pre.onload = null;
+                pre.onerror = null;
+                if (destroyed) {
+                    if (isBlob) safeRevokeBlobUrl(imgUrl, 50);
+                    return;
+                }
+                if (isBlob) tileBlobs[camKey] = imgUrl;
+                else delete tileBlobs[camKey];
+                var node = imgEl[0];
+                if (node) node.src = imgUrl;
                 imgEl.show();
                 imgEl.siblings('.vk-tv-thumb-placeholder').hide();
+                var liveBadge = imgEl.siblings('.vk-tv-thumb-live');
+                if (liveBadge.length) {
+                    liveBadge.text('● LIVE ' + fmtHomeClock(Date.now())).show();
+                }
+                if (pre.naturalWidth > 0 && pre.naturalHeight > 0) {
+                    var resBadge = imgEl.siblings('.vk-tv-thumb-osd').find('.vk-tv-res-tag');
+                    if (resBadge.length) {
+                        var qLbl = getDefaultQuality() === 'sub' ? 'SD' : 'HD';
+                        resBadge.text(qLbl + ' · ' + pre.naturalWidth + '×' + pre.naturalHeight);
+                    }
+                }
                 if (prevBlob && prevBlob !== imgUrl) {
                     safeRevokeBlobUrl(prevBlob, 1200);
                 }
+                if (onLoaded) onLoaded(true);
             };
-            node.src = imgUrl;
+            pre.onerror = function () {
+                pre.onload = null;
+                pre.onerror = null;
+                if (isBlob) safeRevokeBlobUrl(imgUrl, 100);
+                if (onLoaded) onLoaded(false);
+            };
+            pre.src = imgUrl;
         }
 
         function refreshSnapshots(cameras) {
             if (destroyed || !cameras || !cameras.length) return;
-            if (shouldUseBridge()) {
-                for (var i = 0; i < cameras.length; i++) {
-                    if (cameras[i].deviceKind === 'cloud') continue;
-                    (function (cam) {
-                        getSnapshotUrlForCamera(cam, 'main', function (snapUrl) {
-                            if (destroyed || !snapUrl) return;
-                            applyTileImage(cam.key, snapUrl, false);
-                        });
-                    })(cameras[i]);
-                }
-                return;
-            }
-
-            // Direct mode without PC: fetch up to 3 cameras IN PARALLEL so tiles populate simultaneously
             if (snapshotQueueBusy) return;
             snapshotQueueBusy = true;
             var myGen = snapshotGen;
+            var prefQ = getDefaultQuality();
+
             var queue = [];
             for (var qi = 0; qi < cameras.length; qi++) {
-                if (cameras[qi] && cameras[qi].deviceKind !== 'cloud') queue.push(cameras[qi]);
+                var cItem = cameras[qi];
+                if (!cItem) continue;
+                if (cItem.deviceKind === 'cloud' && cItem.cloudKind !== 'hikconnect') continue;
+                queue.push(cItem);
             }
             if (!queue.length) {
                 snapshotQueueBusy = false;
                 return;
             }
+
             var idx = 0;
             var inFlight = 0;
-            var maxConc = Math.min(3, queue.length);
+            var maxConc = Math.min(shouldUseBridge() ? 4 : 3, queue.length);
             var localCancels = [];
 
             activeCancel = function () {
@@ -4045,17 +5003,51 @@
                 var cam = queue[idx];
                 idx += 1;
                 inFlight += 1;
-                var cFn = fetchDirectCameraFrameSmart(cam, 'sub', 3500, function (res) {
+
+                var doneOne = function () {
                     inFlight -= 1;
                     if (destroyed || myGen !== snapshotGen) {
-                        if (res && res.isBlob && res.url) safeRevokeBlobUrl(res.url, 50);
                         if (inFlight <= 0) snapshotQueueBusy = false;
                         return;
                     }
-                    if (res && res.ok && res.url) {
-                        applyTileImage(cam.key, res.url, Boolean(res.isBlob));
+                    setTimeout(launchWorker, 30);
+                };
+
+                if (cam.deviceKind === 'cloud' && cam.cloudKind === 'hikconnect') {
+                    fetchHikConnectCloudSnapshot(cam, function (res) {
+                        if (destroyed || myGen !== snapshotGen) { doneOne(); return; }
+                        if (res && res.ok && res.url) {
+                            applyTileImage(cam.key, res.url, Boolean(res.isBlob), doneOne);
+                        } else {
+                            doneOne();
+                        }
+                    });
+                    return;
+                }
+
+                if (shouldUseBridge() && (cam.source === 'bridge' || isValidPrivateIp(cam.ip))) {
+                    getSnapshotUrlForCamera(cam, prefQ, function (snapUrl) {
+                        if (destroyed || myGen !== snapshotGen) { doneOne(); return; }
+                        if (snapUrl) {
+                            applyTileImage(cam.key, snapUrl, false, doneOne);
+                        } else {
+                            doneOne();
+                        }
+                    });
+                    return;
+                }
+
+                var cFn = fetchDirectCameraFrameSmart(cam, prefQ, 3200, function (res) {
+                    if (destroyed || myGen !== snapshotGen) {
+                        if (res && res.isBlob && res.url) safeRevokeBlobUrl(res.url, 50);
+                        doneOne();
+                        return;
                     }
-                    setTimeout(launchWorker, 40);
+                    if (res && res.ok && res.url) {
+                        applyTileImage(cam.key, res.url, Boolean(res.isBlob), doneOne);
+                    } else {
+                        doneOne();
+                    }
                 });
                 if (typeof cFn === 'function') localCancels.push(cFn);
             }
@@ -4063,7 +5055,7 @@
             for (var w = 0; w < maxConc; w++) {
                 (function (delay) {
                     setTimeout(launchWorker, delay);
-                })(w * 50);
+                })(w * 35);
             }
         }
 
@@ -4078,12 +5070,14 @@
                 }
                 return;
             }
-            var sec = parseInt(pMode, 10) || 10;
+            var intervalMs = pMode === 'live'
+                ? (shouldUseBridge() ? 1400 : 2000)
+                : Math.max(2000, (parseInt(pMode, 10) || 5) * 1000);
             hasLoadedOnce = true;
             refreshSnapshots(cameras);
             refreshTimer = trackInterval(setInterval(function () {
                 refreshSnapshots(cameras);
-            }, Math.max(8000, sec * 1000)));
+            }, intervalMs));
         }
 
         function renderContent() {
@@ -4095,15 +5089,16 @@
             var cameras = getAllCameras();
             lastCameras = cameras;
             var cols = getGridCols();
+            var curQual = getDefaultQuality();
             var modeLabel = shouldUseBridge()
-                ? ('Шлюз Vektor NVR · ' + (runtimeState.bridgeFfmpeg ? ('HD 25 к/с · ' + getHlsProcessingLabel()) : 'Без FFmpeg'))
-                : (getConnectionMode() === 'direct' ? 'Прямой режим (без ПК · HD 16:9)' : 'Прямой режим (шлюз ПК не в сети)');
+                ? ('Шлюз Vektor NVR · ' + (runtimeState.bridgeFfmpeg ? ('Живой HD 16:9 · ' + getHlsProcessingLabel()) : 'Без FFmpeg'))
+                : (getConnectionMode() === 'direct' ? 'Прямой режим (без ПК)' : 'Прямой режим (шлюз ПК не в сети)');
 
             var header = $(
                 '<div class="vk-tv-header">' +
                     '<div class="vk-tv-title-group">' +
                         '<div class="vk-tv-title">Vektor CCTV · Камеры</div>' +
-                        '<div class="vk-tv-subtitle">' + escHtml('v' + PLUGIN_VERSION + ' · ' + cameras.length + ' кан. · ' + modeLabel) + '</div>' +
+                        '<div class="vk-tv-subtitle">' + escHtml('v' + PLUGIN_VERSION + ' · ' + cameras.length + ' кан. · ' + (curQual === 'sub' ? 'SD' : 'HD') + ' · ' + modeLabel) + '</div>' +
                     '</div>' +
                     '<div class="vk-tv-toolbar"></div>' +
                 '</div>'
@@ -4111,7 +5106,7 @@
 
             var toolbar = header.find('.vk-tv-toolbar');
 
-            var btnMulti = $('<div class="vk-tv-btn selector">' + ICON_GRID + '<span>Мультиэкран</span></div>');
+            var btnMulti = $('<div class="vk-tv-btn vk-primary selector">' + ICON_GRID + '<span>Мультиэкран</span></div>');
             tvScroll.bindFocus(btnMulti, true, function (e) { lastFocused = e.target; });
             btnMulti.on('hover:enter', function () {
                 clearRefreshTimer();
@@ -4129,7 +5124,7 @@
             });
             toolbar.append(btnArchive);
 
-            var btnCloudTop = $('<div class="vk-tv-btn selector"><span>Облако Hikvision</span></div>');
+            var btnCloudTop = $('<div class="vk-tv-btn selector"><span>Облако Hik-Connect</span></div>');
             tvScroll.bindFocus(btnCloudTop, true, function (e) { lastFocused = e.target; });
             btnCloudTop.on('hover:enter', function () {
                 clearRefreshTimer();
@@ -4139,7 +5134,10 @@
                         bindController();
                     }
                 }, function () {
-                    if (!destroyed) bindController();
+                    if (!destroyed) {
+                        startSnapshotSchedule(lastCameras, false);
+                        bindController();
+                    }
                 });
             });
             toolbar.append(btnCloudTop);
@@ -4153,27 +5151,30 @@
             });
             toolbar.append(btnDevices);
 
+            if (cameras.length > 0) {
+                var btnHomeQual = $('<div class="vk-tv-btn selector"><span>Поток: ' + (curQual === 'sub' ? 'SD' : 'HD') + '</span></div>');
+                tvScroll.bindFocus(btnHomeQual, true, function (e) { lastFocused = e.target; });
+                btnHomeQual.on('hover:enter', function () {
+                    var nextQ = getDefaultQuality() === 'main' ? 'sub' : 'main';
+                    setPref(KEYS.QUALITY, nextQ);
+                    btnHomeQual.find('span').text('Поток: ' + (nextQ === 'sub' ? 'SD' : 'HD'));
+                    html.find('.vk-tv-res-tag').text(nextQ === 'sub' ? 'SD' : 'HD');
+                    notify('Переключено на поток: ' + (nextQ === 'sub' ? 'SD (Лёгкий)' : 'HD (Основной)'));
+                    startSnapshotSchedule(cameras, true);
+                });
+                toolbar.append(btnHomeQual);
+            }
+
             if (shouldUseBridge()) {
                 var btnProc = $('<div class="vk-tv-btn selector"><span>' + escHtml(getHlsProcessingMode() === 'hd169' ? 'HD 16:9 (деинт.)' : 'Оригинал (копия)') + '</span></div>');
                 tvScroll.bindFocus(btnProc, true, function (e) { lastFocused = e.target; });
                 btnProc.on('hover:enter', function () {
                     var nextProc = getHlsProcessingMode() === 'hd169' ? 'original' : 'hd169';
                     setPref(KEYS.HLS_PROC, nextProc);
+                    btnProc.find('span').text(nextProc === 'hd169' ? 'HD 16:9 (деинт.)' : 'Оригинал (копия)');
                     notify('Режим шлюза: ' + getHlsProcessingLabel(nextProc));
-                    renderContent();
-                    bindController();
                 });
                 toolbar.append(btnProc);
-            }
-
-            if (cameras.length > 0) {
-                var btnReload = $('<div class="vk-tv-btn selector"><span>Обновить кадры</span></div>');
-                tvScroll.bindFocus(btnReload, true, function (e) { lastFocused = e.target; });
-                btnReload.on('hover:enter', function () {
-                    notify('Обновляю стоп-кадры камер...');
-                    startSnapshotSchedule(cameras, true);
-                });
-                toolbar.append(btnReload);
             }
 
             var btnGrid = $('<div class="vk-tv-btn selector"><span>Сетка ' + cols + '×</span></div>');
@@ -4273,12 +5274,12 @@
                 var emptyBox = $(
                     '<div class="vk-tv-empty">' +
                         '<h2>Камеры и регистраторы ещё не добавлены</h2>' +
-                        '<p>Подключите видеорегистратор Hikvision в локальной сети, по Hik-Connect DDNS или через Облако Hikvision / EZVIZ (если ТВ находится в другой сети).</p>' +
+                        '<p>Подключите видеорегистратор Hikvision в локальной сети, по Hik-Connect DDNS или войдите в Облако Hik-Connect (только сервер, логин и пароль — без AppKey).</p>' +
                         '<div class="vk-tv-empty-actions"></div>' +
                     '</div>'
                 );
                 var actions = emptyBox.find('.vk-tv-empty-actions');
-                var cloudBtn = $('<div class="vk-tv-btn vk-primary selector"><span>Облако Hikvision / EZVIZ (без ПК)</span></div>');
+                var cloudBtn = $('<div class="vk-tv-btn vk-primary selector"><span>Облако Hik-Connect (Сервер + Пароль)</span></div>');
                 tvScroll.bindFocus(cloudBtn, true);
                 cloudBtn.on('hover:enter', function () {
                     openCloudSettingsModal(function () {
@@ -4315,22 +5316,23 @@
                     var col = $('<div class="' + colClass + '"></div>');
                     var isCloud = cam.deviceKind === 'cloud';
                     var placeholderSub = isCloud
-                        ? ('Облако HLS · CH ' + pad2(cam.channelNumber) + ' · Нажмите OK')
+                        ? ('Облако Hik-Connect · CH ' + pad2(cam.channelNumber) + ' · Нажмите OK')
                         : ('Канал ' + pad2(cam.channelNumber) + ' · ' + cam.ip);
                     var metaLine = isCloud
-                        ? ('Облако Hikvision · SN ' + (cam.cloudSerial || '') + ' · ' + getCloudRegionLabel(cam.cloudRegion))
+                        ? ('Облако Hik-Connect · SN ' + (cam.cloudSerial || ''))
                         : ((cam.useHttps ? 'HTTPS ' : '') + cam.ip + ' · ' + (cam.model || 'Hikvision') + ' · ' + (cam.source === 'bridge' ? 'Vektor NVR' : (cam.isRemoteHost ? 'DDNS / Удалённо' : 'Прямой')));
                     var card = $(
                         '<div class="vk-tv-card selector">' +
                             '<div class="vk-tv-thumb">' +
                                 '<img data-cam-key="' + escHtml(cam.key) + '" alt="' + escHtml(cam.name) + '" style="display:none;" />' +
+                                '<div class="vk-tv-thumb-live" style="display:none;">● LIVE</div>' +
                                 '<div class="vk-tv-thumb-placeholder">' +
                                     ICON_PLAY +
                                     '<span>' + escHtml(placeholderSub) + '</span>' +
                                 '</div>' +
                                 '<div class="vk-tv-thumb-osd">' +
                                     '<span>CH ' + escHtml(pad2(cam.channelNumber)) + '</span>' +
-                                    '<span>' + escHtml(isCloud ? 'CLOUD' : (getDefaultQuality() === 'sub' ? 'SD' : 'HD')) + '</span>' +
+                                    '<span class="vk-tv-res-tag">' + escHtml(isCloud ? 'CLOUD' : (curQual === 'sub' ? 'SD' : 'HD')) + '</span>' +
                                 '</div>' +
                             '</div>' +
                             '<div class="vk-tv-card-body">' +
@@ -4535,25 +5537,53 @@
         var wall = $('<div class="vk-multi-wall"></div>');
         var layoutCount = 4;
         var pageIndex = 0;
-        var multiQuality = 'sub'; // Fast sub-stream by default so 4-6 cameras update simultaneously
-        var multiMode = getMultiMode(); // 'parallel' | 'mjpeg'
+        var multiQuality = getDefaultQuality(); // Respect user's HD/SD choice (defaults to HD!)
+        var multiMode = getMultiMode(); // 'mjpeg' | 'parallel'
         var fitMode = getAspectRatioMode() === 'original' ? 'contain' : 'fill';
         var paused = false;
         var multiGen = 0;
         var workersActive = false;
-        var workers = {}; // camKey -> { cancel, timer, running, activeIdx, blobs, lastOkAt, fails }
-        var tileRefs = {}; // camKey -> { cell, imgA, imgB, ph, phText, dot, statusEl, timeEl }
+        var workers = {}; // camKey -> { cancel, timer, running, activeIdx, blobs, lastOkAt, fails, frames, winStart, fps, lastDims }
+        var tileRefs = {}; // camKey -> { cell, imgA, imgB, ph, statusEl, dot, timeEl, qualEl }
+        var observedMultiDims = {}; // { main: 'WxH', sub: 'WxH' }
         var lastSlice = [];
+        var totalPagesCache = 1;
         var stageEl = null;
         var tableEl = null;
         var topEl = null;
         var barEl = null;
         var subTitleEl = null;
         var destroyed = false;
+        var chromeHidden = false;
+
+        function setChrome(hide) {
+            if (hide && !chromeHidden) {
+                chromeHidden = true;
+                setFullscreenChromeHidden(true);
+            } else if (!hide && chromeHidden) {
+                chromeHidden = false;
+                setFullscreenChromeHidden(false);
+            }
+        }
 
         function fmtClock(ms) {
             var d = new Date(ms || Date.now());
             return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+        }
+
+        function clearTileImgs(camKey) {
+            var ref = tileRefs[camKey];
+            if (!ref) return;
+            if (ref.imgA) {
+                ref.imgA.onload = null;
+                ref.imgA.onerror = null;
+                try { ref.imgA.src = ''; } catch (e1) {}
+            }
+            if (ref.imgB) {
+                ref.imgB.onload = null;
+                ref.imgB.onerror = null;
+                try { ref.imgB.src = ''; } catch (e2) {}
+            }
         }
 
         function stopAllWorkers() {
@@ -4575,12 +5605,15 @@
                         safeRevokeBlobUrl(w.blobs[0], 300);
                         safeRevokeBlobUrl(w.blobs[1], 300);
                     }
+                    if (w.isMjpeg) {
+                        clearTileImgs(k);
+                    }
                 }
             }
             workers = {};
         }
 
-        function updateTileBadge(camKey, stateKind, badgeText, phMsg) {
+        function updateTileBadge(camKey, stateKind, badgeText, phMsg, qualText) {
             var ref = tileRefs[camKey];
             if (!ref) return;
             if (ref.dot) {
@@ -4594,6 +5627,9 @@
             }
             if (ref.statusEl && phMsg !== undefined) {
                 ref.statusEl.textContent = phMsg;
+            }
+            if (ref.qualEl && qualText !== undefined) {
+                ref.qualEl.textContent = qualText;
             }
         }
 
@@ -4642,16 +5678,21 @@
                     cancel: null,
                     timer: null,
                     running: false,
+                    isMjpeg: false,
                     activeIdx: 0,
                     blobs: ['', ''],
                     lastOkAt: 0,
-                    fails: 0
+                    fails: 0,
+                    frames: 0,
+                    winStart: Date.now(),
+                    fps: 0,
+                    lastDims: ''
                 };
             }
             return workers[camKey];
         }
 
-        function swapTileFrame(camKey, imgUrl, isBlob, onDone) {
+        function swapTileFrame(camKey, imgUrl, isBlob, actualQual, onDone) {
             if (destroyed || !imgUrl) {
                 if (isBlob) safeRevokeBlobUrl(imgUrl, 50);
                 if (onDone) onDone(false);
@@ -4685,8 +5726,28 @@
                 w.activeIdx = nextIdx;
                 w.lastOkAt = Date.now();
                 w.fails = 0;
+
+                w.frames += 1;
+                var elap = (w.lastOkAt - w.winStart) / 1000;
+                if (elap >= 1.8) {
+                    w.fps = w.frames / elap;
+                    w.frames = 0;
+                    w.winStart = w.lastOkAt;
+                }
+
+                var nw = nextImg.naturalWidth || 0;
+                var nh = nextImg.naturalHeight || 0;
+                if (nw > 0 && nh > 0) {
+                    w.lastDims = nw + '×' + nh;
+                    observedMultiDims[multiQuality] = w.lastDims;
+                    updateSubTitle(totalPagesCache);
+                }
+
                 if (ref.ph) ref.ph.style.display = 'none';
-                updateTileBadge(camKey, 'ok', 'LIVE ' + fmtClock(w.lastOkAt));
+                var fpsStr = w.fps >= 0.3 ? (' · ' + w.fps.toFixed(1) + ' к/с') : '';
+                var qLbl = (actualQual || multiQuality) === 'sub' ? 'SD' : 'HD';
+                var qTag = qLbl + (w.lastDims ? (' ' + w.lastDims) : '');
+                updateTileBadge(camKey, 'ok', 'LIVE ' + fmtClock(w.lastOkAt) + fpsStr, undefined, qTag);
                 if (onDone) onDone(true);
             };
             nextImg.onerror = function () {
@@ -4704,89 +5765,182 @@
             w.running = true;
 
             if (cam.deviceKind === 'cloud') {
-                updateTileBadge(key, 'wait', 'Облако HLS', 'Облако HLS (OK — открыть)');
+                if (cam.cloudKind === 'hikconnect') {
+                    function tickCloud() {
+                        if (destroyed || paused || myGen !== multiGen || !w.running) { w.running = false; return; }
+                        fetchHikConnectCloudSnapshot(cam, function (res) {
+                            if (destroyed || paused || myGen !== multiGen || !w.running) return;
+                            if (res && res.ok && res.url) {
+                                swapTileFrame(key, res.url, Boolean(res.isBlob), 'main', function () {
+                                    if (destroyed || paused || myGen !== multiGen || !w.running) return;
+                                    w.timer = setTimeout(tickCloud, 2800);
+                                });
+                            } else {
+                                updateTileBadge(key, 'wait', 'Hik-Connect', 'Облако Hik-Connect (OK — открыть)', 'CLOUD');
+                                w.timer = setTimeout(tickCloud, 5000);
+                            }
+                        });
+                    }
+                    tickCloud();
+                    return;
+                }
+                updateTileBadge(key, 'wait', 'Облако HLS', 'Облако HLS (OK — открыть)', 'CLOUD');
                 w.running = false;
                 return;
             }
 
-            // Direct native MJPEG stream mode (simultaneous HTTP streams per tile)
-            if (multiMode === 'mjpeg' && !shouldUseBridge()) {
-                var ref = tileRefs[key];
-                if (!ref || !ref.imgA) return;
-                updateTileBadge(key, 'wait', 'MJPEG...', 'Подключение MJPEG...');
-                var mjpegUrl = buildHikvisionMjpegUrl(cam, multiQuality, true);
-                var sep = mjpegUrl.indexOf('?') >= 0 ? '&' : '?';
-                ref.imgA.onload = function () {
-                    if (destroyed || paused || myGen !== multiGen) return;
-                    ref.imgA.className = 'vk-multi-img vk-show';
-                    if (ref.imgB) ref.imgB.className = 'vk-multi-img';
-                    if (ref.ph) ref.ph.style.display = 'none';
-                    updateTileBadge(key, 'ok', 'MJPEG LIVE');
-                };
-                ref.imgA.onerror = function () {
-                    if (destroyed || paused || myGen !== multiGen) return;
-                    updateTileBadge(key, 'err', 'Нет MJPEG', 'MJPEG недоступен — нажмите «Режим: Параллель»');
-                    if (ref.ph) ref.ph.style.display = '';
-                };
-                ref.imgA.src = mjpegUrl + sep + '_t=' + Date.now();
-                return;
-            }
+            var useBridgeNow = shouldUseBridge() && (cam.source === 'bridge' || isValidPrivateIp(cam.ip));
+            // Use true live MJPEG for 2x2 (4 tiles fits under HTTP/1.1 6-connection browser limit!)
+            var wantBridgeMjpeg = useBridgeNow && runtimeState.bridgeFfmpeg && multiMode === 'mjpeg' && layoutCount <= 4;
 
-            function tickTile() {
+            function startPollingLoop() {
                 if (destroyed || paused || myGen !== multiGen || !w.running) {
                     w.running = false;
                     return;
                 }
+                w.isMjpeg = false;
 
-                if (shouldUseBridge()) {
-                    getSnapshotUrlForCamera(cam, multiQuality, function (snapUrl) {
-                        if (destroyed || paused || myGen !== multiGen || !w.running) return;
-                        if (snapUrl) {
-                            swapTileFrame(key, snapUrl, false, function (ok) {
+                function tickTile() {
+                    if (destroyed || paused || myGen !== multiGen || !w.running) {
+                        w.running = false;
+                        return;
+                    }
+
+                    if (useBridgeNow) {
+                        getSnapshotUrlForCamera(cam, multiQuality, function (snapUrl) {
+                            if (destroyed || paused || myGen !== multiGen || !w.running) return;
+                            if (snapUrl) {
+                                swapTileFrame(key, snapUrl, false, multiQuality, function (ok) {
+                                    if (destroyed || paused || myGen !== multiGen || !w.running) return;
+                                    if (!ok) {
+                                        w.fails += 1;
+                                        updateTileBadge(key, 'err', 'Ошибка', 'Нет кадра со шлюза');
+                                    }
+                                    // Warm live worker serves fresh frames in <5ms -> smooth 6-8 FPS!
+                                    w.timer = setTimeout(tickTile, ok ? 120 : 1000);
+                                });
+                            } else {
+                                w.fails += 1;
+                                updateTileBadge(key, 'err', 'Нет связи', 'Нет кадра со шлюза');
+                                w.timer = setTimeout(tickTile, 1200);
+                            }
+                        });
+                        return;
+                    }
+
+                    w.cancel = fetchDirectCameraFrameSmart(cam, multiQuality, 4200, function (res) {
+                        w.cancel = null;
+                        if (destroyed || paused || myGen !== multiGen || !w.running) {
+                            if (res && res.isBlob && res.url) safeRevokeBlobUrl(res.url, 50);
+                            return;
+                        }
+                        if (res && res.ok && res.url) {
+                            swapTileFrame(key, res.url, Boolean(res.isBlob), res.quality || multiQuality, function (ok) {
                                 if (destroyed || paused || myGen !== multiGen || !w.running) return;
                                 if (!ok) {
                                     w.fails += 1;
-                                    updateTileBadge(key, 'err', 'Ошибка', 'Нет кадра со шлюза');
+                                    updateTileBadge(key, 'err', 'Ошибка кадра', 'Ошибка декодирования кадра');
                                 }
-                                w.timer = setTimeout(tickTile, ok ? 420 : 1200);
+                                // Zero artificial throttle — pull next frame immediately!
+                                w.timer = setTimeout(tickTile, ok ? 35 : 800);
                             });
                         } else {
                             w.fails += 1;
-                            updateTileBadge(key, 'err', 'Нет связи', 'Нет кадра со шлюза');
-                            w.timer = setTimeout(tickTile, 1500);
+                            var isAuth = Boolean(res && res.authFailed);
+                            var errTxt = isAuth ? 'Ошибка 401' : ((res && res.timeout) ? 'Таймаут' : 'Нет сигнала');
+                            var phTxt = isAuth ? 'Ошибка пароля (401)' : ((res && res.timeout) ? 'Нет ответа камеры' : 'Нет сигнала');
+                            updateTileBadge(key, 'err', errTxt, phTxt);
+                            w.timer = setTimeout(tickTile, isAuth ? 2800 : 900);
                         }
                     });
-                    return;
                 }
 
-                w.cancel = fetchDirectCameraFrameSmart(cam, multiQuality, 4500, function (res) {
-                    w.cancel = null;
-                    if (destroyed || paused || myGen !== multiGen || !w.running) {
-                        if (res && res.isBlob && res.url) safeRevokeBlobUrl(res.url, 50);
-                        return;
-                    }
-                    if (res && res.ok && res.url) {
-                        swapTileFrame(key, res.url, Boolean(res.isBlob), function (ok) {
-                            if (destroyed || paused || myGen !== multiGen || !w.running) return;
-                            if (!ok) {
-                                w.fails += 1;
-                                updateTileBadge(key, 'err', 'Ошибка кадра', 'Ошибка декодирования кадра');
-                            }
-                            w.timer = setTimeout(tickTile, ok ? 200 : 1000);
-                        });
-                    } else {
-                        w.fails += 1;
-                        var isAuth = Boolean(res && res.authFailed);
-                        var errTxt = isAuth ? 'Ошибка 401' : ((res && res.timeout) ? 'Таймаут' : 'Нет сигнала');
-                        var phTxt = isAuth ? 'Ошибка пароля (401)' : ((res && res.timeout) ? 'Нет ответа камеры' : 'Нет сигнала');
-                        updateTileBadge(key, 'err', errTxt, phTxt);
-                        w.timer = setTimeout(tickTile, isAuth ? 2800 : 950);
-                    }
-                });
+                tickTile();
             }
 
-            // Launch immediately in parallel — zero waiting for other cameras
-            tickTile();
+            // 1) Bridge Live MJPEG (1280x720 HD @ 12 FPS or 640x360 SD @ 10 FPS!)
+            if (wantBridgeMjpeg) {
+                var refB = tileRefs[key];
+                if (!refB || !refB.imgA) return;
+                w.isMjpeg = true;
+                updateTileBadge(key, 'wait', 'MJPEG...', 'Подключение живого видео...', multiQuality === 'sub' ? 'SD 10 к/с' : 'HD 12 к/с');
+                getMjpegUrlForCamera(cam, multiQuality, false, function (mUrl) {
+                    if (destroyed || paused || myGen !== multiGen || !w.running) return;
+                    if (!mUrl) {
+                        startPollingLoop();
+                        return;
+                    }
+                    var settledB = false;
+                    var fallbackTimerB = setTimeout(function () {
+                        if (settledB || destroyed || paused || myGen !== multiGen || !w.running) return;
+                        settledB = true;
+                        clearTileImgs(key);
+                        startPollingLoop();
+                    }, 5500);
+
+                    refB.imgA.onload = function () {
+                        if (destroyed || paused || myGen !== multiGen || !w.running) return;
+                        settledB = true;
+                        clearTimeout(fallbackTimerB);
+                        refB.imgA.className = 'vk-multi-img vk-show';
+                        if (refB.imgB) refB.imgB.className = 'vk-multi-img';
+                        if (refB.ph) refB.ph.style.display = 'none';
+                        var bw = refB.imgA.naturalWidth || (multiQuality === 'sub' ? 640 : 1280);
+                        var bh = refB.imgA.naturalHeight || (multiQuality === 'sub' ? 360 : 720);
+                        var bLbl = (multiQuality === 'sub' ? 'SD ' : 'HD ') + bw + '×' + bh;
+                        updateTileBadge(key, 'ok', 'MJPEG LIVE · ' + (multiQuality === 'sub' ? '10 к/с' : '12 к/с'), undefined, bLbl);
+                    };
+                    refB.imgA.onerror = function () {
+                        if (destroyed || paused || myGen !== multiGen || !w.running) return;
+                        settledB = true;
+                        clearTimeout(fallbackTimerB);
+                        clearTileImgs(key);
+                        startPollingLoop();
+                    };
+                    refB.imgA.src = mUrl;
+                });
+                return;
+            }
+
+            // 2) Direct native Hikvision MJPEG with automatic fallback to fast parallel frames
+            if (!useBridgeNow && multiMode === 'mjpeg') {
+                var refD = tileRefs[key];
+                if (!refD || !refD.imgA) return;
+                w.isMjpeg = true;
+                updateTileBadge(key, 'wait', 'MJPEG...', 'Подключение MJPEG...');
+                var mjpegUrl = buildHikvisionMjpegUrl(cam, multiQuality, true);
+                var sep = mjpegUrl.indexOf('?') >= 0 ? '&' : '?';
+                var settledD = false;
+                var fallbackTimerD = setTimeout(function () {
+                    if (settledD || destroyed || paused || myGen !== multiGen || !w.running) return;
+                    settledD = true;
+                    clearTileImgs(key);
+                    startPollingLoop();
+                }, 3200);
+                refD.imgA.onload = function () {
+                    if (destroyed || paused || myGen !== multiGen || !w.running) return;
+                    settledD = true;
+                    clearTimeout(fallbackTimerD);
+                    refD.imgA.className = 'vk-multi-img vk-show';
+                    if (refD.imgB) refD.imgB.className = 'vk-multi-img';
+                    if (refD.ph) refD.ph.style.display = 'none';
+                    var dw = refD.imgA.naturalWidth || 0;
+                    var dh = refD.imgA.naturalHeight || 0;
+                    var dTag = (multiQuality === 'sub' ? 'SD' : 'HD') + (dw > 0 ? (' ' + dw + '×' + dh) : '');
+                    updateTileBadge(key, 'ok', 'MJPEG LIVE', undefined, dTag);
+                };
+                refD.imgA.onerror = function () {
+                    if (destroyed || paused || myGen !== multiGen || !w.running) return;
+                    settledD = true;
+                    clearTimeout(fallbackTimerD);
+                    clearTileImgs(key);
+                    startPollingLoop();
+                };
+                refD.imgA.src = mjpegUrl + sep + '_t=' + Date.now();
+                return;
+            }
+
+            startPollingLoop();
         }
 
         function startAllParallelWorkers(slice) {
@@ -4800,12 +5954,21 @@
         }
 
         function updateSubTitle(totalPages) {
+            totalPagesCache = totalPages || totalPagesCache || 1;
             if (!subTitleEl) return;
-            var modeLbl = shouldUseBridge() ? 'Шлюз 16:9' : getMultiModeLabel(multiMode);
-            subTitleEl.textContent = 'Стр. ' + (pageIndex + 1) + '/' + totalPages +
+            var isBridge = shouldUseBridge();
+            var modeLbl = isBridge
+                ? (runtimeState.bridgeFfmpeg && multiMode === 'mjpeg' && layoutCount <= 4 ? 'Шлюз Живой MJPEG 12 к/с' : 'Шлюз 16:9 (быстрый поток)')
+                : getMultiModeLabel(multiMode);
+            var sameDimsHint = '';
+            if (!isBridge && observedMultiDims.main && observedMultiDims.sub && observedMultiDims.main === observedMultiDims.sub) {
+                sameDimsHint = ' · DVR отдаёт одинаковый JPEG ' + observedMultiDims.main + ' (подключите ПК Vektor NVR для 720p/1080p 12 к/с)';
+            }
+            subTitleEl.textContent = 'Стр. ' + (pageIndex + 1) + '/' + totalPagesCache +
                 ' · ' + (multiQuality === 'main' ? 'HD' : 'SD') +
                 ' · ' + modeLbl +
-                ' · Все камеры одновременно · OK — на весь экран';
+                sameDimsHint +
+                (sameDimsHint ? '' : ' · OK — открыть на весь экран');
         }
 
         function renderMulti() {
@@ -4820,6 +5983,7 @@
 
             var cameras = getAllCameras();
             var totalPages = Math.max(1, Math.ceil(cameras.length / layoutCount));
+            totalPagesCache = totalPages;
             if (pageIndex >= totalPages) pageIndex = 0;
 
             var start = pageIndex * layoutCount;
@@ -4840,7 +6004,7 @@
             updateSubTitle(totalPages);
 
             var topActions = top.find('#vk-multi-top-actions');
-            var bCloud = $('<div class="vk-tv-btn selector"><span>Облако Hikvision</span></div>');
+            var bCloud = $('<div class="vk-tv-btn selector"><span>Облако Hik-Connect</span></div>');
             bCloud.on('hover:enter', function () {
                 stopAllWorkers();
                 openCloudSettingsModal(function () {
@@ -4859,7 +6023,7 @@
             wall.append(top);
 
             if (slice.length === 0) {
-                var emptyBox = $('<div class="vk-tv-empty"><h2>Камеры не добавлены</h2><p>Нажмите «Облако Hikvision» сверху или добавьте регистратор в разделе «Сканер / Облако».</p></div>');
+                var emptyBox = $('<div class="vk-tv-empty"><h2>Камеры не добавлены</h2><p>Нажмите «Облако Hik-Connect» сверху или добавьте регистратор в разделе «Сканер и DVR».</p></div>');
                 wall.append(emptyBox);
                 applyWallGeometry();
                 return;
@@ -4885,8 +6049,8 @@
                     if (idx < slice.length) {
                         (function (cam) {
                             var initStatus = cam.deviceKind === 'cloud'
-                                ? 'Облако HLS (OK — открыть)'
-                                : (multiMode === 'mjpeg' && !shouldUseBridge() ? 'Подключение MJPEG...' : 'Загрузка кадра...');
+                                ? 'Облако Hik-Connect (OK — открыть)'
+                                : 'Подключение видео...';
                             var cell = document.createElement('div');
                             cell.className = 'vk-multi-cell selector' + (fitMode === 'contain' ? ' vk-fit-contain' : '');
 
@@ -4927,7 +6091,7 @@
                             dot.textContent = '●';
                             var timeEl = document.createElement('span');
                             timeEl.style.marginLeft = '0.35em';
-                            timeEl.textContent = cam.deviceKind === 'cloud' ? 'Облако HLS' : 'Ожидание...';
+                            timeEl.textContent = cam.deviceKind === 'cloud' ? 'Облако' : 'Подключение...';
                             leftBot.appendChild(dot);
                             leftBot.appendChild(timeEl);
 
@@ -4949,7 +6113,8 @@
                                 ph: ph,
                                 statusEl: phStatus,
                                 dot: dot,
-                                timeEl: timeEl
+                                timeEl: timeEl,
+                                qualEl: rightBot
                             };
 
                             $(cell).on('hover:enter', function () {
@@ -4989,30 +6154,44 @@
             }
 
             makeBtn('4 камеры (2×2)', layoutCount === 4, function () {
+                if (layoutCount === 4) return;
                 layoutCount = 4;
                 pageIndex = 0;
                 renderMulti();
                 bindCtrl();
             });
             makeBtn('6 камер (3×2)', layoutCount === 6, function () {
+                if (layoutCount === 6) return;
                 layoutCount = 6;
                 pageIndex = 0;
                 renderMulti();
                 bindCtrl();
             });
-            makeBtn('Поток: ' + (multiQuality === 'main' ? 'HD' : 'SD'), false, function () {
+            var bQual = makeBtn('Поток: ' + (multiQuality === 'main' ? 'HD' : 'SD'), multiQuality === 'main', function () {
                 multiQuality = multiQuality === 'main' ? 'sub' : 'main';
-                renderMulti();
-                bindCtrl();
+                setPref(KEYS.QUALITY, multiQuality);
+                var nodeQ = bQual && bQual[0];
+                var spansQ = nodeQ ? nodeQ.getElementsByTagName('span') : null;
+                if (spansQ && spansQ[0]) spansQ[0].textContent = 'Поток: ' + (multiQuality === 'main' ? 'HD' : 'SD');
+                if (nodeQ) nodeQ.className = 'vk-tv-btn selector' + (multiQuality === 'main' ? ' vk-active' : '');
+                for (var tk in tileRefs) {
+                    if (tileRefs.hasOwnProperty(tk) && tileRefs[tk] && tileRefs[tk].qualEl) {
+                        tileRefs[tk].qualEl.textContent = multiQuality === 'main' ? 'HD' : 'SD';
+                    }
+                }
+                updateSubTitle(totalPages);
+                notify('Мультиэкран: переключено на ' + (multiQuality === 'main' ? 'HD (основной поток)' : 'SD (лёгкий поток)'));
+                if (!paused && lastSlice.length) startAllParallelWorkers(lastSlice);
             });
-            if (!shouldUseBridge()) {
-                makeBtn('Режим: ' + getMultiModeLabel(multiMode), false, function () {
-                    multiMode = multiMode === 'parallel' ? 'mjpeg' : 'parallel';
-                    setPref(KEYS.MULTI_MODE, multiMode);
-                    renderMulti();
-                    bindCtrl();
-                });
-            }
+            var bMode = makeBtn('Режим: ' + getMultiModeLabel(multiMode), false, function () {
+                multiMode = multiMode === 'mjpeg' ? 'parallel' : 'mjpeg';
+                setPref(KEYS.MULTI_MODE, multiMode);
+                var nodeM = bMode && bMode[0];
+                var spansM = nodeM ? nodeM.getElementsByTagName('span') : null;
+                if (spansM && spansM[0]) spansM[0].textContent = 'Режим: ' + getMultiModeLabel(multiMode);
+                updateSubTitle(totalPages);
+                if (!paused && lastSlice.length) startAllParallelWorkers(lastSlice);
+            });
             var bFit = makeBtn('Экран: ' + (fitMode === 'contain' ? 'Оригинал' : '16:9'), false, function () {
                 fitMode = fitMode === 'contain' ? 'fill' : 'contain';
                 for (var k in tileRefs) {
@@ -5067,20 +6246,23 @@
 
         this.create = function () {
             if (window.addEventListener) window.addEventListener('resize', onWinResize);
+            setChrome(true);
             renderMulti();
             this.activity.toggle();
             return this.render();
         };
         this.start = function () {
+            setChrome(true);
             applyWallGeometry();
             if (!workersActive && !paused && lastSlice.length > 0) startAllParallelWorkers(lastSlice);
             bindCtrl();
         };
-        this.pause = function () { stopAllWorkers(); };
-        this.stop = function () { stopAllWorkers(); };
+        this.pause = function () { setChrome(false); stopAllWorkers(); };
+        this.stop = function () { setChrome(false); stopAllWorkers(); };
         this.render = function () { return wall; };
         this.destroy = function () {
             destroyed = true;
+            setChrome(false);
             if (window.removeEventListener) window.removeEventListener('resize', onWinResize);
             stopAllWorkers();
             tileRefs = {};
@@ -5668,7 +6850,7 @@
             });
             tb.append(btnAddDvr);
 
-            var btnAddCloud = $('<div class="vk-tv-btn selector"><span>+ Облако Hikvision</span></div>');
+            var btnAddCloud = $('<div class="vk-tv-btn selector"><span>+ Облако Hik-Connect</span></div>');
             tvScroll.bindFocus(btnAddCloud, true);
             btnAddCloud.on('hover:enter', function () {
                 openCloudSettingsModal(function (cfg) {
@@ -5802,12 +6984,23 @@
             }
 
             var cloudCfg = getCloudConfigFromPrefs();
-            if (cloudCfg.enabled || cloudCfg.cloudSerial) {
+            var hasAnyCloudData = Boolean(cloudCfg.enabled || cloudCfg.cloudAccount || cloudCfg.ddnsHost || cloudCfg.cloudSerial);
+            if (hasAnyCloudData) {
+                var cloudSubDesc = 'Выключено · нажмите OK, чтобы включить (нужны только Сервер + Логин + Пароль)';
+                if (cloudCfg.enabled) {
+                    if (cloudCfg.authMode === 'ddns') {
+                        cloudSubDesc = 'Включено · Hik-Connect DDNS · ' + (cloudCfg.ddnsHost || 'домен не указан') + ' · ' + cloudCfg.channelCount + ' кан.';
+                    } else if (cloudCfg.authMode === 'ezviz') {
+                        cloudSubDesc = 'Включено · EZVIZ Open Platform · SN ' + (cloudCfg.cloudSerial || '—') + ' · ' + getCloudRegionLabel(cloudCfg.cloudRegion) + ' · ' + cloudCfg.channelCount + ' кан.';
+                    } else {
+                        cloudSubDesc = 'Включено · Аккаунт Hik-Connect · ' + (cloudCfg.cloudAccount || 'не указан') + ' · ' + getHikServerLabel(cloudCfg.cloudServer);
+                    }
+                }
                 var cloudBanner = $(
                     '<div class="vk-tv-row selector" style="' + (cloudCfg.enabled ? 'border-color:#22C55E;background:#11261B;margin-bottom:0.8em;' : 'margin-bottom:0.8em;') + '">' +
                         '<div class="vk-tv-row-main">' +
-                            '<div class="vk-tv-row-title">Облако Hikvision / EZVIZ (без ПК)</div>' +
-                            '<div class="vk-tv-row-sub">' + escHtml(cloudCfg.enabled ? ('Включено · SN ' + (cloudCfg.cloudSerial || '—') + ' · ' + getCloudRegionLabel(cloudCfg.cloudRegion) + ' · ' + cloudCfg.channelCount + ' кан.') : 'Выключено · нажмите OK, чтобы включить и ввести ключи') + '</div>' +
+                            '<div class="vk-tv-row-title">Облако Hik-Connect (Сервер + Логин + Пароль)</div>' +
+                            '<div class="vk-tv-row-sub">' + escHtml(cloudSubDesc) + '</div>' +
                         '</div>' +
                         '<div class="vk-tv-row-right">' + (cloudCfg.enabled ? 'Настроить' : 'Включить') + '</div>' +
                     '</div>'
@@ -5827,7 +7020,7 @@
 
             html.append('<div class="vk-tv-section-label">Сохранённые устройства на телевизоре (' + localDevs.length + ')</div>');
             if (localDevs.length === 0) {
-                html.append('<div class="vk-tv-notice">Пока нет сохранённых устройств. Нажмите «Сканировать сеть», «+ DVR / DDNS» или «+ Облако Hikvision» (для просмотра из другой сети без ПК).</div>');
+                html.append('<div class="vk-tv-notice">Пока нет сохранённых устройств. Нажмите «Сканировать сеть», «+ DVR / DDNS» или «+ Облако Hik-Connect» (достаточно Сервера, Логина и Пароля).</div>');
             } else {
                 var savedList = $('<div class="vk-tv-list"></div>');
                 for (var si = 0; si < localDevs.length; si++) {
@@ -5924,148 +7117,173 @@
     // -------------------------------------------------------------------------
 
     function openQuickSettingsModal(onDone) {
-        function render() {
+        function getModeLabel(m) {
+            return m === 'auto'
+                ? 'Авто (Шлюз + Прямой)'
+                : (m === 'bridge' ? 'Через шлюз Vektor NVR' : 'Напрямую к Hikvision (без ПК)');
+        }
+        function getPlayerModeLabel(p) {
+            return p === 'auto'
+                ? 'Авто (Живой поток / HLS)'
+                : (p === 'hls' ? 'Встроенный HLS-плеер' : 'Прямой RTSP (внешний плеер)');
+        }
+        function getBridgeStatusText() {
+            return runtimeState.bridgeOnline
+                ? (runtimeState.bridgeAuthRequired && !runtimeState.bridgeAuthenticated
+                    ? 'В сети, но требуется пароль доступа'
+                    : ('В сети · камер: ' + runtimeState.bridgeCameras.length))
+                : 'Не используется';
+        }
+
+        function render(focusIdx) {
             var wrap = $('<div class="vk-tv-list"></div>');
-            var mode = getConnectionMode();
-            var modeName = mode === 'auto' ? 'Авто (Шлюз + Прямой)' : (mode === 'bridge' ? 'Через шлюз Vektor NVR' : 'Напрямую к Hikvision (без ПК)');
-            var pMode = getPlayerMode();
-            var pModeName = pMode === 'auto' ? 'Авто (Фотопоток/MJPEG или HLS)' : (pMode === 'hls' ? 'Встроенный HLS-плеер' : 'Прямой RTSP (внешний плеер)');
+            var rowCount = 0;
 
             function addRow(title, sub, val, fn, rowStyle) {
+                var myIdx = rowCount;
+                rowCount += 1;
                 var r = $(
                     '<div class="vk-tv-row selector"' + (rowStyle ? (' style="' + rowStyle + '"') : '') + '>' +
                         '<div class="vk-tv-row-main"><div class="vk-tv-row-title">' + escHtml(title) + '</div>' + (sub ? '<div class="vk-tv-row-sub">' + escHtml(sub) + '</div>' : '') + '</div>' +
                         '<div class="vk-tv-row-right">' + escHtml(val) + '</div>' +
                     '</div>'
                 );
-                r.on('hover:enter', fn);
+                var rightNode = r.find('.vk-tv-row-right')[0];
+                var subNode = r.find('.vk-tv-row-sub')[0] || null;
+                r.on('hover:enter', function () {
+                    fn(r, rightNode, subNode, myIdx);
+                });
                 wrap.append(r);
+                return r;
             }
 
             var cloudCfgQ = getCloudConfigFromPrefs();
             var cloudValQ = cloudCfgQ.enabled
-                ? ('ВКЛ · ' + (cloudCfgQ.cloudSerial || '—'))
+                ? ('ВКЛ · ' + (cloudCfgQ.authMode === 'ddns' ? (cloudCfgQ.ddnsHost || 'DDNS') : (cloudCfgQ.cloudAccount || cloudCfgQ.cloudSerial || 'Hik-Connect')))
                 : 'ВЫКЛ (настроить)';
             addRow(
-                'Облако Hikvision / EZVIZ (без ПК)',
-                'Прямое подключение ТВ к облаку: регион, Serial, Verification Code, AppKey / AppSecret / Token',
+                'Облако Hik-Connect (Сервер + Пароль)',
+                'Вход по аккаунту Hik-Connect или DDNS (AppKey не требуется)',
                 cloudValQ,
-                function () {
+                function (_r, _right, _sub, myIdx) {
                     Lampa.Modal.close();
-                    openCloudSettingsModal(render, render);
+                    openCloudSettingsModal(function () { render(myIdx); }, function () { render(myIdx); });
                 },
                 cloudCfgQ.enabled ? 'border-color:#22C55E;background:#11261B;' : 'border-color:#2563EB;background:#13203A;'
             );
 
-            addRow('Режим мультиэкрана (без ПК)', 'Параллель обновляет все камеры одновременно; MJPEG — живой поток на поддерживаемых каналах', getMultiModeLabel(), function () {
-                setPref(KEYS.MULTI_MODE, getMultiMode() === 'parallel' ? 'mjpeg' : 'parallel');
-                Lampa.Modal.close();
-                render();
+            addRow('Режим мультиэкрана', 'Живой MJPEG — плавное видео 10–12 к/с; Быстрые кадры — для 6+ камер', getMultiModeLabel(), function (_r, rightNode) {
+                var nextM = getMultiMode() === 'mjpeg' ? 'parallel' : 'mjpeg';
+                setPref(KEYS.MULTI_MODE, nextM);
+                if (rightNode) rightNode.textContent = getMultiModeLabel(nextM);
             });
 
-            addRow('Режим подключения', 'По умолчанию работает напрямую с ТВ (без ПК). Шлюз Vektor NVR — по желанию', modeName, function () {
-                var next = mode === 'auto' ? 'direct' : (mode === 'direct' ? 'bridge' : 'auto');
+            addRow('Режим подключения', 'Авто: использует ПК-шлюз Vektor NVR если доступен, иначе напрямую с ТВ', getModeLabel(getConnectionMode()), function (_r, rightNode) {
+                var cur = getConnectionMode();
+                var next = cur === 'auto' ? 'direct' : (cur === 'direct' ? 'bridge' : 'auto');
                 setPref(KEYS.MODE, next);
-                Lampa.Modal.close();
-                render();
+                if (rightNode) rightNode.textContent = getModeLabel(next);
             });
 
-            addRow('Поток по умолчанию (одна камера)', 'HD (основной поток X01) даёт лучшую чёткость; в мультиэкране по умолчанию быстрый SD', getDefaultQuality() === 'sub' ? 'SD (Лёгкий)' : 'HD (Основной)', function () {
-                setPref(KEYS.QUALITY, getDefaultQuality() === 'main' ? 'sub' : 'main');
-                Lampa.Modal.close();
-                render();
+            addRow('Качество потока (HD / SD)', 'HD (основной поток X01 — 1080p/720p) или SD (доп. поток X02 — лёгкий)', getDefaultQuality() === 'sub' ? 'SD (Лёгкий)' : 'HD (Основной)', function (_r, rightNode) {
+                var nextQ = getDefaultQuality() === 'main' ? 'sub' : 'main';
+                setPref(KEYS.QUALITY, nextQ);
+                if (rightNode) rightNode.textContent = nextQ === 'sub' ? 'SD (Лёгкий)' : 'HD (Основной)';
             });
 
-            addRow('Пропорции изображения', '16:9 исправляет горизонтальное сжатие Hikvision 1080p-Lite (960×1080)', getAspectRatioLabel(getAspectRatioMode()), function () {
+            addRow('Пропорции изображения', '16:9 исправляет горизонтальное сжатие Hikvision 1080p-Lite (960×1080)', getAspectRatioLabel(getAspectRatioMode()), function (_r, rightNode) {
                 var a = getAspectRatioMode();
                 var nextA = a === '16:9' ? 'original' : (a === 'original' ? '4:3' : '16:9');
                 setPref(KEYS.ASPECT_RATIO, nextA);
-                Lampa.Modal.close();
-                render();
+                if (rightNode) rightNode.textContent = getAspectRatioLabel(nextA);
             });
 
-            addRow('Фильтр картинки (прямой режим)', 'Построчный деинтерлейс и повышение резкости без потери вертикальной чёткости', getFilterModeLabel(), function () {
-                setPref(KEYS.FILTER_MODE, getNextFilterMode(getFilterMode()));
-                Lampa.Modal.close();
-                render();
+            addRow('Фильтр картинки (прямой режим)', 'Построчный деинтерлейс и повышение резкости без потери чёткости', getFilterModeLabel(), function (_r, rightNode) {
+                var nextF = getNextFilterMode(getFilterMode());
+                setPref(KEYS.FILTER_MODE, nextF);
+                if (rightNode) rightNode.textContent = getFilterModeLabel(nextF);
             });
 
-            addRow('Режим видеоплеера', 'Авто: прямой просмотр для LG WebOS/Smart TV (или HLS); RTSP для VLC', pModeName, function () {
-                var nextP = pMode === 'auto' ? 'hls' : (pMode === 'hls' ? 'rtsp' : 'auto');
+            addRow('Режим видеоплеера', 'Авто: HLS / живой поток для Smart TV; RTSP для внешнего плеера VLC', getPlayerModeLabel(getPlayerMode()), function (_r, rightNode) {
+                var curP = getPlayerMode();
+                var nextP = curP === 'auto' ? 'hls' : (curP === 'hls' ? 'rtsp' : 'auto');
                 setPref(KEYS.PLAYER_MODE, nextP);
-                Lampa.Modal.close();
-                render();
+                if (rightNode) rightNode.textContent = getPlayerModeLabel(nextP);
             });
 
-            addRow('Превью на главном экране', '«Один кадр при входе» не перегружает процессор регистратора', getPreviewModeLabel(getPreviewMode()), function () {
-                var opts = ['once', '10', '15', '0'];
+            addRow('Обновление главного экрана', 'По умолчанию «Живое обновление (~2 сек)» — камеры обновляются в реальном времени', getPreviewModeLabel(getPreviewMode()), function (_r, rightNode) {
+                var opts = ['live', '5', '10', 'once', '0'];
                 var idx = opts.indexOf(getPreviewMode());
-                setPref(KEYS.PREVIEW_SEC, opts[(idx + 1) % opts.length]);
-                Lampa.Modal.close();
-                render();
+                var nextOpt = opts[(idx + 1) % opts.length];
+                setPref(KEYS.PREVIEW_SEC, nextOpt);
+                if (rightNode) rightNode.textContent = getPreviewModeLabel(nextOpt);
             });
 
-            addRow('Адрес ПК-шлюза Vektor NVR (необязательно)', 'Нужен только если вы хотите использовать свой ПК как прокси/транскодер', getBridgeUrl() || 'Не задан', function () {
-                openModalInput({ title: 'URL Vektor NVR (необязательно)', value: getBridgeUrl(), free: true, nosave: true }, function (v) {
+            var bridgeUrlRightNode = null;
+            var bridgeUrlRow = addRow('Адрес ПК-шлюза Vektor NVR (необязательно)', 'Даёт плавный HD 1080p 25 к/с, 12 к/с мультиэкран и прокси для Hik-Connect', getBridgeUrl() || 'Не задан', function (_r, _right, _sub, myIdx) {
+                openModalInput({ title: 'URL Vektor NVR (например http://192.168.1.10:3000)', value: getBridgeUrl(), free: true, nosave: true }, function (v) {
                     if (v !== undefined && v !== null) setPref(KEYS.BRIDGE, String(v).trim().replace(/\/+$/, ''));
-                }, render);
+                }, function () { render(myIdx); });
             });
+            bridgeUrlRightNode = bridgeUrlRow.find('.vk-tv-row-right')[0] || null;
 
-            addRow('Пароль ПК-шлюза (необязательно)', 'Заполняется только при использовании удалённого ПК Vektor NVR', getBridgeKey() ? '•••••• (задан)' : 'Не задан', function () {
+            addRow('Пароль ПК-шлюза (необязательно)', 'Заполняется только при удалённом подключении к ПК Vektor NVR', getBridgeKey() ? '•••••• (задан)' : 'Не задан', function (_r, _right, _sub, myIdx) {
                 openModalInput({ title: 'Пароль удалённого шлюза Vektor NVR', value: getBridgeKey(), free: true, nosave: true }, function (v) {
                     if (v !== undefined && v !== null) setPref(KEYS.BRIDGE_KEY, String(v).trim());
-                }, render);
+                }, function () { render(myIdx); });
             });
 
-            addRow('Обработка видео на ПК-шлюзе (необязательно)', 'Чёткий HD 16:9 (деинтерлейс + 1080p) или Оригинал', getHlsProcessingLabel(), function () {
+            addRow('Обработка видео на ПК-шлюзе', 'Чёткий HD 16:9 (деинтерлейс + 1080p) или Оригинал', getHlsProcessingLabel(), function (_r, rightNode) {
                 var nextProc = getHlsProcessingMode() === 'hd169' ? 'original' : 'hd169';
                 setPref(KEYS.HLS_PROC, nextProc);
-                Lampa.Modal.close();
-                render();
+                if (rightNode) rightNode.textContent = getHlsProcessingLabel(nextProc);
             });
 
-            addRow('Найти ПК Vektor NVR в сети (необязательно)', 'Автопоиск компьютера со шлюзом (:3000)', 'Найти', function () {
+            var bridgeTestSubNode = null;
+            addRow('Найти ПК Vektor NVR в сети', 'Автопоиск компьютера со шлюзом (:3000)', 'Найти', function (_r, rightNode) {
+                if (rightNode) rightNode.textContent = 'Поиск...';
                 notify('Поиск ПК Vektor NVR в локальной сети...');
                 startAutoBridgeDiscovery(function (hit) {
                     if (hit && hit.bridgeUrl) {
                         setPref(KEYS.BRIDGE, hit.bridgeUrl);
                         setPref(KEYS.MODE, 'auto');
+                        if (bridgeUrlRightNode) bridgeUrlRightNode.textContent = hit.bridgeUrl;
                         checkBridgeHealth(true, function (ok) {
+                            if (rightNode) rightNode.textContent = ok ? 'Найден ✓' : 'Нужен ключ';
+                            if (bridgeTestSubNode) bridgeTestSubNode.textContent = 'Статус: ' + getBridgeStatusText();
                             notify(ok ? ('Подключён Vektor NVR: ' + hit.ip + ':3000') : ('Найден ПК ' + hit.ip + ', но нужен пароль шлюза'));
-                            Lampa.Modal.close();
-                            render();
                         });
                     } else {
+                        if (rightNode) rightNode.textContent = 'Не найден';
                         notify('ПК Vektor NVR в локальной сети не найден');
                     }
                 }, true);
             });
 
-            var bridgeStatusSub = runtimeState.bridgeOnline
-                ? (runtimeState.bridgeAuthRequired && !runtimeState.bridgeAuthenticated
-                    ? 'В сети, но требуется пароль доступа'
-                    : ('В сети · камер: ' + runtimeState.bridgeCameras.length))
-                : 'Не используется';
-            addRow('Проверить связь с ПК-шлюзом (необязательно)', 'Статус: ' + bridgeStatusSub, 'Тест', function () {
+            var bridgeTestRow = addRow('Проверить связь с ПК-шлюзом', 'Статус: ' + getBridgeStatusText(), 'Тест', function (_r, rightNode, subNode) {
+                if (rightNode) rightNode.textContent = 'Тест...';
                 checkBridgeHealth(true, function (ok) {
+                    if (rightNode) rightNode.textContent = ok ? 'В сети ✓' : 'Офлайн';
+                    if (subNode) subNode.textContent = 'Статус: ' + getBridgeStatusText();
                     notify(ok ? 'Шлюз Vektor NVR доступен (' + runtimeState.bridgeCameras.length + ' кам.)' : (runtimeState.bridgeOnline && runtimeState.bridgeAuthRequired ? 'Шлюз требует пароль удалённого доступа' : 'ПК-шлюз не подключён — работает прямой режим без ПК'));
-                    Lampa.Modal.close();
-                    render();
                 });
             });
+            bridgeTestSubNode = bridgeTestRow.find('.vk-tv-row-sub')[0] || null;
 
             var loaderMeta = (window.VektorLampaLoader && window.VektorLampaLoader.getMeta)
                 ? window.VektorLampaLoader.getMeta()
                 : null;
             var verSub = 'Установлена v' + PLUGIN_VERSION + (loaderMeta && loaderMeta.sha ? (' · #' + String(loaderMeta.sha).slice(0, 7)) : '');
-            addRow('Проверить обновление плагина', verSub, 'Обновить', function () {
+            addRow('Проверить обновление плагина', verSub, 'Обновить', function (_r, rightNode) {
                 if (!window.VektorLampaLoader || typeof window.VektorLampaLoader.checkForUpdate !== 'function') {
                     notify('Установлена версия v' + PLUGIN_VERSION + ' (подключите через lampa.js для автообновлений)');
                     return;
                 }
+                if (rightNode) rightNode.textContent = 'Проверка...';
                 notify('Проверка обновлений Vektor CCTV...');
                 window.VektorLampaLoader.checkForUpdate(function (info) {
                     if (!info || !info.ok) {
+                        if (rightNode) rightNode.textContent = 'Ошибка';
                         notify('Не удалось проверить обновление: ' + (info && info.error ? info.error : 'нет сети'));
                         return;
                     }
@@ -6074,6 +7292,7 @@
                         Lampa.Modal.close();
                         window.VektorLampaLoader.applyUpdateAndReload(info.remoteSha);
                     } else {
+                        if (rightNode) rightNode.textContent = 'Актуальна ✓';
                         notify('Установлена актуальная версия v' + PLUGIN_VERSION);
                     }
                 });
@@ -6089,8 +7308,11 @@
                     else Lampa.Controller.toggle('content');
                 }
             });
+            if (focusIdx !== undefined && focusIdx !== null && focusIdx > 0) {
+                focusModalRowAt(wrap, focusIdx);
+            }
         }
-        render();
+        render(0);
     }
 
     // -------------------------------------------------------------------------
@@ -6107,7 +7329,7 @@
                 icon: ICON_CCTV
             });
 
-            // --- DIRECT HIKVISION / EZVIZ CLOUD (NO PC REQUIRED) ---
+            // --- HIK-CONNECT CLOUD (SERVER + ACCOUNT + PASSWORD, NO APPKEY REQUIRED) ---
             Lampa.SettingsApi.addParam({
                 component: 'vektor_cctv_settings',
                 param: {
@@ -6120,162 +7342,88 @@
                     default: '0'
                 },
                 field: {
-                    name: 'Облако Hikvision / EZVIZ (без ПК)',
-                    description: 'Прямое подключение телевизора к облаку без компьютера и без белого IP'
+                    name: 'Облако Hik-Connect',
+                    description: 'Подключение по аккаунту Hik-Connect или DDNS (без AppKey и ключей разработчика)'
                 }
             });
 
             Lampa.SettingsApi.addParam({
                 component: 'vektor_cctv_settings',
                 param: {
-                    name: 'vektor_cctv_qr_cloud',
-                    type: 'button'
-                },
-                field: {
-                    name: 'Облако: вставить из QR-кода / сервера DVR',
-                    description: 'Вставьте текст QR «Add device via Hik-Connect» или адрес вида litedev.sgp.hik-connect.com'
-                },
-                onChange: function () {
-                    Lampa.Input.edit({
-                        title: 'QR-код Hik-Connect или Server Address (litedev.sgp.hik-connect.com)',
-                        value: '',
-                        free: true,
-                        nosave: true
-                    }, function (v) {
-                        if (!v) return;
-                        var parsed = parseHikConnectQrText(v);
-                        var hits = [];
-                        if (parsed.region) {
-                            setPref(KEYS.CLOUD_REGION, parsed.region);
-                            hits.push('регион ' + parsed.region.toUpperCase());
-                        }
-                        if (parsed.serial) {
-                            setPref(KEYS.CLOUD_SERIAL, parsed.serial);
-                            hits.push('SN ' + parsed.serial);
-                        }
-                        if (parsed.verifyCode) {
-                            setPref(KEYS.CLOUD_VERIFY_CODE, parsed.verifyCode);
-                            hits.push('код задан');
-                        }
-                        runtimeState.devicesDirty = true;
-                        if (hits.length > 0) {
-                            notify('Заполнено: ' + hits.join(', '));
-                        } else {
-                            notify('Не удалось распознать QR-код или сервер');
-                        }
-                    });
-                }
-            });
-
-            Lampa.SettingsApi.addParam({
-                component: 'vektor_cctv_settings',
-                param: {
-                    name: KEYS.CLOUD_REGION,
+                    name: KEYS.CLOUD_AUTH_MODE,
                     type: 'select',
                     values: {
-                        sg: 'Сингапур · litedev.sgp.hik-connect.com (isgpopen)',
-                        eu: 'Европа · litedev.eu.hik-connect.com (ieuopen)',
-                        ru: 'РФ / СНГ · litedev.rus.hik-connect.com (iruopen)',
-                        global: 'Глобальный · litedev.hik-connect.com (open)',
-                        us: 'США · litedev.us.hik-connect.com (iusopen)',
-                        cn: 'Китай · open.ys7.com'
+                        hikconnect: 'Аккаунт Hik-Connect (Сервер + Логин + Пароль)',
+                        ddns: 'Hik-Connect DDNS (Домен + Пароль DVR)',
+                        ezviz: 'EZVIZ Open Platform (расширенный)'
                     },
-                    default: 'sg'
+                    default: 'hikconnect'
                 },
                 field: {
-                    name: 'Облако: сервер DVR / регион',
-                    description: 'Должен совпадать с полем Server Address в меню «Platform Access» на DVR'
+                    name: 'Облако: способ подключения',
+                    description: 'Выберите обычный вход Hik-Connect или DDNS'
                 }
             });
 
             Lampa.SettingsApi.addParam({
                 component: 'vektor_cctv_settings',
                 param: {
-                    name: KEYS.CLOUD_SERIAL,
-                    type: 'input',
-                    values: '',
-                    default: ''
-                },
-                field: {
-                    name: 'Облако: серийный номер DVR (Serial)',
-                    description: '9 символов из QR-кода «Add device via Hik-Connect» или с наклейки регистратора'
-                }
-            });
-
-            Lampa.SettingsApi.addParam({
-                component: 'vektor_cctv_settings',
-                param: {
-                    name: KEYS.CLOUD_VERIFY_CODE,
-                    type: 'input',
-                    values: '',
-                    default: ''
-                },
-                field: {
-                    name: 'Облако: Verification Code (если есть шифрование)',
-                    description: 'Если галочка «Stream Encryption» на DVR выключена — можно оставить пустым'
-                }
-            });
-
-            Lampa.SettingsApi.addParam({
-                component: 'vektor_cctv_settings',
-                param: {
-                    name: KEYS.CLOUD_APP_KEY,
-                    type: 'input',
-                    values: '',
-                    default: ''
-                },
-                field: {
-                    name: 'Облако: AppKey (open.ezvizlife.com)',
-                    description: 'Ключ приложения из кабинета разработчика EZVIZ Open Platform'
-                }
-            });
-
-            Lampa.SettingsApi.addParam({
-                component: 'vektor_cctv_settings',
-                param: {
-                    name: KEYS.CLOUD_APP_SECRET,
-                    type: 'input',
-                    values: '',
-                    default: ''
-                },
-                field: {
-                    name: 'Облако: AppSecret (open.ezvizlife.com)',
-                    description: 'Секретный ключ приложения рядом с AppKey'
-                }
-            });
-
-            Lampa.SettingsApi.addParam({
-                component: 'vektor_cctv_settings',
-                param: {
-                    name: KEYS.CLOUD_ACCESS_TOKEN,
-                    type: 'input',
-                    values: '',
-                    default: ''
-                },
-                field: {
-                    name: 'Облако: Access Token (необязательно)',
-                    description: 'Готовый токен, если не хотите вводить AppKey и AppSecret'
-                }
-            });
-
-            Lampa.SettingsApi.addParam({
-                component: 'vektor_cctv_settings',
-                param: {
-                    name: KEYS.CLOUD_CHANNELS,
+                    name: KEYS.CLOUD_SERVER,
                     type: 'select',
                     values: {
-                        '1': '1 канал',
-                        '2': '2 канала',
-                        '4': '4 канала',
-                        '8': '8 каналов',
-                        '16': '16 каналов',
-                        '32': '32 канала'
+                        auto: 'Авто · api.hik-connect.com',
+                        sg: 'Сингапур · apiisgp.hik-connect.com',
+                        eu: 'Европа · apiieu.hik-connect.com',
+                        ru: 'РФ / СНГ · apiiru.hik-connect.com',
+                        us: 'США · apiius.hik-connect.com'
                     },
-                    default: '8'
+                    default: 'auto'
                 },
                 field: {
-                    name: 'Облако: количество каналов',
-                    description: 'Сколько каналов регистратора добавить на главный экран и в мультиэкран'
+                    name: 'Облако: сервер Hik-Connect',
+                    description: 'Оставьте «Авто» — регион определится сам по вашему аккаунту'
+                }
+            });
+
+            Lampa.SettingsApi.addParam({
+                component: 'vektor_cctv_settings',
+                param: {
+                    name: KEYS.CLOUD_ACCOUNT,
+                    type: 'input',
+                    values: '',
+                    default: ''
+                },
+                field: {
+                    name: 'Облако: логин (Email / Телефон или admin)',
+                    description: 'Учётная запись Hik-Connect (или логин DVR для DDNS)'
+                }
+            });
+
+            Lampa.SettingsApi.addParam({
+                component: 'vektor_cctv_settings',
+                param: {
+                    name: KEYS.CLOUD_PASSWORD,
+                    type: 'input',
+                    values: '',
+                    default: ''
+                },
+                field: {
+                    name: 'Облако: пароль',
+                    description: 'Пароль от аккаунта Hik-Connect (или пароль DVR для DDNS)'
+                }
+            });
+
+            Lampa.SettingsApi.addParam({
+                component: 'vektor_cctv_settings',
+                param: {
+                    name: KEYS.CLOUD_DDNS_HOST,
+                    type: 'input',
+                    values: '',
+                    default: ''
+                },
+                field: {
+                    name: 'Облако DDNS: домен или внешний IP (опционально)',
+                    description: 'Например myhome.hik-connect.com (только для режима DDNS)'
                 }
             });
 
@@ -6286,20 +7434,43 @@
                     type: 'button'
                 },
                 field: {
-                    name: 'Проверить облако Hikvision (канал 1)',
-                    description: 'Проверяет подключение напрямую с ТВ к серверу EZVIZ / Hikvision без ПК'
+                    name: 'Войти в облако Hik-Connect и загрузить камеры',
+                    description: 'Проверяет вход по серверу, логину и паролю и загружает все камеры'
                 },
                 onChange: function () {
                     var c = getCloudConfigFromPrefs();
+                    if (c.authMode === 'hikconnect') {
+                        if (!c.cloudAccount || !c.cloudPassword) {
+                            notify('Сначала укажите логин и пароль аккаунта Hik-Connect');
+                            return;
+                        }
+                        notify('Вход в облако Hik-Connect...');
+                        loginHikConnectAccount(c, function (res) {
+                            if (res && res.ok) {
+                                setPref(KEYS.CLOUD_ENABLED, '1');
+                                runtimeState.devicesDirty = true;
+                                notify('Облако Hik-Connect подключено! Камер: ' + ((res.cameras && res.cameras.length) || 0));
+                            } else {
+                                notify('Hik-Connect: ' + (res && res.error ? res.error : 'нет ответа'));
+                            }
+                        });
+                        return;
+                    }
+                    if (c.authMode === 'ddns') {
+                        if (!isValidHostOrIp(c.ddnsHost)) {
+                            notify('Укажите домен Hik-Connect DDNS или IP-адрес');
+                            return;
+                        }
+                        setPref(KEYS.CLOUD_ENABLED, '1');
+                        runtimeState.devicesDirty = true;
+                        notify('DDNS включён: ' + c.ddnsHost);
+                        return;
+                    }
                     if (!c.cloudSerial || c.cloudSerial.length < 5) {
-                        notify('Сначала укажите серийный номер DVR (Serial)');
+                        notify('Откройте «Облако Hik-Connect» на главном экране для настройки EZVIZ Open Platform');
                         return;
                     }
-                    if (!c.cloudAccessToken && (!c.cloudAppKey || !c.cloudAppSecret)) {
-                        notify('Укажите AppKey + AppSecret или готовый Access Token');
-                        return;
-                    }
-                    notify('Проверка облака ' + getCloudRegionLabel(c.cloudRegion) + '...');
+                    notify('Проверка облака EZVIZ...');
                     resolveCloudCameraLiveUrl({
                         deviceId: 'cloud-prefs',
                         channelNumber: 1,
@@ -6313,7 +7484,7 @@
                         if (res && res.ok) {
                             setPref(KEYS.CLOUD_ENABLED, '1');
                             runtimeState.devicesDirty = true;
-                            notify('Успешно! Облако Hikvision работает, камеры включены');
+                            notify('Успешно! Облако EZVIZ работает, камеры включены');
                         } else {
                             notify('Ошибка облака: ' + (res && res.error ? res.error : 'нет ответа сервера'));
                         }
@@ -6321,21 +7492,41 @@
                 }
             });
 
-            // --- MULTI-SCREEN & DIRECT TV DISPLAY SETTINGS ---
+            // --- LIVE PREVIEW & MULTI-SCREEN DISPLAY SETTINGS ---
+            Lampa.SettingsApi.addParam({
+                component: 'vektor_cctv_settings',
+                param: {
+                    name: KEYS.PREVIEW_SEC,
+                    type: 'select',
+                    values: {
+                        live: 'Живое обновление (~2 сек)',
+                        '5': 'Раз в 5 сек',
+                        '10': 'Раз в 10 сек',
+                        once: 'Один кадр при входе',
+                        '0': 'Выкл'
+                    },
+                    default: 'live'
+                },
+                field: {
+                    name: 'Обновление камер на главном экране',
+                    description: 'Режим живого обновления показывает актуальную картинку в реальном времени'
+                }
+            });
+
             Lampa.SettingsApi.addParam({
                 component: 'vektor_cctv_settings',
                 param: {
                     name: KEYS.MULTI_MODE,
                     type: 'select',
                     values: {
-                        parallel: 'Параллельный JPEG (все камеры сразу)',
-                        mjpeg: 'MJPEG (живой поток на поддерживаемых камерах)'
+                        mjpeg: 'Живой MJPEG (плавно 10–12 к/с)',
+                        parallel: 'Быстрые кадры (все камеры сразу)'
                     },
-                    default: 'parallel'
+                    default: 'mjpeg'
                 },
                 field: {
                     name: 'Режим мультиэкрана',
-                    description: 'Все камеры в сетке 2×2 / 3×2 обновляются одновременно, без очереди'
+                    description: 'Живой MJPEG даёт плавное видео; при 6+ камерах автоматически оптимизируется'
                 }
             });
 
@@ -6586,6 +7777,7 @@
     }
 
     function destroyPlugin() {
+        resetFullscreenChrome();
         abortAllDirectRequests();
         for (var i = 0; i < runtimeState.activeTimers.length; i++) {
             try { clearInterval(runtimeState.activeTimers[i]); } catch (e) {}

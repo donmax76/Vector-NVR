@@ -10,6 +10,7 @@ import {
   maskCredentialsInText,
 } from './digestAuth.ts';
 import { findDeviceIpByMacViaSadp } from './scanner.ts';
+import { isLocalLanRequest } from './security.ts';
 import { nvrLog } from './logger.ts';
 import type { NvrArchiveRecorder } from './archiveRecorder.ts';
 import { buildChannelRtspUrl, buildRtspUrl, getBrandProfile } from '../src/data/rtspProfiles.ts';
@@ -1356,6 +1357,7 @@ class StreamWorker {
     const proc = spawn(ffmpegBin, args, {
       shell: false,
       stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
     });
     this.ff = proc;
 
@@ -1621,13 +1623,14 @@ export class NvrStreamHub {
   private socketSubs = new Map<WebSocket, Set<string>>();
   private socketAlive = new WeakMap<WebSocket, boolean>();
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private closeHooks: Array<() => void> = [];
   private resolveFfmpeg: () => FfmpegInfo;
   private archiveRecorder?: NvrArchiveRecorder;
 
   constructor(resolveFfmpeg: () => FfmpegInfo, archiveRecorder?: NvrArchiveRecorder) {
     this.resolveFfmpeg = resolveFfmpeg;
     this.archiveRecorder = archiveRecorder;
-    this.wss = new WebSocketServer({ noServer: true });
+    this.wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
 
     this.heartbeatTimer = setInterval(() => {
       for (const ws of this.wss.clients) {
@@ -1647,6 +1650,7 @@ export class NvrStreamHub {
         }
       }
     }, 15_000);
+    if (this.heartbeatTimer.unref) this.heartbeatTimer.unref();
 
     this.wss.on('connection', (ws) => {
       this.socketSubs.set(ws, new Set());
@@ -1722,9 +1726,20 @@ export class NvrStreamHub {
   }
 
   attach(server: http.Server) {
+    const allowProxyAdmin =
+      process.env.VEKTOR_ALLOW_PROXY_ADMIN === '1' || Boolean(process.env.K_SERVICE);
     server.on('upgrade', (req, socket, head) => {
       const reqUrl = req.url || '';
       if (!reqUrl.startsWith('/ws/streams')) {
+        return;
+      }
+      if (!allowProxyAdmin && !isLocalLanRequest(req)) {
+        try {
+          socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        } catch {
+          // ignore
+        }
+        socket.destroy();
         return;
       }
       this.wss.handleUpgrade(req, socket, head, (ws) => {
@@ -1866,6 +1881,10 @@ export class NvrStreamHub {
     }
   }
 
+  registerCloseHook(hook: () => void) {
+    this.closeHooks.push(hook);
+  }
+
   closeAll() {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
@@ -1876,6 +1895,14 @@ export class NvrStreamHub {
     }
     this.workers.clear();
     this.socketSubs.clear();
+    for (const hook of this.closeHooks) {
+      try {
+        hook();
+      } catch {
+        // ignore close hook failures
+      }
+    }
+    this.closeHooks = [];
     void this.archiveRecorder?.shutdown();
     try {
       this.wss.close();

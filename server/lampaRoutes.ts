@@ -15,15 +15,22 @@ import {
   searchHikvisionRecordings,
 } from './hikvisionArchive.ts';
 import { discoverRealNetworkDevices } from './scanner.ts';
+import {
+  AuthRateLimiter,
+  getClientRateLimitKey,
+  isLocalLanRequest,
+} from './security.ts';
 import { nvrStore } from './store.ts';
 
 function readProjectLampaAsset(filename: string): string | null {
   const safeName = path.basename(filename);
+  const envDist = process.env.VEKTOR_DIST_DIR ? path.resolve(process.env.VEKTOR_DIST_DIR) : '';
   const candidates = [
+    envDist ? path.join(envDist, safeName) : '',
     path.resolve(process.cwd(), safeName),
     path.resolve(process.cwd(), 'public', safeName),
     path.resolve(process.cwd(), 'dist', safeName),
-  ];
+  ].filter(Boolean);
   for (const filePath of candidates) {
     try {
       if (fs.existsSync(filePath)) {
@@ -58,6 +65,56 @@ const EZVIZ_REGION_ENDPOINTS: Record<string, string> = {
   cn: 'https://open.ys7.com',
 };
 
+const HIKCONNECT_REGION_ENDPOINTS: Record<string, string> = {
+  auto: 'https://api.hik-connect.com',
+  global: 'https://api.hik-connect.com',
+  sg: 'https://apiisgp.hik-connect.com',
+  eu: 'https://apiieu.hik-connect.com',
+  ru: 'https://apiiru.hik-connect.com',
+  us: 'https://apiius.hik-connect.com',
+};
+
+const OFFICIAL_HIK_HOST_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:hik-connect|ezvizlife|ezviz)\.com$/i;
+
+function resolveSafeHikConnectApiBase(rawServer: string): string | null {
+  const s = String(rawServer || '').trim().toLowerCase();
+  if (!s || s === 'auto' || s === 'global') return HIKCONNECT_REGION_ENDPOINTS.auto;
+  if (HIKCONNECT_REGION_ENDPOINTS[s]) return HIKCONNECT_REGION_ENDPOINTS[s];
+  // Map DVR platform-access hostnames like litedev.sgp.hik-connect.com -> apiisgp.hik-connect.com
+  if (s.includes('hik-connect.com') || s.includes('ezvizlife.com') || s.includes('ys7.com') || s.includes('hikvision.com')) {
+    if (s.includes('sgp') || s.includes('isgp')) return HIKCONNECT_REGION_ENDPOINTS.sg;
+    if (s.includes('rus') || s.includes('iru')) return HIKCONNECT_REGION_ENDPOINTS.ru;
+    if (s.includes('.eu.') || s.includes('ieu')) return HIKCONNECT_REGION_ENDPOINTS.eu;
+    if (s.includes('.us.') || s.includes('ius')) return HIKCONNECT_REGION_ENDPOINTS.us;
+  }
+  const cleanedHost = s.replace(/^https?:\/\//i, '').replace(/\/.*$/, '').replace(/:\d+$/, '');
+  if (OFFICIAL_HIK_HOST_RE.test(cleanedHost)) {
+    return `https://${cleanedHost}`;
+  }
+  return null;
+}
+
+function mapHikConnectErrorMessage(code: string, rawMsg: string): string {
+  switch (code) {
+    case '1012':
+    case '1013':
+    case '1014':
+    case '1226':
+    case '10004':
+      return 'Неверный логин (email/телефон) или пароль аккаунта Hik-Connect.';
+    case '10002':
+    case '10003':
+      return 'Сессия Hik-Connect истекла — выполните вход повторно.';
+    case '1015':
+    case '1020':
+      return 'Аккаунт Hik-Connect требует подтверждения входа (2FA/капча) в мобильном приложении.';
+    case '20002':
+      return 'Устройство сейчас не в сети в облаке Hik-Connect.';
+    default:
+      return rawMsg ? `Hik-Connect (${code}): ${rawMsg}` : `Ошибка входа Hik-Connect (код ${code})`;
+  }
+}
+
 function mapEzvizErrorMessage(code: string, rawMsg: string): string {
   switch (code) {
     case '10002':
@@ -77,21 +134,6 @@ function mapEzvizErrorMessage(code: string, rawMsg: string): string {
     default:
       return rawMsg ? `Облако Hikvision/EZVIZ (${code}): ${rawMsg}` : `Ошибка облака Hikvision/EZVIZ (код ${code})`;
   }
-}
-
-function isLocalLanRequest(req: express.Request): boolean {
-  // Requests coming through Cloudflare Tunnel or any reverse proxy are treated as remote
-  if (
-    req.headers['cf-connecting-ip'] ||
-    req.headers['x-forwarded-for'] ||
-    req.headers['x-real-ip']
-  ) {
-    return false;
-  }
-  const raw = String(req.socket.remoteAddress || '').trim();
-  const normalized = raw.startsWith('::ffff:') ? raw.slice(7) : raw;
-  if (normalized === '127.0.0.1' || normalized === '::1') return true;
-  return isPrivateLanIpv4(normalized);
 }
 
 function extractRequestAccessKey(req: express.Request): string {
@@ -115,9 +157,10 @@ export function registerLampaRoutes(
     appVersion: string;
     resolveFfmpegBinary: () => { bin: string; available: boolean; bundled: boolean };
   }
-) {
+): { shutdown: () => void } {
   const hlsManager = new LampaHlsManager(() => deps.resolveFfmpegBinary());
   const deviceTokens = new Map<string, DeviceTokenEntry>();
+  const authLimiter = new AuthRateLimiter({ maxFailures: 10, windowMs: 5 * 60 * 1000 });
   // Ephemeral per-process HMAC secret for signing HLS segment URLs when remote auth is enabled
   const hlsSegmentHmacSecret = crypto.randomBytes(32);
 
@@ -141,23 +184,70 @@ export function registerLampaRoutes(
     }
   }
 
-  function isAuthRequiredForRequest(req: express.Request): boolean {
+  /**
+   * Fail-closed remote gate:
+   * - Direct LAN/localhost requests are allowed (unless requireKeyOnLan + key is set).
+   * - Remote (tunneled/proxied/public IP) requests are DENIED unless remote access is
+   *   explicitly enabled AND protected with an access key.
+   */
+  function isRemoteBlocked(req: express.Request): boolean {
+    if (isLocalLanRequest(req)) return false;
     const cfg = nvrStore.getLampaRemoteConfig();
-    if (!cfg.hasKey) return false;
-    if (cfg.requireKeyOnLan) return true;
-    return cfg.enabled && !isLocalLanRequest(req);
+    return !cfg.enabled || !cfg.hasKey;
   }
 
-  function isRequestAuthenticated(req: express.Request): boolean {
-    if (!isAuthRequiredForRequest(req)) return true;
+  function isAuthRequiredForRequest(req: express.Request): boolean {
+    const cfg = nvrStore.getLampaRemoteConfig();
+    if (!isLocalLanRequest(req)) {
+      return true;
+    }
+    return cfg.hasKey && cfg.requireKeyOnLan;
+  }
+
+  function verifyRequestKeyWithRateLimit(req: express.Request): {
+    ok: boolean;
+    rateLimited?: boolean;
+    retryAfterSec?: number;
+  } {
+    if (!isAuthRequiredForRequest(req)) return { ok: true };
+    const rateKey = getClientRateLimitKey(req);
+    const limitState = authLimiter.check(rateKey);
+    if (!limitState.allowed) {
+      return { ok: false, rateLimited: true, retryAfterSec: limitState.retryAfterSec };
+    }
     const key = extractRequestAccessKey(req);
-    if (!key) return false;
-    return nvrStore.verifyLampaRemoteKey(key);
+    if (!key) {
+      return { ok: false };
+    }
+    if (nvrStore.verifyLampaRemoteKey(key)) {
+      authLimiter.recordSuccess(rateKey);
+      return { ok: true };
+    }
+    authLimiter.recordFailure(rateKey);
+    return { ok: false };
   }
 
   const requireLampaAuth: express.RequestHandler = (req, res, next) => {
-    if (isRequestAuthenticated(req)) {
+    if (isRemoteBlocked(req)) {
+      res.status(403).json({
+        ok: false,
+        remoteDisabled: true,
+        error: 'Удалённый доступ Lampa TV отключён или не задан пароль доступа в Vektor NVR',
+      });
+      return;
+    }
+    const authRes = verifyRequestKeyWithRateLimit(req);
+    if (authRes.ok) {
       next();
+      return;
+    }
+    if (authRes.rateLimited) {
+      res.setHeader('Retry-After', String(authRes.retryAfterSec || 60));
+      res.status(429).json({
+        ok: false,
+        authRequired: true,
+        error: `Слишком много неверных попыток входа. Повторите через ${authRes.retryAfterSec || 60} сек.`,
+      });
       return;
     }
     res.status(401).json({
@@ -193,7 +283,7 @@ export function registerLampaRoutes(
   // API CORS: never mix wildcard with credentials; echo explicit Origin for Smart TV / WebOS clients
   const applyLampaApiCors: express.RequestHandler = (req, res, next) => {
     const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
-    if (origin && /^https?:\/\//i.test(origin)) {
+    if (origin && /^https?:\/\/[^\r\n]+$/i.test(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
     } else if (!isAuthRequiredForRequest(req)) {
@@ -275,8 +365,9 @@ export function registerLampaRoutes(
         defaultBridge = explicitBridge.replace(/\/+$/, '');
       } else {
         const proto = req.headers['x-forwarded-proto'] === 'https' ? 'https' : req.protocol || 'http';
-        const host = req.get('host') || '127.0.0.1:3000';
-        defaultBridge = `${proto}://${host}`;
+        const rawHost = String(req.get('host') || '127.0.0.1:3000').trim();
+        const safeHost = /^[a-zA-Z0-9._:-]+$/.test(rawHost) ? rawHost : '127.0.0.1:3000';
+        defaultBridge = `${proto}://${safeHost}`;
       }
       prefix = `window.__VEKTOR_DEFAULT_BRIDGE__ = ${JSON.stringify(defaultBridge)};\n`;
     }
@@ -333,33 +424,54 @@ export function registerLampaRoutes(
       nvrStore.setLampaRemoteKey('');
     } else if (typeof body.accessKey === 'string' && body.accessKey.trim().length > 0) {
       const cleanKey = body.accessKey.trim();
-      if (cleanKey.length < 4 || cleanKey.length > 64) {
-        res.status(400).json({ ok: false, error: 'Пароль / ключ доступа должен быть от 4 до 64 символов' });
+      if (cleanKey.length < 6 || cleanKey.length > 64) {
+        res.status(400).json({ ok: false, error: 'Пароль / ключ доступа должен быть от 6 до 64 символов' });
         return;
       }
       nvrStore.setLampaRemoteKey(cleanKey);
     }
 
-    nvrStore.updateSettings(patch);
+    nvrStore.updateLampaRemoteSettings(patch);
     res.json({ ok: true, config: nvrStore.getLampaRemoteConfig() });
   });
 
   app.get('/api/lampa/ping', (req, res) => {
+    if (isRemoteBlocked(req)) {
+      res.status(403).json({
+        ok: false,
+        remoteDisabled: true,
+        authRequired: true,
+        authenticated: false,
+        error: 'Удалённый доступ Lampa TV отключён или не задан пароль доступа в Vektor NVR',
+      });
+      return;
+    }
     const ff = deps.resolveFfmpegBinary();
     const authRequired = isAuthRequiredForRequest(req);
-    const authenticated = isRequestAuthenticated(req);
+    const authCheck = verifyRequestKeyWithRateLimit(req);
+    if (authCheck.rateLimited) {
+      res.setHeader('Retry-After', String(authCheck.retryAfterSec || 60));
+      res.status(429).json({
+        ok: false,
+        authRequired: true,
+        authenticated: false,
+        error: `Слишком много неверных попыток входа. Повторите через ${authCheck.retryAfterSec || 60} сек.`,
+      });
+      return;
+    }
+    const authenticated = authCheck.ok;
     const remoteCfg = nvrStore.getLampaRemoteConfig();
     const state = nvrStore.getPublicState();
 
     res.json({
       ok: true,
-      version: deps.appVersion,
+      version: authenticated ? deps.appVersion : undefined,
       authRequired,
       authenticated,
       ffmpegAvailable: authenticated ? ff.available : false,
       activeHlsSessions: authenticated ? hlsManager.getActiveCount() : 0,
       cameraCount: authenticated ? state.cameras.length : 0,
-      defaultProcessing: remoteCfg.defaultProcessing,
+      defaultProcessing: authenticated ? remoteCfg.defaultProcessing : 'hd169',
     });
   });
 
@@ -404,9 +516,10 @@ export function registerLampaRoutes(
     }
     const password = nvrStore.getCameraPassword(cam.id);
     const quality: 'main' | 'sub' = req.query.quality === 'main' ? 'main' : 'sub';
+    const fullHd = req.query.full === '1';
     const sourcePref = String(req.query.source || 'auto');
 
-    // Try crisp deinterlaced 16:9 RTSP frame first when FFmpeg is available (solves blurry DVR ISAPI /picture!)
+    // Prefer warm live FFmpeg frame buffer (<5ms) for smooth Home/Multi updates with real HD vs SD quality
     if (sourcePref !== 'isapi') {
       const secretRtsp =
         nvrStore.getSecretRtspUrl(cam.id, quality) ||
@@ -418,17 +531,25 @@ export function registerLampaRoutes(
           username: cam.username,
           password,
         });
-      const rtspBuf = await hlsManager.captureRtspJpeg({
-        cacheKey: `cam:${cam.id}:${quality}`,
-        rtspUrl: secretRtsp,
-        quality,
-        deinterlace169: true,
-        timeoutMs: 4200,
-      });
+      const rtspBuf =
+        (await hlsManager.getWarmLiveFrame({
+          workerKey: `cam:${cam.id}`,
+          rtspUrl: secretRtsp,
+          quality,
+          fullHd,
+          timeoutMs: 4200,
+        })) ||
+        (await hlsManager.captureRtspJpeg({
+          cacheKey: `cam:${cam.id}:${quality}`,
+          rtspUrl: secretRtsp,
+          quality,
+          deinterlace169: true,
+          timeoutMs: 4200,
+        }));
       if (rtspBuf) {
         res.setHeader('Content-Type', 'image/jpeg');
         res.setHeader('Cache-Control', 'no-store');
-        res.setHeader('X-Vektor-Snap-Source', 'rtsp-hd');
+        res.setHeader('X-Vektor-Snap-Source', 'rtsp-live');
         res.send(rtspBuf);
         return;
       }
@@ -467,6 +588,7 @@ export function registerLampaRoutes(
     entry.lastTouchAt = Date.now();
     const channelNumber = Math.max(1, Math.min(64, Number(req.params.channel) || 1));
     const quality: 'main' | 'sub' = req.query.quality === 'main' ? 'main' : 'sub';
+    const fullHd = req.query.full === '1';
     const sourcePref = String(req.query.source || 'auto');
 
     if (sourcePref !== 'isapi') {
@@ -478,17 +600,25 @@ export function registerLampaRoutes(
         username: entry.username,
         password: entry.password,
       });
-      const rtspBuf = await hlsManager.captureRtspJpeg({
-        cacheKey: `tok:${entry.ip}:${channelNumber}:${quality}`,
-        rtspUrl,
-        quality,
-        deinterlace169: true,
-        timeoutMs: 4200,
-      });
+      const rtspBuf =
+        (await hlsManager.getWarmLiveFrame({
+          workerKey: `tok:${entry.ip}:${channelNumber}`,
+          rtspUrl,
+          quality,
+          fullHd,
+          timeoutMs: 4200,
+        })) ||
+        (await hlsManager.captureRtspJpeg({
+          cacheKey: `tok:${entry.ip}:${channelNumber}:${quality}`,
+          rtspUrl,
+          quality,
+          deinterlace169: true,
+          timeoutMs: 4200,
+        }));
       if (rtspBuf) {
         res.setHeader('Content-Type', 'image/jpeg');
         res.setHeader('Cache-Control', 'no-store');
-        res.setHeader('X-Vektor-Snap-Source', 'rtsp-hd');
+        res.setHeader('X-Vektor-Snap-Source', 'rtsp-live');
         res.send(rtspBuf);
         return;
       }
@@ -511,6 +641,78 @@ export function registerLampaRoutes(
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Vektor-Snap-Source', 'isapi');
     res.send(pic.buffer);
+  });
+
+  app.get('/api/lampa/mjpeg/camera/:cameraId', requireLampaAuth, (req, res) => {
+    const cam = nvrStore.getCameraById(req.params.cameraId);
+    if (!cam) {
+      res.status(404).end();
+      return;
+    }
+    const password = nvrStore.getCameraPassword(cam.id);
+    const quality: 'main' | 'sub' = req.query.quality === 'sub' ? 'sub' : 'main';
+    const fullHd = req.query.full === '1';
+    const secretRtsp =
+      nvrStore.getSecretRtspUrl(cam.id, quality) ||
+      buildHikvisionLiveRtspUrl({
+        ip: cam.ip,
+        rtspPort: cam.port || 554,
+        channelNumber: cam.channelNumber || 1,
+        quality,
+        username: cam.username,
+        password,
+      });
+
+    const ok = hlsManager.subscribeLiveMjpeg(
+      {
+        workerKey: `cam:${cam.id}`,
+        rtspUrl: secretRtsp,
+        quality,
+        fullHd,
+      },
+      res
+    );
+    if (!ok) {
+      res.status(503).json({ ok: false, error: 'FFmpeg недоступен или адрес RTSP запрещён' });
+    }
+  });
+
+  app.get('/api/lampa/mjpeg/token/:token/:channel', requireLampaAuth, (req, res) => {
+    const token = String(req.params.token || '');
+    if (!TOKEN_RE.test(token)) {
+      res.status(400).end();
+      return;
+    }
+    const entry = deviceTokens.get(token);
+    if (!entry) {
+      res.status(404).end();
+      return;
+    }
+    entry.lastTouchAt = Date.now();
+    const channelNumber = Math.max(1, Math.min(64, Number(req.params.channel) || 1));
+    const quality: 'main' | 'sub' = req.query.quality === 'sub' ? 'sub' : 'main';
+    const fullHd = req.query.full === '1';
+    const rtspUrl = buildHikvisionLiveRtspUrl({
+      ip: entry.ip,
+      rtspPort: entry.rtspPort,
+      channelNumber,
+      quality,
+      username: entry.username,
+      password: entry.password,
+    });
+
+    const ok = hlsManager.subscribeLiveMjpeg(
+      {
+        workerKey: `tok:${entry.ip}:${channelNumber}`,
+        rtspUrl,
+        quality,
+        fullHd,
+      },
+      res
+    );
+    if (!ok) {
+      res.status(503).json({ ok: false, error: 'FFmpeg недоступен или адрес RTSP запрещён' });
+    }
   });
 
   app.post('/api/lampa/hikvision/inspect', requireLampaAuth, async (req, res) => {
@@ -751,12 +953,24 @@ export function registerLampaRoutes(
   });
 
   app.get('/api/lampa/hls/:token/index.m3u8', async (req, res) => {
+    if (isRemoteBlocked(req)) {
+      res.status(403).json({ ok: false, error: 'Удалённый доступ Lampa TV отключён' });
+      return;
+    }
     const token = String(req.params.token || '');
     const sig = typeof req.query.sig === 'string' ? req.query.sig : '';
     const authRequired = isAuthRequiredForRequest(req);
-    if (authRequired && !isRequestAuthenticated(req) && !verifyHlsSegmentSig(token, sig)) {
-      res.status(401).json({ ok: false, error: 'Требуется ключ доступа к HLS-потоку' });
-      return;
+    if (authRequired && !verifyHlsSegmentSig(token, sig)) {
+      const authCheck = verifyRequestKeyWithRateLimit(req);
+      if (!authCheck.ok) {
+        if (authCheck.rateLimited) {
+          res.setHeader('Retry-After', String(authCheck.retryAfterSec || 60));
+          res.status(429).json({ ok: false, error: 'Слишком много неверных попыток входа' });
+          return;
+        }
+        res.status(401).json({ ok: false, error: 'Требуется ключ доступа к HLS-потоку' });
+        return;
+      }
     }
 
     const out = await hlsManager.getPlaylist(token);
@@ -777,11 +991,18 @@ export function registerLampaRoutes(
   });
 
   app.get('/api/lampa/hls/:token/:segment', (req, res) => {
+    if (isRemoteBlocked(req)) {
+      res.status(403).end();
+      return;
+    }
     const token = String(req.params.token || '');
     const sig = typeof req.query.sig === 'string' ? req.query.sig : '';
-    if (isAuthRequiredForRequest(req) && !isRequestAuthenticated(req) && !verifyHlsSegmentSig(token, sig)) {
-      res.status(401).end();
-      return;
+    if (isAuthRequiredForRequest(req) && !verifyHlsSegmentSig(token, sig)) {
+      const authCheck = verifyRequestKeyWithRateLimit(req);
+      if (!authCheck.ok) {
+        res.status(authCheck.rateLimited ? 429 : 401).end();
+        return;
+      }
     }
     const segPath = hlsManager.getSegmentPath(token, req.params.segment);
     if (!segPath) {
@@ -833,11 +1054,21 @@ export function registerLampaRoutes(
           body: tokenForm.toString(),
           signal: AbortSignal.timeout(9000),
         });
-        const tokJson = (await tokResp.json()) as {
+        const tokText = await tokResp.text();
+        let tokJson: {
           code?: string;
           msg?: string;
           data?: { accessToken?: string; expireTime?: number };
         };
+        try {
+          tokJson = JSON.parse(tokText);
+        } catch {
+          res.status(502).json({
+            ok: false,
+            error: `Облако EZVIZ вернуло некорректный ответ (HTTP ${tokResp.status})`,
+          });
+          return;
+        }
         if (String(tokJson.code || '') !== '200' || !tokJson.data?.accessToken) {
           res.status(200).json({
             ok: false,
@@ -867,11 +1098,21 @@ export function registerLampaRoutes(
         body: liveForm.toString(),
         signal: AbortSignal.timeout(9000),
       });
-      const liveJson = (await liveResp.json()) as {
+      const liveText = await liveResp.text();
+      let liveJson: {
         code?: string;
         msg?: string;
         data?: { url?: string; expireTime?: string };
       };
+      try {
+        liveJson = JSON.parse(liveText);
+      } catch {
+        res.status(502).json({
+          ok: false,
+          error: `Облако EZVIZ вернуло некорректный ответ при запросе HLS (HTTP ${liveResp.status})`,
+        });
+        return;
+      }
 
       const streamUrl = String(liveJson.data?.url || '').trim();
       if (String(liveJson.code || '') !== '200' || !/^https?:\/\//i.test(streamUrl)) {
@@ -900,6 +1141,257 @@ export function registerLampaRoutes(
     }
   });
 
+  // Hik-Connect Cloud Account login + device discovery (Server + Account + Password, no AppKey/AppSecret required)
+  app.post('/api/lampa/cloud/hikconnect/login', requireLampaAuth, async (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const account = String(body.account || '').trim();
+      const passwordRaw = String(body.password || '');
+      const passwordMd5 = String(body.passwordMd5 || '').trim().toLowerCase();
+      const serverRaw = String(body.server || 'auto').trim();
+
+      if (!account || (!passwordRaw && !/^[a-f0-9]{32}$/.test(passwordMd5))) {
+        res.status(400).json({ ok: false, error: 'Введите логин (email/телефон) и пароль аккаунта Hik-Connect' });
+        return;
+      }
+
+      const pwdHash = /^[a-f0-9]{32}$/.test(passwordMd5)
+        ? passwordMd5
+        : crypto.createHash('md5').update(passwordRaw, 'utf8').digest('hex').toLowerCase();
+
+      const featureCode = crypto
+        .createHash('md5')
+        .update(`vektor-lampa-${account.toLowerCase()}`)
+        .digest('hex')
+        .toLowerCase();
+
+      const buildHeaders = (sessionId?: string): Record<string, string> => {
+        const hdrs: Record<string, string> = {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          clientType: '55',
+          featureCode,
+          customno: '1000002',
+          appChannel: 'hikvision',
+          lang: 'ru-RU',
+          clientVersion: '4.14.1.0407',
+          'User-Agent': 'Hik-Connect/4.14.1',
+        };
+        if (sessionId) hdrs.sessionId = sessionId;
+        return hdrs;
+      };
+
+      const doLoginAt = async (baseUrl: string) => {
+        const form = new URLSearchParams({
+          account,
+          password: pwdHash,
+          featureCode,
+          cuName: 'VektorTV',
+        });
+        const resp = await fetch(`${baseUrl}/v3/users/login/v2`, {
+          method: 'POST',
+          headers: buildHeaders(),
+          body: form.toString(),
+          signal: AbortSignal.timeout(10_000),
+        });
+        const txt = await resp.text();
+        let json: Record<string, unknown>;
+        try {
+          json = JSON.parse(txt);
+        } catch {
+          return { ok: false as const, code: String(resp.status), msg: `HTTP ${resp.status}`, json: null };
+        }
+        const meta = (json.meta || {}) as Record<string, unknown>;
+        const code = String(meta.code ?? json.code ?? resp.status);
+        const msg = String(meta.message ?? json.msg ?? '');
+        return { ok: code === '200', code, msg, json };
+      };
+
+      const resolvedBase = resolveSafeHikConnectApiBase(serverRaw);
+      if (!resolvedBase) {
+        res.status(400).json({ ok: false, error: 'Недопустимый сервер Hik-Connect. Выберите регион из списка или официальный домен *.hik-connect.com.' });
+        return;
+      }
+      let activeBase = resolvedBase;
+      let loginRes = await doLoginAt(activeBase);
+
+      // Follow regional redirect automatically (code 10055 or loginArea.apiDomain)
+      if (!loginRes.ok && loginRes.json) {
+        const area = (loginRes.json.loginArea || {}) as Record<string, unknown>;
+        const redirDomain = String(area.apiDomain || '').trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+        if (redirDomain && OFFICIAL_HIK_HOST_RE.test(redirDomain)) {
+          const nextBase = `https://${redirDomain}`;
+          if (nextBase !== activeBase) {
+            activeBase = nextBase;
+            loginRes = await doLoginAt(activeBase);
+          }
+        }
+      }
+
+      if (!loginRes.ok || !loginRes.json) {
+        res.status(200).json({
+          ok: false,
+          code: loginRes.code,
+          error: mapHikConnectErrorMessage(loginRes.code, loginRes.msg),
+        });
+        return;
+      }
+
+      const loginSession = (loginRes.json.loginSession || {}) as Record<string, unknown>;
+      const loginArea = (loginRes.json.loginArea || {}) as Record<string, unknown>;
+      const sessionId = String(loginSession.sessionId || '').trim();
+      const apiDomainRaw = String(loginArea.apiDomain || '').trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+      if (apiDomainRaw && OFFICIAL_HIK_HOST_RE.test(apiDomainRaw)) {
+        activeBase = `https://${apiDomainRaw}`;
+      }
+
+      if (!sessionId) {
+        res.status(200).json({
+          ok: false,
+          error: 'Hik-Connect не выдал sessionId (возможно, требуется подтверждение входа в мобильном приложении)',
+        });
+        return;
+      }
+
+      // Fetch user's devices & channels from Hik-Connect Cloud
+      const pageUrl =
+        `${activeBase}/v3/userdevices/v1/resources/pagelist` +
+        `?groupId=-1&limit=50&offset=0&filter=CONNECTION,STATUS,HIDDNS,P2P`;
+      const pageResp = await fetch(pageUrl, {
+        method: 'GET',
+        headers: buildHeaders(sessionId),
+        signal: AbortSignal.timeout(10_000),
+      });
+      const pageTxt = await pageResp.text();
+      let pageJson: Record<string, unknown> = {};
+      try {
+        pageJson = JSON.parse(pageTxt);
+      } catch {
+        pageJson = {};
+      }
+
+      const rawDevs = Array.isArray(pageJson.deviceInfos) ? (pageJson.deviceInfos as Array<Record<string, unknown>>) : [];
+      const rawCams = Array.isArray(pageJson.cameraInfos) ? (pageJson.cameraInfos as Array<Record<string, unknown>>) : [];
+      const connMap = (pageJson.CONNECTION && typeof pageJson.CONNECTION === 'object' ? pageJson.CONNECTION : {}) as Record<string, Record<string, unknown>>;
+      const ddnsMap = (pageJson.HIDDNS && typeof pageJson.HIDDNS === 'object' ? pageJson.HIDDNS : {}) as Record<string, Record<string, unknown>>;
+
+      const devices = rawDevs.map((d) => {
+        const serial = String(d.deviceSerial || d.fullSerial || '').trim().toUpperCase();
+        const conn = connMap[serial] || {};
+        const ddns = ddnsMap[serial] || {};
+        return {
+          deviceSerial: serial,
+          name: String(d.name || d.deviceName || serial || 'Hikvision DVR').trim(),
+          model: String(d.deviceType || d.model || 'Hikvision').trim(),
+          status: Number(d.status) === 1 ? 'online' : 'offline',
+          localIp: String(conn.localIp || d.localIp || '').trim(),
+          localHttpPort: Number(conn.localHttpPort || d.localHttpPort || 80) || 80,
+          localRtspPort: Number(conn.localRtspPort || d.localRtspPort || 554) || 554,
+          netIp: String(conn.netIp || ddns.domainIp || d.netIp || '').trim(),
+          netHttpPort: Number(ddns.httpPort || conn.netHttpPort || 0) || 0,
+          netRtspPort: Number(ddns.rtspPort || conn.netRtspPort || 0) || 0,
+          ddnsDomain: String(ddns.domain || d.ddnsDomain || '').trim(),
+          isEncrypted: Number(d.isEncrypt) === 1,
+        };
+      });
+
+      const cameras = rawCams
+        .filter((c) => c && c.isShown !== 0)
+        .map((c) => ({
+          deviceSerial: String(c.deviceSerial || '').trim().toUpperCase(),
+          channelNo: Math.max(1, Number(c.cameraNo || 1) || 1),
+          name: String(c.cameraName || `Канал ${c.cameraNo || 1}`).trim(),
+          coverUrl: typeof c.cameraCover === 'string' && /^https?:\/\//i.test(c.cameraCover) ? c.cameraCover : '',
+        }));
+
+      res.json({
+        ok: true,
+        sessionId,
+        apiDomain: activeBase.replace(/^https?:\/\//i, ''),
+        devices,
+        cameras,
+      });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error: `Не удалось подключиться к облаку Hik-Connect: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+
+  // Hik-Connect Cloud Snapshot via official cloud capture / ISAPI passthrough
+  app.post('/api/lampa/cloud/hikconnect/snapshot', requireLampaAuth, async (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const sessionId = String(body.sessionId || '').trim();
+      const deviceSerial = String(body.deviceSerial || '').trim().toUpperCase();
+      const channelNo = Math.max(1, Math.min(64, Number(body.channelNo) || 1));
+      const apiDomainRaw = String(body.apiDomain || 'api.hik-connect.com')
+        .trim()
+        .replace(/^https?:\/\//i, '')
+        .replace(/\/.*$/, '');
+
+      if (!sessionId || !SERIAL_RE.test(deviceSerial) || !OFFICIAL_HIK_HOST_RE.test(apiDomainRaw)) {
+        res.status(400).json({ ok: false, error: 'Некорректные параметры облачного снимка Hik-Connect' });
+        return;
+      }
+
+      const featureCode = crypto
+        .createHash('md5')
+        .update(`vektor-lampa-snap-${deviceSerial}`)
+        .digest('hex')
+        .toLowerCase();
+
+      const capResp = await fetch(`https://${apiDomainRaw}/v3/userdevices/v1/devices/capture`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          sessionId,
+          clientType: '55',
+          featureCode,
+          customno: '1000002',
+          appChannel: 'hikvision',
+        },
+        body: new URLSearchParams({
+          deviceSerial,
+          channelNo: String(channelNo),
+        }).toString(),
+        signal: AbortSignal.timeout(8000),
+      });
+      const capTxt = await capResp.text();
+      let capJson: Record<string, unknown> = {};
+      try {
+        capJson = JSON.parse(capTxt);
+      } catch {
+        capJson = {};
+      }
+      const meta = (capJson.meta || {}) as Record<string, unknown>;
+      const picUrl = String(
+        (capJson.data && typeof capJson.data === 'object' ? (capJson.data as Record<string, unknown>).picUrl : '') ||
+          capJson.picUrl ||
+          ''
+      ).trim();
+
+      if (String(meta.code ?? capJson.code ?? '') === '200' && /^https?:\/\//i.test(picUrl)) {
+        res.json({ ok: true, picUrl });
+        return;
+      }
+
+      res.status(200).json({
+        ok: false,
+        code: String(meta.code ?? capJson.code ?? capResp.status),
+        error: mapHikConnectErrorMessage(
+          String(meta.code ?? capJson.code ?? capResp.status),
+          String(meta.message ?? capJson.msg ?? '')
+        ),
+      });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error: `Ошибка облачного снимка Hik-Connect: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+
   app.post('/api/lampa/scan', requireLampaAuth, async (req, res) => {
     try {
       const subnetCidr =
@@ -921,6 +1413,11 @@ export function registerLampaRoutes(
     }
   });
 
-  process.once('SIGINT', () => hlsManager.shutdown());
-  process.once('SIGTERM', () => hlsManager.shutdown());
+  const shutdown = () => {
+    clearInterval(pruneTimer);
+    deviceTokens.clear();
+    hlsManager.shutdown();
+  };
+
+  return { shutdown };
 }

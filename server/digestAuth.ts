@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
+import { escapeXml } from './security.ts';
 
 export interface DigestChallenge {
   realm: string;
@@ -452,14 +453,14 @@ export async function loginHikvisionWebSession(params: {
       isIrreversible,
     });
 
-    const safeUser = params.username.replace(/[<>&"]/g, '');
+    const safeUser = escapeXml(params.username);
     const loginXml =
       `<SessionLogin>` +
       `<userName>${safeUser}</userName>` +
       `<password>${passwordHash}</password>` +
-      `<sessionID>${sessionID}</sessionID>` +
+      `<sessionID>${escapeXml(sessionID)}</sessionID>` +
       `<isSessionIDValidLongTerm>false</isSessionIDValidLongTerm>` +
-      `<sessionIDVersion>${sessionIDVersion}</sessionIDVersion>` +
+      `<sessionIDVersion>${escapeXml(sessionIDVersion)}</sessionIDVersion>` +
       `</SessionLogin>`;
 
     const loginRes = await sendRawHttp({
@@ -869,7 +870,7 @@ function buildWsSecurityHeader(username: string, password: string): string {
     .update(Buffer.concat([nonceBytes, Buffer.from(created, 'utf8'), Buffer.from(password || '', 'utf8')]))
     .digest('base64');
   const nonceB64 = nonceBytes.toString('base64');
-  const safeUser = username.replace(/[<>&"]/g, '');
+  const safeUser = escapeXml(username);
   return `<s:Header>
     <Security s:mustUnderstand="1" xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd">
       <UsernameToken>
@@ -1098,7 +1099,7 @@ export async function fetchOnvifStreamUris(params: {
               <tt:Stream>RTP-Unicast</tt:Stream>
               <tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport>
             </trt:StreamSetup>
-            <trt:ProfileToken>${p.token}</trt:ProfileToken>
+            <trt:ProfileToken>${escapeXml(p.token)}</trt:ProfileToken>
           </trt:GetStreamUri>`,
           username: params.username,
           password: params.password,

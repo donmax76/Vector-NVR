@@ -18,12 +18,12 @@ function writeDesktopLog(dataDir, message) {
   }
 }
 
-function findAvailablePort(preferredPort) {
+function findAvailablePort(preferredPort, bindHost = '0.0.0.0') {
   return new Promise((resolve) => {
     const tester = net.createServer();
     tester.once('error', () => {
       const fallback = net.createServer();
-      fallback.listen(0, '127.0.0.1', () => {
+      fallback.listen(0, bindHost, () => {
         const addr = fallback.address();
         const port = typeof addr === 'object' && addr ? addr.port : 3000;
         fallback.close(() => resolve(port));
@@ -32,7 +32,7 @@ function findAvailablePort(preferredPort) {
     tester.once('listening', () => {
       tester.close(() => resolve(preferredPort));
     });
-    tester.listen(preferredPort, '127.0.0.1');
+    tester.listen(preferredPort, bindHost);
   });
 }
 
@@ -95,10 +95,13 @@ async function startInProcessNvrServer(port, dataDir) {
   ]);
 
   const bundledFfmpeg = path.join(resourcesPath, 'bin', 'ffmpeg.exe');
+  // Bind on 0.0.0.0 by default so Smart TVs on the same Wi-Fi/LAN can connect to the Lampa TV gateway.
+  // Administrative /api/* and /ws/streams routes enforce LAN-only access on the server side.
+  const bindHost = process.env.VEKTOR_BIND_HOST || '0.0.0.0';
 
   process.env.NODE_ENV = 'production';
   process.env.PORT = String(port);
-  process.env.VEKTOR_BIND_HOST = '127.0.0.1';
+  process.env.VEKTOR_BIND_HOST = bindHost;
   process.env.VEKTOR_DATA_DIR = dataDir;
   process.env.VEKTOR_DIST_DIR = distDir;
   process.env.VEKTOR_APP_VERSION = app.getVersion();
@@ -109,7 +112,7 @@ async function startInProcessNvrServer(port, dataDir) {
 
   writeDesktopLog(
     dataDir,
-    `Starting Vektor NVR v${app.getVersion()} | port=${port} | distDir=${distDir} (exists=${fs.existsSync(
+    `Starting Vektor NVR v${app.getVersion()} | host=${bindHost} | port=${port} | distDir=${distDir} (exists=${fs.existsSync(
       path.join(distDir, 'index.html')
     )}) | serverBundle=${serverBundlePath} (exists=${fs.existsSync(serverBundlePath)})`
   );
@@ -128,17 +131,50 @@ async function startInProcessNvrServer(port, dataDir) {
 
   const running = await serverModule.startNvrServer({
     port,
-    host: '127.0.0.1',
+    host: bindHost,
     distDir,
   });
 
   embeddedServer = running.server;
   activePort = running.port;
-  writeDesktopLog(dataDir, `Server listening on http://127.0.0.1:${activePort}`);
+  writeDesktopLog(dataDir, `Server listening on http://${bindHost}:${activePort}`);
   return running;
 }
 
+function isAllowedAppUrl(targetUrl) {
+  if (!targetUrl) return false;
+  if (targetUrl.startsWith('data:text/html')) return true;
+  try {
+    const parsed = new URL(targetUrl);
+    return (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') &&
+      Number(parsed.port || 80) === activePort
+    );
+  } catch {
+    return false;
+  }
+}
+
 function attachWindowDiagnostics(win, dataDir) {
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        void shell.openExternal(url);
+      }
+    } catch {
+      // ignore invalid URLs
+    }
+    return { action: 'deny' };
+  });
+
+  win.webContents.on('will-navigate', (event, url) => {
+    if (!isAllowedAppUrl(url)) {
+      event.preventDefault();
+    }
+  });
+
   win.webContents.on('before-input-event', (_event, input) => {
     if (
       input.type === 'keyDown' &&
@@ -191,6 +227,7 @@ function createMainWindow(port, dataDir, startupError = null) {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
   });
 
@@ -206,6 +243,12 @@ function createMainWindow(port, dataDir, startupError = null) {
 
   mainWindow.on('closed', () => {
     mainWindow = null;
+    for (const win of monitorWindows.values()) {
+      if (!win.isDestroyed()) {
+        win.close();
+      }
+    }
+    monitorWindows.clear();
   });
 }
 
@@ -265,43 +308,46 @@ ipcMain.handle('nvr:get-displays', () => {
 
 ipcMain.handle('nvr:open-monitor-window', (_event, payload) => {
   const { screenId, monitorIndex = 1, title = 'Vektor NVR — Дополнительный экран' } = payload || {};
-  const displays = screen.getAllDisplays();
-  const targetDisplay = displays[monitorIndex] || displays[displays.length - 1] || screen.getPrimaryDisplay();
+  const cleanScreenId = typeof screenId === 'string' ? screenId.trim().slice(0, 64) : '';
+  if (!cleanScreenId || !/^[a-zA-Z0-9_-]+$/.test(cleanScreenId)) {
+    return { opened: false, error: 'Некорректный идентификатор экрана' };
+  }
 
-  if (monitorWindows.has(screenId)) {
-    const existing = monitorWindows.get(screenId);
+  const displays = screen.getAllDisplays();
+  const safeMonitorIdx = Number.isInteger(monitorIndex) && monitorIndex >= 0 ? monitorIndex : 1;
+  const targetDisplay = displays[safeMonitorIdx] || displays[displays.length - 1] || screen.getPrimaryDisplay();
+
+  if (monitorWindows.has(cleanScreenId)) {
+    const existing = monitorWindows.get(cleanScreenId);
     if (!existing.isDestroyed()) {
       existing.focus();
       return { opened: true, reused: true };
     }
   }
 
+  const dataDir = path.join(app.getPath('userData'), 'nvr-data');
   const win = new BrowserWindow({
     x: targetDisplay.bounds.x + 24,
     y: targetDisplay.bounds.y + 24,
     width: Math.min(1440, targetDisplay.workAreaSize.width - 48),
     height: Math.min(900, targetDisplay.workAreaSize.height - 48),
     backgroundColor: '#0A0D12',
-    title,
+    title: String(title).slice(0, 120),
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
   });
 
-  win.on('enter-full-screen', () => {
-    if (!win.isDestroyed()) win.webContents.send('nvr:fullscreen-changed', true);
-  });
-  win.on('leave-full-screen', () => {
-    if (!win.isDestroyed()) win.webContents.send('nvr:fullscreen-changed', false);
-  });
-  win.loadURL(`http://127.0.0.1:${activePort}/?monitor=${encodeURIComponent(screenId)}`);
+  attachWindowDiagnostics(win, dataDir);
+  win.loadURL(`http://127.0.0.1:${activePort}/?monitor=${encodeURIComponent(cleanScreenId)}`);
   win.on('closed', () => {
-    monitorWindows.delete(screenId);
+    monitorWindows.delete(cleanScreenId);
   });
-  monitorWindows.set(screenId, win);
+  monitorWindows.set(cleanScreenId, win);
   return { opened: true, reused: false };
 });
 

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { isAllowedFfmpegBinaryPath } from './security.ts';
 import type {
   Camera,
   GridLayoutId,
@@ -329,7 +330,15 @@ class NvrStore {
         return cleaned;
       }
     } catch {
-      // fallback to clean initial state
+      // Preserve corrupted state file as backup so user config is never silently destroyed
+      try {
+        if (fs.existsSync(STATE_FILE)) {
+          const backupPath = path.join(DATA_DIR, `nvr-state.corrupt-${Date.now()}.json`);
+          fs.copyFileSync(STATE_FILE, backupPath);
+        }
+      } catch {
+        // ignore backup error
+      }
     }
     const seed = createInitialState();
     this.save(seed);
@@ -339,7 +348,15 @@ class NvrStore {
   private save(nextState?: PersistedState) {
     if (nextState) this.state = nextState;
     try {
-      fs.writeFileSync(STATE_FILE, JSON.stringify(this.state, null, 2), 'utf8');
+      const serialized = JSON.stringify(this.state, null, 2);
+      const tmpFile = `${STATE_FILE}.${process.pid}.tmp`;
+      fs.writeFileSync(tmpFile, serialized, { encoding: 'utf8', mode: 0o600 });
+      try {
+        fs.chmodSync(tmpFile, 0o600);
+      } catch {
+        // Windows ignores POSIX chmod
+      }
+      fs.renameSync(tmpFile, STATE_FILE);
     } catch {
       // ignore read-only FS errors in restricted containers
     }
@@ -531,21 +548,44 @@ class NvrStore {
   ): Camera | null {
     const idx = this.state.cameras.findIndex((c) => c.id === id);
     if (idx === -1) return null;
+    const nextHasPassword =
+      secretPassword !== undefined
+        ? secretPassword.length > 0
+        : typeof patch.hasPassword === 'boolean'
+        ? patch.hasPassword
+        : this.state.cameras[idx].hasPassword;
     const updated: Camera = {
       ...this.state.cameras[idx],
       ...patch,
       id,
-      hasPassword: secretPassword ? true : this.state.cameras[idx].hasPassword,
+      hasPassword: nextHasPassword,
     };
     this.state.cameras[idx] = updated;
-    if (secretPassword !== undefined && secretPassword.length > 0) {
-      this.state.cameraPasswords[id] = secretPassword;
+    if (secretPassword !== undefined) {
+      if (secretPassword.length > 0) {
+        this.state.cameraPasswords[id] = secretPassword;
+      } else {
+        delete this.state.cameraPasswords[id];
+      }
     }
     if (secretUrls) {
       this.state.cameraSecretUrls[id] = secretUrls;
     }
     this.save();
     return updated;
+  }
+
+  private unlinkSafe(dir: string, filename?: string) {
+    if (!filename) return;
+    const resolved = path.resolve(dir, filename);
+    if (!resolved.startsWith(dir + path.sep)) return;
+    try {
+      if (fs.existsSync(resolved)) {
+        fs.unlinkSync(resolved);
+      }
+    } catch {
+      // ignore unlink failures
+    }
   }
 
   deleteCamera(id: string): boolean {
@@ -555,7 +595,29 @@ class NvrStore {
     delete this.state.cameraPasswords[id];
     delete this.state.cameraSecretUrls[id];
     delete this.state.schedules[id];
-    this.state.recordings = this.state.recordings.filter((r) => r.cameraId !== id);
+
+    // Clean up evicted recordings & snapshot files from disk to prevent disk leaks
+    const keptRecordings: RecordingSegment[] = [];
+    for (const seg of this.state.recordings) {
+      if (seg.cameraId === id) {
+        this.unlinkSafe(ARCHIVE_DIR, seg.filename);
+      } else {
+        keptRecordings.push(seg);
+      }
+    }
+    this.state.recordings = keptRecordings;
+
+    const keptSnapshots: SnapshotItem[] = [];
+    for (const snap of this.state.snapshots) {
+      if (snap.cameraId === id) {
+        this.unlinkSafe(SNAPSHOTS_DIR, snap.filename);
+      } else {
+        keptSnapshots.push(snap);
+      }
+    }
+    this.state.snapshots = keptSnapshots;
+
+    this.state.events = this.state.events.filter((e) => e.cameraId !== id);
     for (const scr of this.state.screens) {
       scr.slots = scr.slots.map((s) => (s === id ? null : s));
     }
@@ -629,30 +691,40 @@ class NvrStore {
   }): SnapshotItem {
     const id = `snap-${crypto.randomUUID().slice(0, 8)}`;
     const timestamp = new Date().toISOString();
-    const safeFile = `${id}.png`;
+    const mimeMatch = input.dataUrl.match(/^data:image\/(png|jpeg|jpg|webp);base64,/i);
+    const rawExt = mimeMatch?.[1]?.toLowerCase() || 'png';
+    const ext = rawExt === 'jpeg' ? 'jpg' : rawExt;
+    const safeFile = `${id}.${ext}`;
     const filePath = path.resolve(SNAPSHOTS_DIR, safeFile);
 
+    let savedToDisk = false;
     if (filePath.startsWith(SNAPSHOTS_DIR + path.sep)) {
-      const base64Data = input.dataUrl.replace(/^data:image\/(png|jpeg);base64,/, '');
+      const base64Data = input.dataUrl.replace(/^data:image\/(png|jpeg|jpg|webp);base64,/i, '');
       try {
         fs.writeFileSync(filePath, Buffer.from(base64Data, 'base64'));
+        savedToDisk = true;
       } catch {
-        // ignore FS error
+        // ignore FS error in read-only containers
       }
     }
 
+    const publicUrl = savedToDisk ? `/api/snapshots/${safeFile}` : input.dataUrl;
     const item: SnapshotItem = {
       id,
       cameraId: input.cameraId,
       cameraName: input.cameraName,
       timestamp,
       filename: safeFile,
-      dataUrl: input.dataUrl,
+      dataUrl: publicUrl,
       resolution: input.resolution,
     };
     this.state.snapshots.unshift(item);
     if (this.state.snapshots.length > 40) {
+      const evicted = this.state.snapshots.slice(40);
       this.state.snapshots = this.state.snapshots.slice(0, 40);
+      for (const old of evicted) {
+        this.unlinkSafe(SNAPSHOTS_DIR, old.filename);
+      }
     }
 
     this.addEvent({
@@ -661,7 +733,7 @@ class NvrStore {
       type: 'snapshot',
       severity: 'info',
       message: `Сделан снимок кадра (${input.resolution})`,
-      thumbnailUrl: input.dataUrl,
+      thumbnailUrl: publicUrl,
     });
 
     this.save();
@@ -683,7 +755,11 @@ class NvrStore {
   addSavedClip(clip: SavedClip): SavedClip {
     this.state.clips.unshift(clip);
     if (this.state.clips.length > 100) {
+      const evicted = this.state.clips.slice(100);
       this.state.clips = this.state.clips.slice(0, 100);
+      for (const old of evicted) {
+        this.unlinkSafe(CLIPS_DIR, old.filename);
+      }
     }
     this.save();
     return clip;
@@ -719,30 +795,113 @@ class NvrStore {
     if (changed) this.save();
   }
 
+  /**
+   * Dedicated mutator for Lampa TV remote-access security configuration
+   * (called exclusively from LAN-protected /api/lampa/remote-config).
+   */
+  updateLampaRemoteSettings(patch: {
+    lampaRemoteEnabled?: boolean;
+    lampaRemoteRequireKeyOnLan?: boolean;
+    lampaRemotePublicUrl?: string;
+    lampaDefaultProcessing?: 'hd169' | 'original';
+  }): NvrSystemSettings {
+    const next = { ...this.state.settings };
+    if (typeof patch.lampaRemoteEnabled === 'boolean') {
+      next.lampaRemoteEnabled = patch.lampaRemoteEnabled;
+    }
+    if (typeof patch.lampaRemoteRequireKeyOnLan === 'boolean') {
+      next.lampaRemoteRequireKeyOnLan = patch.lampaRemoteRequireKeyOnLan;
+    }
+    if (typeof patch.lampaRemotePublicUrl === 'string') {
+      next.lampaRemotePublicUrl = patch.lampaRemotePublicUrl.trim().slice(0, 256);
+    }
+    if (patch.lampaDefaultProcessing === 'hd169' || patch.lampaDefaultProcessing === 'original') {
+      next.lampaDefaultProcessing = patch.lampaDefaultProcessing;
+    }
+    this.state.settings = next;
+    this.save();
+    return this.state.settings;
+  }
+
+  /**
+   * Strictly allowlisted general settings update (blocks mass-assignment of
+   * Lampa security flags, arbitrary binary paths, or computed storage stats).
+   */
   updateSettings(patch: Partial<NvrSystemSettings>): NvrSystemSettings {
-    const next: NvrSystemSettings = {
-      ...this.state.settings,
-      ...patch,
-    };
+    const next: NvrSystemSettings = { ...this.state.settings };
+
+    if (typeof patch.serverName === 'string' && patch.serverName.trim()) {
+      next.serverName = patch.serverName.trim().slice(0, 64);
+    }
+    if (typeof patch.storagePathWindows === 'string' && patch.storagePathWindows.trim()) {
+      next.storagePathWindows = patch.storagePathWindows.trim().slice(0, 260);
+    }
+    if (typeof patch.cyclicOverwrite === 'boolean') {
+      next.cyclicOverwrite = patch.cyclicOverwrite;
+    }
+    if (
+      patch.retentionMode === 'time' ||
+      patch.retentionMode === 'storage' ||
+      patch.retentionMode === 'both'
+    ) {
+      next.retentionMode = patch.retentionMode;
+    }
+    if (patch.recordingQuality === 'main' || patch.recordingQuality === 'sub') {
+      next.recordingQuality = patch.recordingQuality;
+    }
+    if (typeof patch.autoStartWindows === 'boolean') {
+      next.autoStartWindows = patch.autoStartWindows;
+    }
+    if (
+      patch.hardwareAcceleration === 'd3d11va' ||
+      patch.hardwareAcceleration === 'dxva2' ||
+      patch.hardwareAcceleration === 'cuda' ||
+      patch.hardwareAcceleration === 'cpu'
+    ) {
+      next.hardwareAcceleration = patch.hardwareAcceleration;
+    }
+    if (typeof patch.multiMonitorAutoLaunch === 'boolean') {
+      next.multiMonitorAutoLaunch = patch.multiMonitorAutoLaunch;
+    }
+    if (typeof patch.ffmpegPath === 'string' && patch.ffmpegPath.trim()) {
+      const candidate = patch.ffmpegPath.trim();
+      if (isAllowedFfmpegBinaryPath(candidate)) {
+        next.ffmpegPath = candidate;
+      }
+    }
+    if (typeof patch.defaultUsername === 'string' && patch.defaultUsername.trim()) {
+      next.defaultUsername = patch.defaultUsername.trim().slice(0, 64);
+    }
+    if (typeof patch.scanSubnetDefault === 'string' && patch.scanSubnetDefault.trim()) {
+      const cleanSubnet = patch.scanSubnetDefault.trim();
+      if (/^\d{1,3}(?:\.\d{1,3}){3}(?:\/\d{1,2})?$/.test(cleanSubnet)) {
+        next.scanSubnetDefault = cleanSubnet;
+      }
+    }
+    if (typeof patch.scanAllInterfaces === 'boolean') {
+      next.scanAllInterfaces = patch.scanAllInterfaces;
+    }
+
     // Keep maxStorageMb and maxStorageGb synchronized
     if (typeof patch.maxStorageMb === 'number' && Number.isFinite(patch.maxStorageMb)) {
-      next.maxStorageMb = Math.max(50, Math.round(patch.maxStorageMb));
+      next.maxStorageMb = Math.min(32_000_000, Math.max(50, Math.round(patch.maxStorageMb)));
       next.maxStorageGb = Number((next.maxStorageMb / 1024).toFixed(2));
     } else if (typeof patch.maxStorageGb === 'number' && Number.isFinite(patch.maxStorageGb)) {
-      next.maxStorageGb = Math.max(0.05, Number(patch.maxStorageGb));
+      next.maxStorageGb = Math.min(32_000, Math.max(0.05, Number(patch.maxStorageGb)));
       next.maxStorageMb = Math.max(50, Math.round(next.maxStorageGb * 1024));
     }
     // Keep retentionMinutes and retentionDays synchronized
     if (typeof patch.retentionMinutes === 'number' && Number.isFinite(patch.retentionMinutes)) {
-      next.retentionMinutes = Math.max(1, Math.round(patch.retentionMinutes));
+      next.retentionMinutes = Math.min(43_200, Math.max(1, Math.round(patch.retentionMinutes)));
       next.retentionDays = Math.max(1, Math.ceil(next.retentionMinutes / 1440));
     } else if (typeof patch.retentionDays === 'number' && Number.isFinite(patch.retentionDays)) {
-      next.retentionDays = Math.max(1, Math.round(patch.retentionDays));
+      next.retentionDays = Math.min(365, Math.max(1, Math.round(patch.retentionDays)));
       next.retentionMinutes = next.retentionDays * 1440;
     }
     if (typeof patch.segmentDurationSec === 'number' && Number.isFinite(patch.segmentDurationSec)) {
       next.segmentDurationSec = Math.min(60, Math.max(10, Math.round(patch.segmentDurationSec)));
     }
+
     this.state.settings = next;
     this.save();
     return this.state.settings;
