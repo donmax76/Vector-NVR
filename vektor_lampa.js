@@ -7,7 +7,7 @@
 (function () {
     'use strict';
 
-    var PLUGIN_VERSION = '2.9.6';
+    var PLUGIN_VERSION = '2.9.7';
     var PLUGIN_ID = 'vektor_lampa';
 
     function parseSemver(v) {
@@ -76,7 +76,9 @@
         CLOUD_HC_DEVICES: 'vektor_cctv_cloud_hc_devices_v1',
         CLOUD_HC_DOMAIN: 'vektor_cctv_cloud_hc_domain',
         CLOUD_HC_SESSION: 'vektor_cctv_cloud_hc_session',
+        CLOUD_HC_REFRESH: 'vektor_cctv_cloud_hc_refresh',
         CLOUD_HC_USER_ID: 'vektor_cctv_cloud_hc_userid',
+        CLOUD_HC_SHOW_SEPARATE: 'vektor_cctv_cloud_hc_show_separate',
         CLOUD_NAME: 'vektor_cctv_cloud_name',
         CLOUD_REGION: 'vektor_cctv_cloud_region',
         CLOUD_SERIAL: 'vektor_cctv_cloud_serial',
@@ -120,6 +122,7 @@
         deviceTokens: {},
         cloudTokens: {},
         hikConnectSessionId: '',
+        hikConnectRefreshId: '',
         hikConnectApiDomain: '',
         hikConnectUserId: '',
         digestChallenges: {},
@@ -1058,6 +1061,18 @@
                     }
                 );
 
+                var showSep = String(getPref(KEYS.CLOUD_HC_SHOW_SEPARATE, '0')) === '1';
+                addRow(
+                    'Облачные камеры в списке',
+                    'Включите «Показывать отдельно», чтобы открывать каналы напрямую через облако Hik-Connect даже при добавленном локальном DVR',
+                    showSep ? 'Показывать отдельно' : 'Скрывать дубли LAN',
+                    function (_r, rightNode) {
+                        showSep = !showSep;
+                        setPref(KEYS.CLOUD_HC_SHOW_SEPARATE, showSep ? '1' : '0');
+                        if (rightNode) rightNode.textContent = showSep ? 'Показывать отдельно' : 'Скрывать дубли LAN';
+                    }
+                );
+
                 addRow(
                     hcBtnTitle,
                     hcCountSub,
@@ -1075,9 +1090,11 @@
                         'Выйти',
                         function (_r, _right, _sub, myIdx) {
                             runtimeState.hikConnectSessionId = '';
+                            runtimeState.hikConnectRefreshId = '';
                             runtimeState.hikConnectApiDomain = '';
                             runtimeState.hikConnectUserId = '';
                             setPref(KEYS.CLOUD_HC_SESSION, '');
+                            setPref(KEYS.CLOUD_HC_REFRESH, '');
                             setPref(KEYS.CLOUD_HC_DOMAIN, '');
                             setPref(KEYS.CLOUD_HC_USER_ID, '');
                             saveHikConnectDevicesToPrefs({ devices: [], cameras: [] });
@@ -2564,12 +2581,15 @@
 
         function saveAndFinish(res) {
             var sess = String(res.sessionId || '').trim();
+            var refSess = String(res.refreshSessionId || '').trim();
             var dom = String(res.apiDomain || 'api.hik-connect.com').trim();
             var uid = String(res.userId || '').trim();
             runtimeState.hikConnectSessionId = sess;
+            if (refSess) runtimeState.hikConnectRefreshId = refSess;
             runtimeState.hikConnectApiDomain = dom;
             if (uid) runtimeState.hikConnectUserId = uid;
             setPref(KEYS.CLOUD_HC_SESSION, sess);
+            if (refSess) setPref(KEYS.CLOUD_HC_REFRESH, refSess);
             setPref(KEYS.CLOUD_HC_DOMAIN, dom);
             if (uid) setPref(KEYS.CLOUD_HC_USER_ID, uid);
             saveHikConnectDevicesToPrefs({
@@ -2579,6 +2599,7 @@
             cb({
                 ok: true,
                 sessionId: sess,
+                refreshSessionId: refSess,
                 apiDomain: dom,
                 userId: uid,
                 devices: res.devices || [],
@@ -3044,6 +3065,7 @@
                     return;
                 }
                 var sessId = data.loginSession && data.loginSession.sessionId ? String(data.loginSession.sessionId).trim() : '';
+                var refSessId = data.loginSession && data.loginSession.refreshSessionId ? String(data.loginSession.refreshSessionId).trim() : '';
                 var userId = data.loginUser && data.loginUser.userId ? String(data.loginUser.userId).trim() : '';
                 var apiDom = (data.loginArea && data.loginArea.apiDomain)
                     ? String(data.loginArea.apiDomain).trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '')
@@ -3055,6 +3077,7 @@
                 fetchDirectHikConnectPageList(apiDom, sessId, featureCode, userId, function (listRes) {
                     saveAndFinish({
                         sessionId: sessId,
+                        refreshSessionId: refSessId,
                         apiDomain: apiDom,
                         userId: userId,
                         devices: (listRes && listRes.devices) || [],
@@ -3320,58 +3343,131 @@
                 return;
             }
             if (!verifyCode) {
-                cb({ ok: false, error: 'Снимок зашифрован Hik-Connect — укажите Код подтверждения (Verification Code) в настройках Облака.' });
+                cb({ ok: false, error: 'Снимок зашифрован Hik-Connect — укажите Код подтверждения (Verification Code) в настройках Облака или отключите шифрование потока.' });
                 return;
             }
             if (!window.crypto || !window.crypto.subtle) {
-                cb({ ok: false, error: 'Браузер ТВ не поддерживает WebCrypto для расшифровки hikencode — используйте ПК-шлюз или отключите шифрование снимков на DVR.' });
+                cb({ ok: false, error: 'Браузер ТВ не поддерживает WebCrypto для расшифровки hikencode — отключите шифрование видео на регистраторе.' });
                 return;
             }
-            // Parse hikencode header: ends with "hikencode" marker or 256-byte header before AES-128-CBC payload
-            var dataStart = -1;
-            var marker = [0x68, 0x69, 0x6B, 0x65, 0x6E, 0x63, 0x6F, 0x64, 0x65];
-            for (var s = 16; s < Math.min(bytes.length - 9, 512); s++) {
-                var matched = true;
-                for (var m = 0; m < 9; m++) {
-                    if (bytes[s + m] !== marker[m]) { matched = false; break; }
-                }
-                if (matched) { dataStart = s + 9; break; }
-            }
-            var cipherBytes = dataStart > 0 ? bytes.subarray(dataStart) : bytes.subarray(16);
-            // Key = first 16 ASCII bytes of lowercase MD5(verifyCode) or raw verifyCode padded to 16
-            var keyHex = md5Hex(verifyCode).toLowerCase();
-            var key1 = new Uint8Array(16);
-            var key2 = new Uint8Array(16);
-            var iv = new Uint8Array(16);
-            var ivStr = '0123456789abcdef';
-            for (var ki = 0; ki < 16; ki++) {
-                key1[ki] = keyHex.charCodeAt(ki) & 255;
-                key2[ki] = ki < verifyCode.length ? (verifyCode.charCodeAt(ki) & 255) : 0;
-                iv[ki] = ivStr.charCodeAt(ki) & 255;
-            }
+            // Exact Hik-Connect layout (verified against Hik-Connect 7.x app):
+            // 48-byte header starting with "hikencode", then AES-128-CBC PKCS#7 ciphertext.
+            // Key = UTF-8 verification code zero-padded to 16 bytes; IV = "01234567" zero-padded to 16 bytes.
+            var cipherBytes = bytes.length > 48 ? bytes.subarray(48) : bytes.subarray(16);
             var encLen = cipherBytes.length - (cipherBytes.length % 16);
+            if (encLen < 16) {
+                cb({ ok: false, error: 'Некорректная длина зашифрованного снимка Hik-Connect.' });
+                return;
+            }
             var encSlice = cipherBytes.subarray(0, encLen);
-            function tryAesKey(keyArr, fallbackKey) {
+
+            var keyPrimary = new Uint8Array(16);
+            var vcUtf8 = unescape(encodeURIComponent(String(verifyCode || '')));
+            for (var kp = 0; kp < Math.min(16, vcUtf8.length); kp++) {
+                keyPrimary[kp] = vcUtf8.charCodeAt(kp) & 255;
+            }
+            var ivPrimary = new Uint8Array(16);
+            var ivShort = '01234567';
+            for (var ip = 0; ip < ivShort.length; ip++) {
+                ivPrimary[ip] = ivShort.charCodeAt(ip) & 255;
+            }
+
+            // Secondary fallback (legacy MD5 key + 16-byte IV)
+            var keyHex = md5Hex(verifyCode).toLowerCase();
+            var keyFallback = new Uint8Array(16);
+            var ivFallback = new Uint8Array(16);
+            var ivFull = '0123456789abcdef';
+            for (var kf = 0; kf < 16; kf++) {
+                keyFallback[kf] = keyHex.charCodeAt(kf) & 255;
+                ivFallback[kf] = ivFull.charCodeAt(kf) & 255;
+            }
+
+            function tryAesPair(keyArr, ivArr, nextFn) {
                 window.crypto.subtle.importKey('raw', keyArr, { name: 'AES-CBC' }, false, ['decrypt']).then(function (cryptoKey) {
-                    return window.crypto.subtle.decrypt({ name: 'AES-CBC', iv: iv }, cryptoKey, encSlice);
+                    return window.crypto.subtle.decrypt({ name: 'AES-CBC', iv: ivArr }, cryptoKey, encSlice);
                 }).then(function (plainBuf) {
                     var pb = new Uint8Array(plainBuf);
                     if (pb.length > 4 && pb[0] === 0xFF && pb[1] === 0xD8) {
                         cb({ ok: true, url: URL.createObjectURL(new Blob([pb], { type: 'image/jpeg' })), isBlob: true });
-                    } else if (fallbackKey) {
-                        tryAesKey(fallbackKey, null);
+                    } else if (nextFn) {
+                        nextFn();
                     } else {
                         cb({ ok: false, error: 'Неверный код подтверждения (Verification Code) для расшифровки снимка Hik-Connect.' });
                     }
                 }).catch(function () {
-                    if (fallbackKey) tryAesKey(fallbackKey, null);
-                    else cb({ ok: false, error: 'Не удалось расшифровать снимок Hik-Connect (проверьте Verification Code).' });
+                    if (nextFn) nextFn();
+                    else cb({ ok: false, error: 'Не удалось расшифровать снимок Hik-Connect (проверьте Verification Code или отключите шифрование).' });
                 });
             }
-            tryAesKey(key1, key2);
+            tryAesPair(keyPrimary, ivPrimary, function () {
+                tryAesPair(keyFallback, ivFallback, null);
+            });
         } catch (e) {
             cb({ ok: false, error: 'Ошибка расшифровки снимка: ' + String(e) });
         }
+    }
+
+    function refreshHikConnectSessionDirect(cb) {
+        var apiDom = runtimeState.hikConnectApiDomain || String(getPref(KEYS.CLOUD_HC_DOMAIN, 'api.hik-connect.com') || 'api.hik-connect.com').trim();
+        var refSess = runtimeState.hikConnectRefreshId || String(getPref(KEYS.CLOUD_HC_REFRESH, '') || '').trim();
+        var cfg = getCloudConfigFromPrefs();
+        var feat = md5Hex('vektor-lampa-hc-' + String(cfg.cloudAccount || 'tv').toLowerCase()).toLowerCase();
+
+        function fallbackRelogin() {
+            if (!cfg.cloudAccount || !cfg.cloudPassword) {
+                cb(false);
+                return;
+            }
+            loginHikConnectDirect(cfg, function (r) {
+                cb(Boolean(r && r.ok && r.sessionId));
+            }, '');
+        }
+
+        if (!refSess || !apiDom) {
+            fallbackRelogin();
+            return;
+        }
+        var xhr = new XMLHttpRequest();
+        var done = false;
+        xhr.open('PUT', 'https://' + apiDom + '/v3/apigateway/login', true);
+        xhr.timeout = 8000;
+        try {
+            xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
+            xhr.setRequestHeader('clientType', '55');
+            xhr.setRequestHeader('clientVersion', '7.0.220.1028');
+            xhr.setRequestHeader('osVersion', '14');
+            xhr.setRequestHeader('netType', 'WIFI');
+            xhr.setRequestHeader('appChannel', 'googlePlay');
+            xhr.setRequestHeader('customno', '1000002');
+            xhr.setRequestHeader('appId', 'HikConnect2022');
+            xhr.setRequestHeader('featureCode', feat);
+        } catch (e) {}
+        xhr.onreadystatechange = function () {
+            if (xhr.readyState !== 4 || done) return;
+            done = true;
+            var j = {};
+            try { j = JSON.parse(xhr.responseText || '{}'); } catch (ep) { j = {}; }
+            var si = j.sessionInfo || j.loginSession || {};
+            var nextSess = String(si.sessionId || '').trim();
+            var nextRef = String(si.refreshSessionId || '').trim();
+            if (nextSess) {
+                runtimeState.hikConnectSessionId = nextSess;
+                setPref(KEYS.CLOUD_HC_SESSION, nextSess);
+                if (nextRef) {
+                    runtimeState.hikConnectRefreshId = nextRef;
+                    setPref(KEYS.CLOUD_HC_REFRESH, nextRef);
+                }
+                cb(true);
+            } else {
+                fallbackRelogin();
+            }
+        };
+        xhr.ontimeout = function () { if (!done) { done = true; fallbackRelogin(); } };
+        xhr.onerror = function () { if (!done) { done = true; fallbackRelogin(); } };
+        var body = 'refreshSessionId=' + encodeURIComponent(refSess) +
+            '&featureCode=' + encodeURIComponent(feat) +
+            '&checkRedirect=true&cuName=' + encodeURIComponent('VmVrdG9yIE5WUiBUVg==');
+        try { xhr.send(body); } catch (es) { if (!done) { done = true; fallbackRelogin(); } }
     }
 
     function fetchHikConnectCloudSnapshot(cam, cb) {
@@ -3396,7 +3492,7 @@
                 channelNo: chNo,
                 isEncrypted: Boolean(cam.isEncrypted),
                 verificationCode: cam.cloudVerifyCode || ''
-            }, 10000, function (res) {
+            }, 12000, function (res) {
                 if (res && res.ok && res.imageDataUrl && /^data:image\//i.test(res.imageDataUrl)) {
                     cb({ ok: true, url: res.imageDataUrl, isBlob: false, mode: 'Hik-Connect Cloud' });
                 } else if (res && res.ok && isSafeHttpUrl(res.picUrl)) {
@@ -3416,27 +3512,9 @@
             return;
         }
 
-        // Direct TV Hik-Connect Cloud capture: PUT https://{apiDom}/v3/devices/security/capture
-        var capXhr = new XMLHttpRequest();
-        var capDone = false;
         var cfg = getCloudConfigFromPrefs();
         var feat = md5Hex('vektor-lampa-hc-' + String(cfg.cloudAccount || 'tv').toLowerCase()).toLowerCase();
-        var capFormBody = 'deviceSerial=' + encodeURIComponent(serial) + '&channelNo=' + encodeURIComponent(String(chNo));
-        capXhr.open('PUT', 'https://' + apiDom + '/v3/devices/security/capture?' + capFormBody, true);
-        capXhr.timeout = 8500;
-        try {
-            capXhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
-            capXhr.setRequestHeader('sessionId', sessId);
-            if (userId) capXhr.setRequestHeader('userId', userId);
-            capXhr.setRequestHeader('clientType', '55');
-            capXhr.setRequestHeader('clientVersion', '7.0.220.1028');
-            capXhr.setRequestHeader('osVersion', '14');
-            capXhr.setRequestHeader('netType', 'WIFI');
-            capXhr.setRequestHeader('appChannel', 'googlePlay');
-            capXhr.setRequestHeader('customno', '1000002');
-            capXhr.setRequestHeader('appId', 'HikConnect2022');
-            capXhr.setRequestHeader('featureCode', feat);
-        } catch (e) {}
+
         function fallbackCover(errMsg) {
             if (cam.cloudCoverUrl && isSafeHttpUrl(cam.cloudCoverUrl)) {
                 cb({ ok: true, url: cam.cloudCoverUrl, isBlob: false, mode: 'Hik-Connect Cover' });
@@ -3444,46 +3522,111 @@
                 cb({ ok: false, error: errMsg || 'Облако Hik-Connect не вернуло снимок для этого канала' });
             }
         }
-        capXhr.onreadystatechange = function () {
-            if (capXhr.readyState !== 4 || capDone) return;
-            capDone = true;
-            var j = {};
-            try { j = JSON.parse(capXhr.responseText || '{}'); } catch (ep) { j = {}; }
-            var picUrl = String(j.picUrl || (j.data && j.data.picUrl) || '').trim();
-            if (!picUrl || !isSafeHttpUrl(picUrl)) {
-                fallbackCover((j.meta && j.meta.message) ? j.meta.message : '');
-                return;
-            }
-            if (!cam.isEncrypted) {
-                cb({ ok: true, url: picUrl, isBlob: false, mode: 'Hik-Connect Cloud' });
-                return;
-            }
-            // Fetch encrypted picUrl bytes and decrypt hikencode directly on TV
-            var imgXhr = new XMLHttpRequest();
-            imgXhr.open('GET', picUrl, true);
-            imgXhr.responseType = 'arraybuffer';
-            imgXhr.timeout = 8000;
-            imgXhr.onreadystatechange = function () {
-                if (imgXhr.readyState !== 4) return;
-                if (imgXhr.status >= 200 && imgXhr.status < 300 && imgXhr.response) {
-                    decryptHikEncodeBlobDirect(imgXhr.response, cam.cloudVerifyCode || '', function (decRes) {
-                        if (decRes && decRes.ok) {
-                            cb({ ok: true, url: decRes.url, isBlob: Boolean(decRes.isBlob), mode: 'Hik-Connect Cloud' });
+
+        function requestCapture(isEncFlag, allowRefresh, allowPlainRetry) {
+            var curSess = runtimeState.hikConnectSessionId || sessId;
+            var curDom = runtimeState.hikConnectApiDomain || apiDom;
+            var capXhr = new XMLHttpRequest();
+            var capDone = false;
+            var capQuery = 'deviceSerial=' + encodeURIComponent(serial) +
+                '&channelNo=' + encodeURIComponent(String(chNo)) +
+                '&isEncrypted=' + (isEncFlag ? '1' : '0');
+            capXhr.open('PUT', 'https://' + curDom + '/v3/devices/security/capture?' + capQuery, true);
+            capXhr.timeout = 12000;
+            try {
+                capXhr.setRequestHeader('sessionId', curSess);
+                if (userId) capXhr.setRequestHeader('userId', userId);
+                capXhr.setRequestHeader('clientType', '55');
+                capXhr.setRequestHeader('clientVersion', '7.0.220.1028');
+                capXhr.setRequestHeader('osVersion', '14');
+                capXhr.setRequestHeader('netType', 'WIFI');
+                capXhr.setRequestHeader('appChannel', 'googlePlay');
+                capXhr.setRequestHeader('customno', '1000002');
+                capXhr.setRequestHeader('appId', 'HikConnect2022');
+                capXhr.setRequestHeader('featureCode', feat);
+            } catch (e) {}
+
+            capXhr.onreadystatechange = function () {
+                if (capXhr.readyState !== 4 || capDone) return;
+                capDone = true;
+                var j = {};
+                try { j = JSON.parse(capXhr.responseText || '{}'); } catch (ep) { j = {}; }
+                var meta = (j.meta && typeof j.meta === 'object') ? j.meta : {};
+                var metaCode = String(meta.code !== undefined ? meta.code : (j.code || capXhr.status || ''));
+                var metaMsg = String(meta.message || j.msg || '').trim();
+
+                // Auto-refresh expired Hik-Connect sessionId once
+                if (allowRefresh && (capXhr.status === 401 || metaCode === '10002' || metaCode === '10003' || metaCode === '20002')) {
+                    refreshHikConnectSessionDirect(function (refOk) {
+                        if (refOk) {
+                            requestCapture(isEncFlag, false, allowPlainRetry);
                         } else {
-                            fallbackCover(decRes && decRes.error ? decRes.error : '');
+                            fallbackCover('Сессия Hik-Connect истекла — нажмите «Подключить» в настройках Облака.');
                         }
                     });
-                } else {
-                    fallbackCover('');
+                    return;
+                }
+
+                // Official Hik-Connect response puts picUrl inside j.captureInfo.picUrl!
+                var capInfo = (j.captureInfo && typeof j.captureInfo === 'object') ? j.captureInfo : {};
+                var dataObj = (j.data && typeof j.data === 'object') ? j.data : {};
+                var picUrl = String(capInfo.picUrl || dataObj.picUrl || j.picUrl || '').trim();
+                if (!picUrl || !isSafeHttpUrl(picUrl)) {
+                    if (isEncFlag && allowPlainRetry) {
+                        requestCapture(false, allowRefresh, false);
+                        return;
+                    }
+                    var errDetail = metaCode && metaCode !== '200'
+                        ? ('Hik-Connect код ' + metaCode + (metaMsg ? (': ' + metaMsg) : ''))
+                        : (metaMsg || ('Нет picUrl в ответе Hik-Connect (HTTP ' + (capXhr.status || 0) + ')'));
+                    fallbackCover(errDetail);
+                    return;
+                }
+
+                // Unencrypted mode (Stream Encryption OFF on DVR): load picUrl directly in <img> (no CORS issues!)
+                if (!isEncFlag) {
+                    cb({ ok: true, url: picUrl, isBlob: false, mode: 'Hik-Connect Cloud' });
+                    return;
+                }
+
+                // Encrypted mode: fetch bytes & decrypt hikencode (also handles plain JPEG if encryption was turned off!)
+                var imgXhr = new XMLHttpRequest();
+                imgXhr.open('GET', picUrl, true);
+                imgXhr.responseType = 'arraybuffer';
+                imgXhr.timeout = 9000;
+                imgXhr.onreadystatechange = function () {
+                    if (imgXhr.readyState !== 4) return;
+                    if (imgXhr.status >= 200 && imgXhr.status < 300 && imgXhr.response) {
+                        decryptHikEncodeBlobDirect(imgXhr.response, cam.cloudVerifyCode || '', function (decRes) {
+                            if (decRes && decRes.ok) {
+                                cb({ ok: true, url: decRes.url, isBlob: Boolean(decRes.isBlob), mode: 'Hik-Connect Cloud' });
+                            } else if (allowPlainRetry) {
+                                requestCapture(false, false, false);
+                            } else {
+                                fallbackCover(decRes && decRes.error ? decRes.error : '');
+                            }
+                        });
+                    } else {
+                        // If CORS blocked XHR to storage server, try direct <img> URL (works if encryption is OFF!)
+                        cb({ ok: true, url: picUrl, isBlob: false, mode: 'Hik-Connect Cloud' });
+                    }
+                };
+                imgXhr.ontimeout = function () {
+                    cb({ ok: true, url: picUrl, isBlob: false, mode: 'Hik-Connect Cloud' });
+                };
+                imgXhr.onerror = function () {
+                    cb({ ok: true, url: picUrl, isBlob: false, mode: 'Hik-Connect Cloud' });
+                };
+                try { imgXhr.send(); } catch (ei) {
+                    cb({ ok: true, url: picUrl, isBlob: false, mode: 'Hik-Connect Cloud' });
                 }
             };
-            imgXhr.ontimeout = function () { fallbackCover(''); };
-            imgXhr.onerror = function () { fallbackCover(''); };
-            try { imgXhr.send(); } catch (ei) { fallbackCover(''); }
-        };
-        capXhr.ontimeout = function () { if (!capDone) { capDone = true; fallbackCover('Таймаут снимка Hik-Connect'); } };
-        capXhr.onerror = function () { if (!capDone) { capDone = true; fallbackCover(''); } };
-        try { capXhr.send(capFormBody); } catch (es) { if (!capDone) { capDone = true; fallbackCover(''); } }
+            capXhr.ontimeout = function () { if (!capDone) { capDone = true; fallbackCover('Таймаут снимка Hik-Connect'); } };
+            capXhr.onerror = function () { if (!capDone) { capDone = true; fallbackCover('Ошибка сети при запросе к ' + curDom); } };
+            try { capXhr.send(null); } catch (es) { if (!capDone) { capDone = true; fallbackCover('Не удалось отправить запрос в Hik-Connect'); } }
+        }
+
+        requestCapture(Boolean(cam.isEncrypted), true, Boolean(cam.isEncrypted));
     }
 
     // -------------------------------------------------------------------------
@@ -3657,14 +3800,17 @@
                 }
                 var hcPerDevCount = {};
                 var hcMaxPerDev = cloudCfg.channelCount || 8;
+                var showSeparateCloud = String(getPref(KEYS.CLOUD_HC_SHOW_SEPARATE, '0')) === '1';
                 for (var hc = 0; hc < hcData.cameras.length; hc++) {
                     var cObj = hcData.cameras[hc];
                     if (!cObj || !cObj.deviceSerial) continue;
                     var parentDev = devBySerial[cObj.deviceSerial] || {};
                     var hCh = cObj.channelNo || 1;
+                    var hasLocalSameIp = Boolean(parentDev.localIp && localDevByIp[parentDev.localIp]);
 
-                    // If this DVR is ALREADY added locally in Devices, enrich existing local channel instead of duplicating!
-                    if (parentDev.localIp && localDevByIp[parentDev.localIp]) {
+                    // If this DVR is ALREADY added locally in Devices, enrich existing local channel;
+                    // hide duplicate cloud entry unless user enabled "Показывать отдельно"
+                    if (hasLocalSameIp) {
                         var existingLocal = localCamByIpCh[parentDev.localIp + ':' + hCh];
                         if (existingLocal) {
                             existingLocal.isHikConnectCloud = true;
@@ -3674,7 +3820,7 @@
                             existingLocal.cloudVerifyCode = cloudCfg.cloudVerifyCode || '';
                             existingLocal.isEncrypted = Boolean(parentDev.isEncrypted);
                         }
-                        continue;
+                        if (!showSeparateCloud) continue;
                     }
 
                     hcPerDevCount[cObj.deviceSerial] = (hcPerDevCount[cObj.deviceSerial] || 0) + 1;
@@ -3684,13 +3830,14 @@
                     if (seenKey[hcKey]) continue;
                     seenKey[hcKey] = true;
 
+                    var baseCloudName = cObj.name || ((parentDev.name || 'Hik-Connect') + ' · Канал ' + pad2(hCh));
                     // Pure Hik-Connect Cloud camera: NEVER send Hik-Connect account password to local IP port 80!
                     result.push({
                         key: hcKey,
                         source: 'cloud',
                         deviceId: 'cloud-prefs',
                         cameraId: null,
-                        name: cObj.name || ((parentDev.name || 'Hik-Connect') + ' · Канал ' + pad2(hCh)),
+                        name: hasLocalSameIp ? (baseCloudName + ' (Облако)') : baseCloudName,
                         deviceName: parentDev.name || 'Hik-Connect',
                         deviceKind: 'cloud',
                         cloudKind: 'hikconnect',
@@ -4732,10 +4879,8 @@
         var startH = (timeRange && typeof timeRange.startHour === 'number') ? Math.max(0, Math.min(23, Math.floor(timeRange.startHour))) : 0;
         var endH = (timeRange && typeof timeRange.endHour === 'number') ? Math.max(startH + 1, Math.min(24, Math.floor(timeRange.endHour))) : 24;
         var dayStartDt = new Date(yr, mo, dy, 0, 0, 0);
-        var winStartDt = new Date(yr, mo, dy, startH, 0, 0);
-        var winEndDt = endH >= 24 ? new Date(yr, mo, dy, 23, 59, 59) : new Date(new Date(yr, mo, dy, endH, 0, 0).getTime() - 1000);
-        var startIsoUtc = winStartDt.toISOString().replace(/\.\d{3}Z$/, 'Z');
-        var endIsoUtc = winEndDt.toISOString().replace(/\.\d{3}Z$/, 'Z');
+        var startIsoQuery = dateYmd + 'T' + pad2(startH) + ':00:00Z';
+        var endIsoQuery = endH >= 24 ? (dateYmd + 'T23:59:59Z') : (dateYmd + 'T' + pad2(endH - 1) + ':59:59Z');
         var dayStartMs = dayStartDt.getTime();
         var trackId = String(ch) + '01';
         var pageSize = 50;
@@ -4754,7 +4899,7 @@
                 '<CMSearchDescription version="2.0" xmlns="http://www.isapi.org/ver20/XMLSchema">' +
                 '<searchID>' + generateUuidV4() + '</searchID>' +
                 '<trackList><trackID>' + trackId + '</trackID></trackList>' +
-                '<timeSpanList><timeSpan><startTime>' + startIsoUtc + '</startTime><endTime>' + endIsoUtc + '</endTime></timeSpan></timeSpanList>' +
+                '<timeSpanList><timeSpan><startTime>' + startIsoQuery + '</startTime><endTime>' + endIsoQuery + '</endTime></timeSpan></timeSpanList>' +
                 '<maxResults>' + pageSize + '</maxResults>' +
                 '<searchResultPostion>' + position + '</searchResultPostion>' +
                 '<metadataList><metadataDescriptor>//recordType.meta.std-cgi.com</metadataDescriptor></metadataList>' +
@@ -4814,7 +4959,7 @@
                     return;
                 }
 
-                var pageItems = parseHikvisionSearchXml(xmlText, trackId, ch, dayStartMs);
+                var pageItems = parseHikvisionSearchXml(xmlText, trackId, ch, dayStartMs, 'local_z');
                 var meta = parseHikvisionSearchMeta(xmlText);
                 if (meta.totalMatches > totalMatches) totalMatches = meta.totalMatches;
 
@@ -6281,24 +6426,36 @@
         }
 
         function startHikConnectCloudLoop(cam, myToken) {
+            var hasShownCloudFrame = false;
+            var cloudFailCount = 0;
             function pullCloud() {
                 if (destroyed || myToken !== runningToken) return;
                 var t0 = Date.now();
                 fetchHikConnectCloudSnapshot(cam, function (res) {
                     if (destroyed || myToken !== runningToken) return;
                     if (res && res.ok && res.url) {
+                        hasShownCloudFrame = true;
+                        cloudFailCount = 0;
                         lastLatencyMs = Date.now() - t0;
                         activeProtocolLabel = res.mode || 'Hik-Connect Cloud';
                         commitFrameIntoDoubleBuffer(cam, myToken, res, function () {
                             if (destroyed || myToken !== runningToken) return;
-                            nextFrameTimer = setTimeout(pullCloud, 2200);
+                            nextFrameTimer = setTimeout(pullCloud, 4500);
                         });
                     } else {
+                        cloudFailCount += 1;
+                        if (hasShownCloudFrame) {
+                            // Keep previous live cloud frame on screen during rate-limit/timeout and retry quietly
+                            activeProtocolLabel = 'Облако Hik-Connect (ожидание кадра...)';
+                            updateHeaderMeta(cam);
+                            nextFrameTimer = setTimeout(pullCloud, Math.min(15000, 5000 + cloudFailCount * 2000));
+                            return;
+                        }
                         activeProtocolLabel = 'Облако Hik-Connect';
                         updateHeaderMeta(cam);
                         showDiag(
                             'Камера в облаке Hik-Connect (' + (cam.cloudSerial || '') + ')',
-                            ((res && res.error) || 'Нет кадра из облака') + '. Для плавного видео 25 к/с включите Hik-Connect DDNS на регистраторе или подключите ПК Vektor NVR.',
+                            ((res && res.error) || 'Нет кадра из облака') + '. Для плавного 25 к/с потока используйте локальный IP регистратора (192.168.x.x) или Hik-Connect DDNS.',
                             true
                         );
                     }
