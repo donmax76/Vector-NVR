@@ -7,7 +7,7 @@
 (function () {
     'use strict';
 
-    var PLUGIN_VERSION = '2.9.7';
+    var PLUGIN_VERSION = '2.9.8';
     var PLUGIN_ID = 'vektor_lampa';
 
     function parseSemver(v) {
@@ -593,6 +593,27 @@
         return '16:9';
     }
 
+    function getCameraSourceFilter() {
+        var v = String(getPref(KEYS.CLOUD_HC_SHOW_SEPARATE, 'lan') || 'lan').trim();
+        if (v === 'cloud') return 'cloud';
+        if (v === 'both' || v === '1') return 'both';
+        return 'lan';
+    }
+
+    function getCameraSourceFilterLabel(modeVal) {
+        var m = modeVal || getCameraSourceFilter();
+        if (m === 'cloud') return 'Только облако';
+        if (m === 'both') return 'Показывать отдельно';
+        return 'Только LAN';
+    }
+
+    function getNextCameraSourceFilter(modeVal) {
+        var m = modeVal || getCameraSourceFilter();
+        if (m === 'lan') return 'cloud';
+        if (m === 'cloud') return 'both';
+        return 'lan';
+    }
+
     function getFilterMode() {
         var v = String(getPref(KEYS.FILTER_MODE, ''));
         if (v === 'off' || v === 'deint' || v === 'sharp' || v === 'both') return v;
@@ -1061,15 +1082,15 @@
                     }
                 );
 
-                var showSep = String(getPref(KEYS.CLOUD_HC_SHOW_SEPARATE, '0')) === '1';
+                var srcFilter = getCameraSourceFilter();
                 addRow(
-                    'Облачные камеры в списке',
-                    'Включите «Показывать отдельно», чтобы открывать каналы напрямую через облако Hik-Connect даже при добавленном локальном DVR',
-                    showSep ? 'Показывать отдельно' : 'Скрывать дубли LAN',
+                    'Источник камер в списке',
+                    'Только LAN (локальный DVR), Только облако (Hik-Connect) или Показывать отдельно без повторов',
+                    getCameraSourceFilterLabel(srcFilter),
                     function (_r, rightNode) {
-                        showSep = !showSep;
-                        setPref(KEYS.CLOUD_HC_SHOW_SEPARATE, showSep ? '1' : '0');
-                        if (rightNode) rightNode.textContent = showSep ? 'Показывать отдельно' : 'Скрывать дубли LAN';
+                        srcFilter = getNextCameraSourceFilter(srcFilter);
+                        setPref(KEYS.CLOUD_HC_SHOW_SEPARATE, srcFilter);
+                        if (rightNode) rightNode.textContent = getCameraSourceFilterLabel(srcFilter);
                     }
                 );
 
@@ -3800,7 +3821,7 @@
                 }
                 var hcPerDevCount = {};
                 var hcMaxPerDev = cloudCfg.channelCount || 8;
-                var showSeparateCloud = String(getPref(KEYS.CLOUD_HC_SHOW_SEPARATE, '0')) === '1';
+                var srcFilterMode = getCameraSourceFilter();
                 for (var hc = 0; hc < hcData.cameras.length; hc++) {
                     var cObj = hcData.cameras[hc];
                     if (!cObj || !cObj.deviceSerial) continue;
@@ -3808,8 +3829,6 @@
                     var hCh = cObj.channelNo || 1;
                     var hasLocalSameIp = Boolean(parentDev.localIp && localDevByIp[parentDev.localIp]);
 
-                    // If this DVR is ALREADY added locally in Devices, enrich existing local channel;
-                    // hide duplicate cloud entry unless user enabled "Показывать отдельно"
                     if (hasLocalSameIp) {
                         var existingLocal = localCamByIpCh[parentDev.localIp + ':' + hCh];
                         if (existingLocal) {
@@ -3820,7 +3839,7 @@
                             existingLocal.cloudVerifyCode = cloudCfg.cloudVerifyCode || '';
                             existingLocal.isEncrypted = Boolean(parentDev.isEncrypted);
                         }
-                        if (!showSeparateCloud) continue;
+                        if (srcFilterMode === 'lan') continue;
                     }
 
                     hcPerDevCount[cObj.deviceSerial] = (hcPerDevCount[cObj.deviceSerial] || 0) + 1;
@@ -3837,12 +3856,13 @@
                         source: 'cloud',
                         deviceId: 'cloud-prefs',
                         cameraId: null,
-                        name: hasLocalSameIp ? (baseCloudName + ' (Облако)') : baseCloudName,
+                        name: (hasLocalSameIp && srcFilterMode === 'both') ? (baseCloudName + ' (Облако)') : baseCloudName,
                         deviceName: parentDev.name || 'Hik-Connect',
                         deviceKind: 'cloud',
                         cloudKind: 'hikconnect',
                         isHikConnectCloud: true,
                         ip: 'cloud:' + cObj.deviceSerial,
+                        cloudLocalIp: parentDev.localIp || '',
                         httpPort: 443,
                         rtspPort: 554,
                         useHttps: true,
@@ -3919,6 +3939,20 @@
                     });
                 }
             }
+        }
+
+        // Apply 3-way Camera Source Filter: 'lan' (Только LAN), 'cloud' (Только облако), 'both' (Показывать отдельно)
+        var finalFilter = getCameraSourceFilter();
+        if (finalFilter === 'cloud' || finalFilter === 'lan') {
+            var lanOnly = [];
+            var cloudOnly = [];
+            for (var rIdx = 0; rIdx < result.length; rIdx++) {
+                var rc = result[rIdx];
+                if (rc.deviceKind === 'cloud') cloudOnly.push(rc);
+                else lanOnly.push(rc);
+            }
+            if (finalFilter === 'cloud' && cloudOnly.length > 0) return cloudOnly;
+            if (finalFilter === 'lan' && lanOnly.length > 0) return lanOnly;
         }
 
         return result;
@@ -4334,8 +4368,37 @@
 
     function playHikvisionArchiveSegment(cam, segment, allSegments, dateYmd) {
         if (cam && cam.deviceKind === 'cloud') {
-            notify('Список записей загружен из Hik-Connect, но видеопоток облака зашифрован (ysproto). Для воспроизведения добавьте локальный IP или DDNS регистратора.');
-            return;
+            var localMatchDev = null;
+            var localList = getLocalDevices();
+            for (var li = 0; li < localList.length; li++) {
+                var ld = localList[li];
+                if (!ld || ld.deviceKind === 'cloud' || !ld.ip) continue;
+                if (cam.cloudLocalIp && ld.ip === cam.cloudLocalIp) {
+                    localMatchDev = ld;
+                    break;
+                }
+            }
+            if (localMatchDev) {
+                cam = {
+                    key: cam.key,
+                    source: 'local',
+                    deviceId: localMatchDev.id,
+                    cameraId: null,
+                    name: cam.name,
+                    deviceName: localMatchDev.name || cam.deviceName,
+                    deviceKind: localMatchDev.deviceKind || 'dvr',
+                    ip: localMatchDev.ip,
+                    httpPort: localMatchDev.httpPort || (localMatchDev.useHttps ? 443 : 80),
+                    rtspPort: localMatchDev.rtspPort || 554,
+                    useHttps: Boolean(localMatchDev.useHttps),
+                    channelNumber: cam.channelNumber || 1,
+                    username: localMatchDev.username || 'admin',
+                    password: localMatchDev.password || ''
+                };
+            } else {
+                notify('Список записей загружен из Hik-Connect, но облачное видео передаётся по TCP (ysproto), недоступному браузеру ТВ. Добавьте DVR по локальному IP или DDNS.');
+                return;
+            }
         }
         var playerMode = getPlayerMode();
         var canBridge = shouldUseBridge() && (cam.source === 'bridge' || isValidPrivateIp(cam.ip));
@@ -4871,7 +4934,7 @@
             return;
         }
 
-        // Direct TV XHR via Hik-Connect Cloud ISAPI passthrough (POST /api/device/isapi, cmdId=19713)
+        // Direct TV XHR via Hik-Connect Cloud REST (/v3/streaming/v2/records -> /v3/streaming/records -> ISAPI fallback)
         var parts = dateYmd.split('-');
         var yr = parseInt(parts[0], 10);
         var mo = parseInt(parts[1], 10) - 1;
@@ -4879,8 +4942,10 @@
         var startH = (timeRange && typeof timeRange.startHour === 'number') ? Math.max(0, Math.min(23, Math.floor(timeRange.startHour))) : 0;
         var endH = (timeRange && typeof timeRange.endHour === 'number') ? Math.max(startH + 1, Math.min(24, Math.floor(timeRange.endHour))) : 24;
         var dayStartDt = new Date(yr, mo, dy, 0, 0, 0);
-        var startIsoQuery = dateYmd + 'T' + pad2(startH) + ':00:00Z';
-        var endIsoQuery = endH >= 24 ? (dateYmd + 'T23:59:59Z') : (dateYmd + 'T' + pad2(endH - 1) + ':59:59Z');
+        var startIsoNoZ = dateYmd + 'T' + pad2(startH) + ':00:00';
+        var endIsoNoZ = endH >= 24 ? (dateYmd + 'T23:59:59') : (dateYmd + 'T' + pad2(endH - 1) + ':59:59');
+        var startIsoQuery = startIsoNoZ + 'Z';
+        var endIsoQuery = endIsoNoZ + 'Z';
         var dayStartMs = dayStartDt.getTime();
         var trackId = String(ch) + '01';
         var pageSize = 50;
@@ -4893,7 +4958,172 @@
         var cfg = getCloudConfigFromPrefs();
         var featureCode = md5Hex('vektor-lampa-hc-' + String(cfg.cloudAccount || 'tv').toLowerCase()).toLowerCase();
 
+        function parseCloudStampMs(rawVal) {
+            if (rawVal === undefined || rawVal === null || rawVal === '') return NaN;
+            if (typeof rawVal === 'number') {
+                return rawVal > 1e12 ? rawVal : (rawVal > 1e9 ? rawVal * 1000 : NaN);
+            }
+            var s = String(rawVal).trim();
+            if (/^\d{10,13}$/.test(s)) {
+                var num = parseInt(s, 10);
+                return num > 1e12 ? num : num * 1000;
+            }
+            var compact = s.match(/^(\d{4})(\d{2})(\d{2})T?(\d{2})(\d{2})(\d{2})Z?$/i);
+            if (compact) {
+                return new Date(
+                    parseInt(compact[1], 10),
+                    parseInt(compact[2], 10) - 1,
+                    parseInt(compact[3], 10),
+                    parseInt(compact[4], 10),
+                    parseInt(compact[5], 10),
+                    parseInt(compact[6], 10)
+                ).getTime();
+            }
+            var locMs = parseIsoAsLocalWallClock(s.replace(' ', 'T'));
+            if (!isNaN(locMs)) return locMs;
+            return Date.parse(s);
+        }
+
+        function extractRecordsList(obj) {
+            if (!obj) return [];
+            if (Object.prototype.toString.call(obj) === '[object Array]') return obj;
+            if (typeof obj !== 'object') return [];
+            var keys = ['records', 'record', 'files', 'fileList', 'videos', 'videoList', 'data'];
+            for (var ki = 0; ki < keys.length; ki++) {
+                var k = keys[ki];
+                if (obj[k] !== undefined && obj[k] !== null) {
+                    var found = extractRecordsList(obj[k]);
+                    if (found.length > 0 || Object.prototype.toString.call(obj[k]) === '[object Array]') return found;
+                }
+            }
+            return [];
+        }
+
+        function mapCloudRecords(rawList) {
+            var out = [];
+            var seenKey = {};
+            for (var ri = 0; ri < rawList.length; ri++) {
+                var rec = rawList[ri];
+                if (!rec || typeof rec !== 'object') continue;
+                var bRaw = rec.B !== undefined ? rec.B : (rec.begin !== undefined ? rec.begin : (rec.beginTime !== undefined ? rec.beginTime : rec.startTime));
+                var eRaw = rec.E !== undefined ? rec.E : (rec.end !== undefined ? rec.end : (rec.endTime !== undefined ? rec.endTime : rec.stopTime));
+                var sMs = parseCloudStampMs(bRaw);
+                var eMs = parseCloudStampMs(eRaw);
+                if (isNaN(sMs) || isNaN(eMs) || eMs <= sMs) continue;
+                var dKey = sMs + '-' + eMs;
+                if (seenKey[dKey]) continue;
+                seenKey[dKey] = true;
+                var rtRaw = String(rec.recType || rec.recordType || rec.type || '').toLowerCase();
+                var rType = (rtRaw === '2' || rtRaw.indexOf('alarm') >= 0) ? 'alarm' : ((rtRaw === '1' || rtRaw.indexOf('motion') >= 0 || rtRaw.indexOf('event') >= 0) ? 'motion' : 'continuous');
+                out.push({
+                    id: 'hc-rec-' + ch + '-' + out.length,
+                    trackId: trackId,
+                    channelNumber: ch,
+                    startTime: new Date(sMs).toISOString(),
+                    endTime: new Date(eMs).toISOString(),
+                    durationSec: Math.max(1, Math.round((eMs - sMs) / 1000)),
+                    sizeBytes: Number(rec.size || rec.fileSize || 0) || 0,
+                    recordType: rType,
+                    clockMode: 'local_z',
+                    playbackUri: String(rec.playbackURI || rec.playbackUri || '').trim()
+                });
+            }
+            out.sort(function (a, b) { return Date.parse(a.startTime) - Date.parse(b.startTime); });
+            return out;
+        }
+
+        function queryStreamingRecords(useV1, allowRefresh, onDone) {
+            var curSess = runtimeState.hikConnectSessionId || sessId;
+            var curDom = runtimeState.hikConnectApiDomain || apiDom;
+            var path = useV1
+                ? ('/v3/streaming/records?deviceSerial=' + encodeURIComponent(serial) +
+                   '&channelNo=' + encodeURIComponent(String(ch)) +
+                   '&startTime=' + encodeURIComponent(startIsoNoZ) +
+                   '&stopTime=' + encodeURIComponent(endIsoNoZ) +
+                   '&size=100')
+                : ('/v3/streaming/v2/records?deviceSerial=' + encodeURIComponent(serial) +
+                   '&channelNo=' + encodeURIComponent(String(ch)) +
+                   '&startTime=' + encodeURIComponent(startIsoNoZ) +
+                   '&stopTime=' + encodeURIComponent(endIsoNoZ) +
+                   '&size=100&sortBy=0&requireLabel=0');
+            var rxhr = new XMLHttpRequest();
+            var rdone = false;
+            rxhr.open('GET', 'https://' + curDom + path, true);
+            rxhr.timeout = 12000;
+            try {
+                rxhr.setRequestHeader('sessionId', curSess);
+                if (userId) rxhr.setRequestHeader('userId', userId);
+                rxhr.setRequestHeader('clientType', '55');
+                rxhr.setRequestHeader('clientVersion', '7.0.220.1028');
+                rxhr.setRequestHeader('osVersion', '14');
+                rxhr.setRequestHeader('netType', 'WIFI');
+                rxhr.setRequestHeader('appChannel', 'googlePlay');
+                rxhr.setRequestHeader('customno', '1000002');
+                rxhr.setRequestHeader('appId', 'HikConnect2022');
+                rxhr.setRequestHeader('featureCode', featureCode);
+            } catch (e) {}
+            rxhr.onreadystatechange = function () {
+                if (rxhr.readyState !== 4 || rdone) return;
+                rdone = true;
+                var j = {};
+                try { j = JSON.parse(rxhr.responseText || '{}'); } catch (ep) { j = {}; }
+                var meta = (j.meta && typeof j.meta === 'object') ? j.meta : {};
+                var mCode = String(meta.code !== undefined ? meta.code : (j.code || rxhr.status || ''));
+                if (allowRefresh && (rxhr.status === 401 || mCode === '10002' || mCode === '10003' || mCode === '20002')) {
+                    refreshHikConnectSessionDirect(function (refOk) {
+                        if (refOk) queryStreamingRecords(useV1, false, onDone);
+                        else onDone({ ok: false, code: mCode, error: 'Сессия Hik-Connect истекла — переподключите Облако в настройках.' });
+                    });
+                    return;
+                }
+                if (mCode === '2009' && !useV1) {
+                    queryStreamingRecords(true, allowRefresh, onDone);
+                    return;
+                }
+                if (rxhr.status >= 200 && rxhr.status < 300 && (mCode === '200' || mCode === '0' || mCode === '')) {
+                    var mapped = mapCloudRecords(extractRecordsList(j));
+                    if (mapped.length > 0) {
+                        onDone({ ok: true, items: mapped, totalMatches: mapped.length, trackIdUsed: trackId, cloudSource: true });
+                        return;
+                    }
+                    if (!useV1) {
+                        queryStreamingRecords(true, allowRefresh, onDone);
+                        return;
+                    }
+                    onDone({ ok: true, items: [], totalMatches: 0, trackIdUsed: trackId, cloudSource: true });
+                    return;
+                }
+                if (!useV1) {
+                    queryStreamingRecords(true, allowRefresh, onDone);
+                    return;
+                }
+                onDone({ ok: false, code: mCode, error: meta.message || ('HTTP ' + (rxhr.status || 0)) });
+            };
+            rxhr.ontimeout = function () {
+                if (!rdone) {
+                    rdone = true;
+                    if (!useV1) queryStreamingRecords(true, allowRefresh, onDone);
+                    else onDone({ ok: false, error: 'Таймаут запроса облачного архива' });
+                }
+            };
+            rxhr.onerror = function () {
+                if (!rdone) {
+                    rdone = true;
+                    if (!useV1) queryStreamingRecords(true, allowRefresh, onDone);
+                    else onDone({ ok: false, error: 'Ошибка сети облачного архива' });
+                }
+            };
+            try { rxhr.send(null); } catch (es) {
+                if (!rdone) {
+                    rdone = true;
+                    onDone({ ok: false, error: 'Не удалось отправить запрос в Hik-Connect' });
+                }
+            }
+        }
+
         function fetchCloudPage() {
+            var curSess = runtimeState.hikConnectSessionId || sessId;
+            var curDom = runtimeState.hikConnectApiDomain || apiDom;
             var xmlBody =
                 '<?xml version="1.0" encoding="utf-8"?>' +
                 '<CMSearchDescription version="2.0" xmlns="http://www.isapi.org/ver20/XMLSchema">' +
@@ -4912,11 +5142,11 @@
 
             var xhr = new XMLHttpRequest();
             var done = false;
-            xhr.open('POST', 'https://' + apiDom + '/api/device/isapi', true);
+            xhr.open('POST', 'https://' + curDom + '/api/device/isapi', true);
             xhr.timeout = 12000;
             try {
                 xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
-                xhr.setRequestHeader('sessionId', sessId);
+                xhr.setRequestHeader('sessionId', curSess);
                 if (userId) xhr.setRequestHeader('userId', userId);
                 xhr.setRequestHeader('clientType', '55');
                 xhr.setRequestHeader('clientVersion', '7.0.220.1028');
@@ -5023,7 +5253,13 @@
             }
         }
 
-        fetchCloudPage();
+        queryStreamingRecords(false, true, function (recRes) {
+            if (recRes && recRes.ok && recRes.items && recRes.items.length > 0) {
+                cb(recRes);
+                return;
+            }
+            fetchCloudPage();
+        });
     }
 
     function queryHikvisionArchive(cam, dateYmd, timeRange, cb) {
@@ -5371,7 +5607,7 @@
             '.vk-tv-timeline-seg { position: absolute; top: 0; bottom: 0; background: #2563EB; min-width: 2px; pointer-events: none; }' +
             '.vk-tv-timeline-seg.vk-motion { background: #D97706; }' +
             '.vk-tv-timeline-seg.vk-alarm { background: #DC2626; }' +
-            '.vk-tl-cursor { position: absolute; top: 0; bottom: 0; width: 3px; background: #FACC15; box-shadow: 0 0 8px rgba(250,204,21,0.95); z-index: 5; pointer-events: none; }' +
+            '.vk-tl-cursor { position: absolute; top: 0; bottom: 0; width: 4px; background: #FACC15; box-shadow: 0 0 10px rgba(250,204,21,1); z-index: 5; pointer-events: none; }' +
             '.vk-tl-cursor-cap { position: absolute; top: 0; left: -5px; width: 13px; height: 7px; background: #FACC15; border-radius: 0 0 3px 3px; }' +
             '.vk-tl-meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.6em; font-size: 0.9em; color: #CBD5E1; }' +
             '.vk-tl-time-badge { display: inline-block; padding: 0.14em 0.55em; background: #1E293B; border: 1px solid #FACC15; border-radius: 0.32em; color: #FDE047; font-weight: 700; font-variant-numeric: tabular-nums; }' +
@@ -8943,7 +9179,7 @@
             var z = ARCHIVE_ZOOM_LEVELS[zoomIdx] || ARCHIVE_ZOOM_LEVELS[0];
             paintZoomableTimelineDom(activeBarNode, activeHoursNode, currentFiltered, dayStartMs, zoomIdx, viewStartMin, cursorMin);
             var timeStr = formatMinuteOfDay(cursorMin, z.stepMin < 1);
-            if (activeTimeNode) activeTimeNode.textContent = timeStr;
+            if (activeTimeNode) activeTimeNode.textContent = 'Курсор: ' + timeStr;
             if (activeZoomNode) activeZoomNode.textContent = 'Зум ' + z.label + ' · шаг ' + (z.stepMin < 1 ? '30с' : (z.stepMin + 'м'));
             if (activePlayBtnLabel) activePlayBtnLabel.textContent = '▶ Смотреть с ' + timeStr;
             if (activeSegInfoNode) {
@@ -9356,6 +9592,20 @@
             });
 
             var tlCtrls = tlBox.find('.vk-tl-controls');
+            var btnFirstRec = $('<div class="vk-tv-btn selector"><span>⏮ В начало</span></div>');
+            tvScroll.bindFocus(btnFirstRec, false);
+            btnFirstRec.on('hover:enter', function () {
+                if (currentFiltered.length > 0) {
+                    var r0 = getSegmentMinuteRange(currentFiltered[0], getDayStartMs(selectedDate));
+                    cursorMin = clampArchiveMinute(r0.start);
+                } else {
+                    cursorMin = 0;
+                }
+                clampViewportToCursor();
+                paintTimelineInPlace();
+            });
+            tlCtrls.append(btnFirstRec);
+
             var btnZoomOut = $('<div class="vk-tv-btn selector"><span>🔍− Уменьшить</span></div>');
             tvScroll.bindFocus(btnZoomOut, false);
             btnZoomOut.on('hover:enter', function () { setZoomLevel(zoomIdx - 1); });
@@ -9375,6 +9625,20 @@
             tvScroll.bindFocus(btnStepFwd, false);
             btnStepFwd.on('hover:enter', function () { scrubTimelineBy(ARCHIVE_ZOOM_LEVELS[zoomIdx].stepMin); });
             tlCtrls.append(btnStepFwd);
+
+            var btnLastRec = $('<div class="vk-tv-btn selector"><span>К последней ⏭</span></div>');
+            tvScroll.bindFocus(btnLastRec, false);
+            btnLastRec.on('hover:enter', function () {
+                if (currentFiltered.length > 0) {
+                    var rLast = getSegmentMinuteRange(currentFiltered[currentFiltered.length - 1], getDayStartMs(selectedDate));
+                    cursorMin = clampArchiveMinute(rLast.start);
+                } else {
+                    cursorMin = 1435;
+                }
+                clampViewportToCursor();
+                paintTimelineInPlace();
+            });
+            tlCtrls.append(btnLastRec);
 
             var btnPlayCur = $('<div class="vk-tv-btn vk-primary selector"><span class="vk-tl-play-lbl">▶ Смотреть</span></div>');
             tvScroll.bindFocus(btnPlayCur, false);
@@ -11662,6 +11926,18 @@
                     openCloudSettingsModal(function () { render(myIdx); }, function () { render(myIdx); });
                 },
                 cloudCfgQ.enabled ? 'border-color:#22C55E;background:#11261B;' : 'border-color:#2563EB;background:#13203A;'
+            );
+
+            addRow(
+                'Источник камер в списке',
+                'Только LAN (локальный DVR), Только облако (Hik-Connect) или Показывать отдельно',
+                getCameraSourceFilterLabel(),
+                function (_r, rightNode) {
+                    var nextSrc = getNextCameraSourceFilter();
+                    setPref(KEYS.CLOUD_HC_SHOW_SEPARATE, nextSrc);
+                    runtimeState.devicesDirty = true;
+                    if (rightNode) rightNode.textContent = getCameraSourceFilterLabel(nextSrc);
+                }
             );
 
             addRow('Режим мультиэкрана', 'Живой MJPEG — плавное видео 10–12 к/с; Быстрые кадры — для 6+ камер', getMultiModeLabel(), function (_r, rightNode) {
