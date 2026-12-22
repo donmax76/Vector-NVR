@@ -7,7 +7,7 @@
 (function () {
     'use strict';
 
-    var PLUGIN_VERSION = '2.9.2';
+    var PLUGIN_VERSION = '2.9.3';
     var PLUGIN_ID = 'vektor_lampa';
 
     function parseSemver(v) {
@@ -123,6 +123,8 @@
         hikConnectApiDomain: '',
         hikConnectUserId: '',
         digestChallenges: {},
+        authFailStreak: {},
+        authCooldownUntil: {},
         preferredStreamByCam: {},
         mjpegUnsupportedByCam: {},
         hiResParamDisabled: {},
@@ -1662,9 +1664,25 @@
         var pass = cam.password || '';
         var url = getCamHttpScheme(cam) + '://' + cam.ip + ':' + httpPort + pathWithQuery;
         var cacheKey = cam.ip + ':' + httpPort + ':' + user;
+        var credKey = cacheKey + ':' + md5Hex(pass).slice(0, 8);
         var timeoutMs = opts.timeoutMs || 4500;
         var cancelled = false;
         var activeXhr = null;
+
+        // Prevent hammering Hikvision DVR with failing credentials (avoids 30-min Illegal Login Lock!)
+        var coolUntil = runtimeState.authCooldownUntil[credKey] || 0;
+        if (!opts.bypassAuthCooldown && coolUntil > Date.now()) {
+            setTimeout(function () {
+                cb({
+                    ok: false,
+                    status: 401,
+                    authFailed: true,
+                    corsBlocked: false,
+                    error: 'Пауза после HTTP 401 на ' + cam.ip + ':' + httpPort + ' (защита от блокировки DVR — проверьте логин/пароль устройства)'
+                });
+            }, 0);
+            return function () {};
+        }
 
         function cancelReq() {
             if (cancelled) return;
@@ -1711,6 +1729,8 @@
                 settled = true;
 
                 if (xhr.status >= 200 && xhr.status < 300) {
+                    runtimeState.authFailStreak[credKey] = 0;
+                    delete runtimeState.authCooldownUntil[credKey];
                     finish({
                         ok: true,
                         status: xhr.status,
@@ -1742,6 +1762,11 @@
 
                 if (xhr.status === 401) {
                     delete runtimeState.digestChallenges[cacheKey];
+                    var streak = (runtimeState.authFailStreak[credKey] || 0) + 1;
+                    runtimeState.authFailStreak[credKey] = streak;
+                    if (streak >= 2) {
+                        runtimeState.authCooldownUntil[credKey] = Date.now() + 20000;
+                    }
                     finish({ ok: false, status: 401, authFailed: true, corsBlocked: false, error: 'Неверный логин или пароль Hikvision (HTTP 401)' });
                     return;
                 }
@@ -3037,15 +3062,58 @@
                 });
             }
 
+            function isVisibleHcCam(c) {
+                if (!c || typeof c !== 'object') return false;
+                if (c.isShow === 0 || c.isShow === false || c.isShown === 0 || c.isShown === false) return false;
+                if (c.isZeroChannel === 1 || c.channelType === 2) return false;
+                var ch = parseInt(c.channelNo || c.cameraNo || '0', 10) || 0;
+                if (ch <= 0) return false;
+                return true;
+            }
+
+            function isActiveHcCam(c) {
+                if (!isVisibleHcCam(c)) return false;
+                if (c.enable === 0 || c.enable === false) return false;
+                if (c.status === 0 || c.status === '0' || c.cameraStatus === 0 || c.cameraStatus === '0') return false;
+                if (c.onlineStatus === 0 || c.onlineStatus === '0') return false;
+                if (c.deviceChannelInfo && typeof c.deviceChannelInfo === 'object') {
+                    var dci = c.deviceChannelInfo;
+                    if (dci.signalStatus === 0 || dci.signalStatus === '0') return false;
+                    if (dci.online === 0 || dci.online === false || dci.enable === 0 || dci.enable === false) return false;
+                }
+                return true;
+            }
+
+            function selectBestCams(list) {
+                var active = [];
+                var visible = [];
+                for (var idx = 0; idx < list.length; idx++) {
+                    var item = list[idx];
+                    if (isActiveHcCam(item)) active.push(item);
+                    if (isVisibleHcCam(item)) visible.push(item);
+                }
+                var out = active.length > 0 ? active : visible;
+                out.sort(function (a, b) {
+                    return (parseInt(a.channelNo || a.cameraNo || '1', 10) || 1) - (parseInt(b.channelNo || b.cameraNo || '1', 10) || 1);
+                });
+                return out;
+            }
+
             var devIdx = 0;
             function fetchNextDeviceCameras() {
                 if (devIdx >= devices.length) {
-                    // Merge any cameras returned directly by pagelist
-                    for (var j = 0; j < pageCams.length; j++) {
-                        var pc = pageCams[j];
-                        if (!pc || pc.isShow === 0 || pc.isShown === 0) continue;
+                    // Merge any cameras returned directly by pagelist only for devices not populated by cameras/info
+                    var chosenPageCams = selectBestCams(pageCams);
+                    for (var j = 0; j < chosenPageCams.length; j++) {
+                        var pc = chosenPageCams[j];
+                        var pSer = String(pc.deviceSerial || '').trim().toUpperCase();
+                        var alreadyForDev = false;
+                        for (var ec = 0; ec < cameras.length; ec++) {
+                            if (cameras[ec].deviceSerial === pSer) { alreadyForDev = true; break; }
+                        }
+                        if (alreadyForDev) continue;
                         var pCh = parseInt(pc.channelNo || pc.cameraNo || '1', 10) || 1;
-                        pushCam(pc.deviceSerial, pCh, pc.cameraName || pc.name || ('Канал ' + pad2(pCh)), pc.cameraCover || '');
+                        pushCam(pSer, pCh, pc.cameraName || pc.name || ('Канал ' + pad2(pCh)), pc.cameraCover || '');
                     }
                     // Fallback: if a DVR/NVR exists in devices but cameras/info returned 0 rows, expose its channels
                     for (var fd = 0; fd < devices.length; fd++) {
@@ -3070,9 +3138,9 @@
                     var infoList = (infoJson && Object.prototype.toString.call(infoJson.cameraInfos) === '[object Array]')
                         ? infoJson.cameraInfos
                         : [];
-                    for (var ci = 0; ci < infoList.length; ci++) {
-                        var c = infoList[ci];
-                        if (!c || c.isShow === 0 || c.isShown === 0) continue;
+                    var chosen = selectBestCams(infoList);
+                    for (var ci = 0; ci < chosen.length; ci++) {
+                        var c = chosen[ci];
                         var chNo = parseInt(c.channelNo || c.cameraNo || '1', 10) || 1;
                         pushCam(
                             c.deviceSerial || curDev.deviceSerial,
@@ -3101,9 +3169,82 @@
         });
     }
 
+    function decryptHikEncodeBlobDirect(arrayBuf, verifyCode, cb) {
+        try {
+            var bytes = new Uint8Array(arrayBuf);
+            // Unencrypted JPEG (FF D8) or PNG (89 50)
+            if (bytes.length > 4 && ((bytes[0] === 0xFF && bytes[1] === 0xD8) || (bytes[0] === 0x89 && bytes[1] === 0x50))) {
+                var plainBlob = new Blob([bytes], { type: 'image/jpeg' });
+                cb({ ok: true, url: URL.createObjectURL(plainBlob), isBlob: true });
+                return;
+            }
+            // Check Hik-Connect "hikencode" encrypted image wrapper
+            var magic = '';
+            for (var mi = 0; mi < Math.min(9, bytes.length); mi++) magic += String.fromCharCode(bytes[mi]);
+            if (magic !== 'hikencode') {
+                var rawBlob = new Blob([bytes], { type: 'image/jpeg' });
+                cb({ ok: true, url: URL.createObjectURL(rawBlob), isBlob: true });
+                return;
+            }
+            if (!verifyCode) {
+                cb({ ok: false, error: 'Снимок зашифрован Hik-Connect — укажите Код подтверждения (Verification Code) в настройках Облака.' });
+                return;
+            }
+            if (!window.crypto || !window.crypto.subtle) {
+                cb({ ok: false, error: 'Браузер ТВ не поддерживает WebCrypto для расшифровки hikencode — используйте ПК-шлюз или отключите шифрование снимков на DVR.' });
+                return;
+            }
+            // Parse hikencode header: ends with "hikencode" marker or 256-byte header before AES-128-CBC payload
+            var dataStart = -1;
+            var marker = [0x68, 0x69, 0x6B, 0x65, 0x6E, 0x63, 0x6F, 0x64, 0x65];
+            for (var s = 16; s < Math.min(bytes.length - 9, 512); s++) {
+                var matched = true;
+                for (var m = 0; m < 9; m++) {
+                    if (bytes[s + m] !== marker[m]) { matched = false; break; }
+                }
+                if (matched) { dataStart = s + 9; break; }
+            }
+            var cipherBytes = dataStart > 0 ? bytes.subarray(dataStart) : bytes.subarray(16);
+            // Key = first 16 ASCII bytes of lowercase MD5(verifyCode) or raw verifyCode padded to 16
+            var keyHex = md5Hex(verifyCode).toLowerCase();
+            var key1 = new Uint8Array(16);
+            var key2 = new Uint8Array(16);
+            var iv = new Uint8Array(16);
+            var ivStr = '0123456789abcdef';
+            for (var ki = 0; ki < 16; ki++) {
+                key1[ki] = keyHex.charCodeAt(ki) & 255;
+                key2[ki] = ki < verifyCode.length ? (verifyCode.charCodeAt(ki) & 255) : 0;
+                iv[ki] = ivStr.charCodeAt(ki) & 255;
+            }
+            var encLen = cipherBytes.length - (cipherBytes.length % 16);
+            var encSlice = cipherBytes.subarray(0, encLen);
+            function tryAesKey(keyArr, fallbackKey) {
+                window.crypto.subtle.importKey('raw', keyArr, { name: 'AES-CBC' }, false, ['decrypt']).then(function (cryptoKey) {
+                    return window.crypto.subtle.decrypt({ name: 'AES-CBC', iv: iv }, cryptoKey, encSlice);
+                }).then(function (plainBuf) {
+                    var pb = new Uint8Array(plainBuf);
+                    if (pb.length > 4 && pb[0] === 0xFF && pb[1] === 0xD8) {
+                        cb({ ok: true, url: URL.createObjectURL(new Blob([pb], { type: 'image/jpeg' })), isBlob: true });
+                    } else if (fallbackKey) {
+                        tryAesKey(fallbackKey, null);
+                    } else {
+                        cb({ ok: false, error: 'Неверный код подтверждения (Verification Code) для расшифровки снимка Hik-Connect.' });
+                    }
+                }).catch(function () {
+                    if (fallbackKey) tryAesKey(fallbackKey, null);
+                    else cb({ ok: false, error: 'Не удалось расшифровать снимок Hik-Connect (проверьте Verification Code).' });
+                });
+            }
+            tryAesKey(key1, key2);
+        } catch (e) {
+            cb({ ok: false, error: 'Ошибка расшифровки снимка: ' + String(e) });
+        }
+    }
+
     function fetchHikConnectCloudSnapshot(cam, cb) {
         var sessId = runtimeState.hikConnectSessionId || String(getPref(KEYS.CLOUD_HC_SESSION, '') || '').trim();
         var apiDom = runtimeState.hikConnectApiDomain || String(getPref(KEYS.CLOUD_HC_DOMAIN, 'api.hik-connect.com') || 'api.hik-connect.com').trim();
+        var userId = runtimeState.hikConnectUserId || String(getPref(KEYS.CLOUD_HC_USER_ID, '') || '').trim();
         var serial = String(cam.cloudSerial || '').trim().toUpperCase();
         var chNo = cam.channelNumber || 1;
         if (!sessId || !serial) {
@@ -3141,15 +3282,77 @@
             });
             return;
         }
-        if (cam.cloudCoverUrl && isSafeHttpUrl(cam.cloudCoverUrl)) {
-            cb({ ok: true, url: cam.cloudCoverUrl, isBlob: false, mode: 'Hik-Connect Cover' });
-        } else {
-            cb({ ok: false, error: 'Для живого снимка Hik-Connect подключите ПК-шлюз или DDNS' });
+
+        // Direct TV Hik-Connect Cloud capture: PUT https://{apiDom}/v3/devices/security/capture
+        var capXhr = new XMLHttpRequest();
+        var capDone = false;
+        var cfg = getCloudConfigFromPrefs();
+        var feat = md5Hex('vektor-lampa-hc-' + String(cfg.cloudAccount || 'tv').toLowerCase()).toLowerCase();
+        capXhr.open('PUT', 'https://' + apiDom + '/v3/devices/security/capture?deviceSerial=' + encodeURIComponent(serial) + '&channelNo=' + encodeURIComponent(String(chNo)), true);
+        capXhr.timeout = 8500;
+        try {
+            capXhr.setRequestHeader('sessionId', sessId);
+            if (userId) capXhr.setRequestHeader('userId', userId);
+            capXhr.setRequestHeader('clientType', '55');
+            capXhr.setRequestHeader('clientVersion', '7.0.220.1028');
+            capXhr.setRequestHeader('osVersion', '14');
+            capXhr.setRequestHeader('netType', 'WIFI');
+            capXhr.setRequestHeader('appChannel', 'googlePlay');
+            capXhr.setRequestHeader('customno', '1000002');
+            capXhr.setRequestHeader('appId', 'HikConnect2022');
+            capXhr.setRequestHeader('featureCode', feat);
+        } catch (e) {}
+        function fallbackCover(errMsg) {
+            if (cam.cloudCoverUrl && isSafeHttpUrl(cam.cloudCoverUrl)) {
+                cb({ ok: true, url: cam.cloudCoverUrl, isBlob: false, mode: 'Hik-Connect Cover' });
+            } else {
+                cb({ ok: false, error: errMsg || 'Облако Hik-Connect не вернуло снимок для этого канала' });
+            }
         }
+        capXhr.onreadystatechange = function () {
+            if (capXhr.readyState !== 4 || capDone) return;
+            capDone = true;
+            var j = {};
+            try { j = JSON.parse(capXhr.responseText || '{}'); } catch (ep) { j = {}; }
+            var picUrl = String(j.picUrl || (j.data && j.data.picUrl) || '').trim();
+            if (!picUrl || !isSafeHttpUrl(picUrl)) {
+                fallbackCover((j.meta && j.meta.message) ? j.meta.message : '');
+                return;
+            }
+            if (!cam.isEncrypted) {
+                cb({ ok: true, url: picUrl, isBlob: false, mode: 'Hik-Connect Cloud' });
+                return;
+            }
+            // Fetch encrypted picUrl bytes and decrypt hikencode directly on TV
+            var imgXhr = new XMLHttpRequest();
+            imgXhr.open('GET', picUrl, true);
+            imgXhr.responseType = 'arraybuffer';
+            imgXhr.timeout = 8000;
+            imgXhr.onreadystatechange = function () {
+                if (imgXhr.readyState !== 4) return;
+                if (imgXhr.status >= 200 && imgXhr.status < 300 && imgXhr.response) {
+                    decryptHikEncodeBlobDirect(imgXhr.response, cam.cloudVerifyCode || '', function (decRes) {
+                        if (decRes && decRes.ok) {
+                            cb({ ok: true, url: decRes.url, isBlob: Boolean(decRes.isBlob), mode: 'Hik-Connect Cloud' });
+                        } else {
+                            fallbackCover(decRes && decRes.error ? decRes.error : '');
+                        }
+                    });
+                } else {
+                    fallbackCover('');
+                }
+            };
+            imgXhr.ontimeout = function () { fallbackCover(''); };
+            imgXhr.onerror = function () { fallbackCover(''); };
+            try { imgXhr.send(); } catch (ei) { fallbackCover(''); }
+        };
+        capXhr.ontimeout = function () { if (!capDone) { capDone = true; fallbackCover('Таймаут снимка Hik-Connect'); } };
+        capXhr.onerror = function () { if (!capDone) { capDone = true; fallbackCover(''); } };
+        try { capXhr.send(); } catch (es) { if (!capDone) { capDone = true; fallbackCover(''); } }
     }
 
     // -------------------------------------------------------------------------
-    // Unified Camera List (Local TV Devices + Cloud Devices + Vektor NVR)
+    // Unified Camera List (Local TV Devices -> Vektor NVR Bridge -> Cloud)
     // -------------------------------------------------------------------------
 
     function buildDirectLiveRtsp(cam, quality) {
@@ -3190,8 +3393,123 @@
     function getAllCameras() {
         var result = [];
         var seenKey = {};
+        var localDevByIp = {};
+        var localCamByIpCh = {};
 
-        // 1) Hik-Connect Cloud / DDNS / EZVIZ configured in Cloud Modal or Settings
+        // 1) Local saved DVR / NVR / IP cameras FIRST (real DVR credentials & exact channel count!)
+        var localDevs = getLocalDevices();
+        for (var i = 0; i < localDevs.length; i++) {
+            var d = localDevs[i];
+            if (!d) continue;
+            if (d.deviceKind === 'cloud') {
+                if (!d.cloudSerial) continue;
+                var cCount = Math.max(1, Math.min(32, parseInt(d.channelCount, 10) || 4));
+                var cNames = Object.prototype.toString.call(d.channelNames) === '[object Array]' ? d.channelNames : [];
+                for (var cch = 1; cch <= cCount; cch++) {
+                    var cKey = 'cloud:' + String(d.cloudSerial).toUpperCase() + ':' + cch;
+                    if (seenKey[cKey]) continue;
+                    seenKey[cKey] = true;
+                    var cTitle = cNames[cch - 1]
+                        ? cNames[cch - 1]
+                        : ((d.name || 'Облако Hikvision') + ' · Канал ' + pad2(cch));
+                    result.push({
+                        key: 'cloud:' + d.id + ':' + cch,
+                        source: 'cloud',
+                        deviceId: d.id,
+                        cameraId: null,
+                        name: cTitle,
+                        deviceName: d.name || 'Облако Hikvision',
+                        deviceKind: 'cloud',
+                        cloudKind: 'ezviz',
+                        ip: String(d.cloudSerial).toUpperCase(),
+                        httpPort: 443,
+                        rtspPort: 554,
+                        useHttps: true,
+                        channelNumber: cch,
+                        username: '',
+                        password: '',
+                        cloudRegion: d.cloudRegion || 'eu',
+                        cloudSerial: String(d.cloudSerial).toUpperCase(),
+                        cloudVerifyCode: d.cloudVerifyCode || '',
+                        cloudAppKey: d.cloudAppKey || '',
+                        cloudAppSecret: d.cloudAppSecret || '',
+                        cloudAccessToken: d.cloudAccessToken || '',
+                        model: 'Облако Hikvision / EZVIZ',
+                        resolution: 'HLS Cloud',
+                        status: 'online'
+                    });
+                }
+                continue;
+            }
+
+            if (!d.ip) continue;
+            localDevByIp[d.ip] = d;
+            var count = d.deviceKind === 'dvr' ? Math.max(1, Math.min(32, parseInt(d.channelCount, 10) || 4)) : 1;
+            var customNames = Object.prototype.toString.call(d.channelNames) === '[object Array]' ? d.channelNames : [];
+            for (var ch = 1; ch <= count; ch++) {
+                var key = d.ip + ':' + ch;
+                if (seenKey[key]) continue;
+                seenKey[key] = true;
+                var chTitle = customNames[ch - 1]
+                    ? customNames[ch - 1]
+                    : (d.deviceKind === 'dvr' ? (d.name + ' · Канал ' + pad2(ch)) : d.name);
+                var localCam = {
+                    key: 'local:' + d.id + ':' + ch,
+                    source: 'local',
+                    deviceId: d.id,
+                    cameraId: null,
+                    name: chTitle,
+                    deviceName: d.name,
+                    deviceKind: d.deviceKind || 'dvr',
+                    ip: d.ip,
+                    httpPort: d.httpPort || (d.useHttps ? 443 : 80),
+                    rtspPort: d.rtspPort || 554,
+                    useHttps: Boolean(d.useHttps),
+                    isRemoteHost: !isValidPrivateIp(d.ip),
+                    channelNumber: ch,
+                    username: d.username || 'admin',
+                    password: d.password || '',
+                    model: d.model || (d.deviceKind === 'dvr' ? 'Hikvision DVR/NVR' : 'IP-камера'),
+                    resolution: d.resolution || 'HD',
+                    status: 'online'
+                };
+                localCamByIpCh[key] = localCam;
+                result.push(localCam);
+            }
+        }
+
+        // 2) Vektor NVR PC Bridge cameras SECOND (deduplicated by ip:channel)
+        if (runtimeState.bridgeOnline && runtimeState.bridgeAuthenticated && runtimeState.bridgeCameras.length > 0) {
+            for (var j = 0; j < runtimeState.bridgeCameras.length; j++) {
+                var bc = runtimeState.bridgeCameras[j];
+                var bCh = bc.channelNumber || 1;
+                var bKey = bc.ip + ':' + bCh;
+                if (seenKey[bKey]) continue;
+                seenKey[bKey] = true;
+                result.push({
+                    key: 'bridge:' + bc.id,
+                    source: 'bridge',
+                    deviceId: null,
+                    cameraId: bc.id,
+                    name: bc.name || ('Камера ' + pad2(bCh)),
+                    deviceName: bc.brandLabel || 'Hikvision',
+                    deviceKind: bc.deviceKind || 'dvr',
+                    ip: bc.ip,
+                    httpPort: bc.httpPort || 80,
+                    rtspPort: bc.port || 554,
+                    useHttps: false,
+                    isRemoteHost: false,
+                    channelNumber: bCh,
+                    username: bc.username || 'admin',
+                    password: '',
+                    model: bc.model || 'Hikvision',
+                    resolution: bc.resolution || '1080p',
+                    status: bc.status || 'online'
+                });
+            }
+        }
+
+        // 3) Hik-Connect Cloud / DDNS / EZVIZ THIRD (never duplicates local DVR or sends cloud password to LAN IP!)
         var cloudCfg = getCloudConfigFromPrefs();
         if (cloudCfg.enabled) {
             if (cloudCfg.authMode === 'hikconnect') {
@@ -3206,29 +3524,26 @@
                     if (!cObj || !cObj.deviceSerial) continue;
                     var parentDev = devBySerial[cObj.deviceSerial] || {};
                     var hCh = cObj.channelNo || 1;
+
+                    // If this DVR is ALREADY added locally in Devices, enrich existing local channel instead of duplicating!
+                    if (parentDev.localIp && localDevByIp[parentDev.localIp]) {
+                        var existingLocal = localCamByIpCh[parentDev.localIp + ':' + hCh];
+                        if (existingLocal) {
+                            existingLocal.isHikConnectCloud = true;
+                            existingLocal.cloudKind = 'hikconnect';
+                            existingLocal.cloudSerial = cObj.deviceSerial;
+                            existingLocal.cloudCoverUrl = cObj.coverUrl || '';
+                            existingLocal.cloudVerifyCode = cloudCfg.cloudVerifyCode || '';
+                            existingLocal.isEncrypted = Boolean(parentDev.isEncrypted);
+                        }
+                        continue;
+                    }
+
                     var hcKey = 'hc:' + cObj.deviceSerial + ':' + hCh;
                     if (seenKey[hcKey]) continue;
                     seenKey[hcKey] = true;
 
-                    // Prefer direct LAN IP or Hik-Connect DDNS when available so live video works smoothly!
-                    var directHost = '';
-                    var directHttp = 80;
-                    var directRtsp = 554;
-                    if (parentDev.localIp && isValidPrivateIp(parentDev.localIp)) {
-                        directHost = parentDev.localIp;
-                        directHttp = parentDev.localHttpPort || 80;
-                        directRtsp = parentDev.localRtspPort || 554;
-                    } else if (parentDev.ddnsDomain && isValidHostOrIp(parentDev.ddnsDomain)) {
-                        directHost = parentDev.ddnsDomain;
-                        directHttp = parentDev.netHttpPort || 80;
-                        directRtsp = parentDev.netRtspPort || 554;
-                    } else if (parentDev.netIp && parentDev.netHttpPort > 0 && isValidHostOrIp(parentDev.netIp)) {
-                        directHost = parentDev.netIp;
-                        directHttp = parentDev.netHttpPort;
-                        directRtsp = parentDev.netRtspPort || 554;
-                    }
-
-                    var hasDirectVideo = Boolean(directHost);
+                    // Pure Hik-Connect Cloud camera: NEVER send Hik-Connect account password to local IP port 80!
                     result.push({
                         key: hcKey,
                         source: 'cloud',
@@ -3236,23 +3551,23 @@
                         cameraId: null,
                         name: cObj.name || ((parentDev.name || 'Hik-Connect') + ' · Канал ' + pad2(hCh)),
                         deviceName: parentDev.name || 'Hik-Connect',
-                        deviceKind: hasDirectVideo ? 'dvr' : 'cloud',
+                        deviceKind: 'cloud',
                         cloudKind: 'hikconnect',
                         isHikConnectCloud: true,
-                        ip: hasDirectVideo ? directHost : ('cloud:' + cObj.deviceSerial),
-                        httpPort: directHttp,
-                        rtspPort: directRtsp,
-                        useHttps: false,
-                        isRemoteHost: hasDirectVideo ? !isValidPrivateIp(directHost) : true,
+                        ip: 'cloud:' + cObj.deviceSerial,
+                        httpPort: 443,
+                        rtspPort: 554,
+                        useHttps: true,
+                        isRemoteHost: true,
                         channelNumber: hCh,
-                        username: 'admin',
-                        password: cloudCfg.cloudVerifyCode || cloudCfg.cloudPassword || '',
+                        username: '',
+                        password: '',
                         cloudSerial: cObj.deviceSerial,
                         cloudCoverUrl: cObj.coverUrl || '',
                         cloudVerifyCode: cloudCfg.cloudVerifyCode || '',
                         isEncrypted: Boolean(parentDev.isEncrypted),
-                        model: (parentDev.model || 'Hik-Connect') + (hasDirectVideo ? ' (Hik-Connect)' : ' (Облако)'),
-                        resolution: hasDirectVideo ? 'HD' : 'Hik-Connect Cloud',
+                        model: (parentDev.model || 'Hik-Connect') + ' (Облако)',
+                        resolution: 'Hik-Connect Cloud',
                         status: parentDev.status || 'online'
                     });
                 }
@@ -3315,112 +3630,6 @@
                         status: 'online'
                     });
                 }
-            }
-        }
-
-        var localDevs = getLocalDevices();
-        for (var i = 0; i < localDevs.length; i++) {
-            var d = localDevs[i];
-            if (!d) continue;
-            if (d.deviceKind === 'cloud') {
-                if (!d.cloudSerial) continue;
-                var cCount = Math.max(1, Math.min(32, parseInt(d.channelCount, 10) || 4));
-                var cNames = Object.prototype.toString.call(d.channelNames) === '[object Array]' ? d.channelNames : [];
-                for (var cch = 1; cch <= cCount; cch++) {
-                    var cKey = 'cloud:' + String(d.cloudSerial).toUpperCase() + ':' + cch;
-                    seenKey[cKey] = true;
-                    var cTitle = cNames[cch - 1]
-                        ? cNames[cch - 1]
-                        : ((d.name || 'Облако Hikvision') + ' · Канал ' + pad2(cch));
-                    result.push({
-                        key: 'cloud:' + d.id + ':' + cch,
-                        source: 'cloud',
-                        deviceId: d.id,
-                        cameraId: null,
-                        name: cTitle,
-                        deviceName: d.name || 'Облако Hikvision',
-                        deviceKind: 'cloud',
-                        cloudKind: 'ezviz',
-                        ip: String(d.cloudSerial).toUpperCase(),
-                        httpPort: 443,
-                        rtspPort: 554,
-                        useHttps: true,
-                        channelNumber: cch,
-                        username: '',
-                        password: '',
-                        cloudRegion: d.cloudRegion || 'eu',
-                        cloudSerial: String(d.cloudSerial).toUpperCase(),
-                        cloudVerifyCode: d.cloudVerifyCode || '',
-                        cloudAppKey: d.cloudAppKey || '',
-                        cloudAppSecret: d.cloudAppSecret || '',
-                        cloudAccessToken: d.cloudAccessToken || '',
-                        model: 'Облако Hikvision / EZVIZ',
-                        resolution: 'HLS Cloud',
-                        status: 'online'
-                    });
-                }
-                continue;
-            }
-
-            if (!d.ip) continue;
-            var count = d.deviceKind === 'dvr' ? Math.max(1, Math.min(32, parseInt(d.channelCount, 10) || 4)) : 1;
-            var customNames = Object.prototype.toString.call(d.channelNames) === '[object Array]' ? d.channelNames : [];
-            for (var ch = 1; ch <= count; ch++) {
-                var key = d.ip + ':' + ch;
-                seenKey[key] = true;
-                var chTitle = customNames[ch - 1]
-                    ? customNames[ch - 1]
-                    : (d.deviceKind === 'dvr' ? (d.name + ' · Канал ' + pad2(ch)) : d.name);
-                result.push({
-                    key: 'local:' + d.id + ':' + ch,
-                    source: 'local',
-                    deviceId: d.id,
-                    cameraId: null,
-                    name: chTitle,
-                    deviceName: d.name,
-                    deviceKind: d.deviceKind || 'dvr',
-                    ip: d.ip,
-                    httpPort: d.httpPort || (d.useHttps ? 443 : 80),
-                    rtspPort: d.rtspPort || 554,
-                    useHttps: Boolean(d.useHttps),
-                    isRemoteHost: !isValidPrivateIp(d.ip),
-                    channelNumber: ch,
-                    username: d.username || 'admin',
-                    password: d.password || '',
-                    model: d.model || (d.deviceKind === 'dvr' ? 'Hikvision DVR/NVR' : 'IP-камера'),
-                    resolution: d.resolution || 'HD',
-                    status: 'online'
-                });
-            }
-        }
-
-        if (runtimeState.bridgeOnline && runtimeState.bridgeAuthenticated && runtimeState.bridgeCameras.length > 0) {
-            for (var j = 0; j < runtimeState.bridgeCameras.length; j++) {
-                var bc = runtimeState.bridgeCameras[j];
-                var bCh = bc.channelNumber || 1;
-                var bKey = bc.ip + ':' + bCh;
-                if (seenKey[bKey]) continue;
-                seenKey[bKey] = true;
-                result.push({
-                    key: 'bridge:' + bc.id,
-                    source: 'bridge',
-                    deviceId: null,
-                    cameraId: bc.id,
-                    name: bc.name || ('Камера ' + pad2(bCh)),
-                    deviceName: bc.brandLabel || 'Hikvision',
-                    deviceKind: bc.deviceKind || 'dvr',
-                    ip: bc.ip,
-                    httpPort: bc.httpPort || 80,
-                    rtspPort: bc.port || 554,
-                    useHttps: false,
-                    isRemoteHost: false,
-                    channelNumber: bCh,
-                    username: bc.username || 'admin',
-                    password: '',
-                    model: bc.model || 'Hikvision',
-                    resolution: bc.resolution || '1080p',
-                    status: bc.status || 'online'
-                });
             }
         }
 
@@ -3819,9 +4028,25 @@
         return false;
     }
 
+    function canUseDirectMseArchive() {
+        try {
+            if (typeof window.MediaSource !== 'function' || typeof window.MediaSource.isTypeSupported !== 'function') {
+                return false;
+            }
+            if (!window.MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01E"') &&
+                !window.MediaSource.isTypeSupported('video/mp4; codecs="avc1.4D401F"') &&
+                !window.MediaSource.isTypeSupported('video/mp4; codecs="avc1.640028"')) {
+                return false;
+            }
+            return typeof window.fetch === 'function';
+        } catch (e) {
+            return false;
+        }
+    }
+
     function playHikvisionArchiveSegment(cam, segment, allSegments, dateYmd) {
         if (cam && cam.deviceKind === 'cloud') {
-            notify('Список записей загружен из Hik-Connect, но видеопоток облака зашифрован (ysproto). Для воспроизведения укажите локальный IP или DDNS регистратора.');
+            notify('Список записей загружен из Hik-Connect, но видеопоток облака зашифрован (ysproto). Для воспроизведения добавьте локальный IP или DDNS регистратора.');
             return;
         }
         var playerMode = getPlayerMode();
@@ -3829,7 +4054,37 @@
         var useHls = canBridge && playerMode !== 'rtsp';
         var titleStr = cam.name + ' · Архив ' + formatIsoToLocalHms(segment.startTime) + '–' + formatIsoToLocalHms(segment.endTime);
 
+        var segList = (allSegments && allSegments.length) ? allSegments : [segment];
+        var segIndex = 0;
+        for (var si = 0; si < segList.length; si++) {
+            if (segList[si] === segment || (segList[si].startTime === segment.startTime && segList[si].endTime === segment.endTime)) {
+                segIndex = si;
+                break;
+            }
+        }
+
         if (!useHls) {
+            // PC-free direct archive playback on LG WebOS / Tizen / Browser via HTTP /ISAPI/ContentMgmt/download -> ES5 MPEG-PS -> fMP4 MSE!
+            if (playerMode !== 'rtsp' && canUseDirectMseArchive() && isValidHostOrIp(cam.ip)) {
+                runtimeState.activeArchivePlayback = {
+                    mode: 'direct_mse',
+                    cam: cam,
+                    segment: segment,
+                    allSegments: segList,
+                    segIndex: segIndex,
+                    dateYmd: dateYmd || formatLocalDateYmd(new Date()),
+                    hlsUrl: '',
+                    title: titleStr
+                };
+                Lampa.Activity.push({
+                    url: '',
+                    title: titleStr,
+                    component: 'vektor_cctv_archive_player',
+                    page: 1
+                });
+                return;
+            }
+
             var directUrl = buildDirectPlaybackRtsp(
                 cam,
                 new Date(segment.startTime),
@@ -8812,7 +9067,911 @@
     }
 
     // -------------------------------------------------------------------------
+    // Direct TV Archive Playback Engine (Strict ES5)
+    // HTTP Digest /ISAPI/ContentMgmt/download -> MPEG-PS Demuxer -> fMP4 -> MSE
+    // Enables PC-free Hikvision archive playback on LG WebOS / Tizen / Browser!
+    // -------------------------------------------------------------------------
+
+    function buildHikvisionDownloadXml(cam, segObj) {
+        var ch = (cam && cam.channelNumber) ? cam.channelNumber : 1;
+        var uri = (segObj && segObj.playbackUri && /^rtsp:\/\//i.test(segObj.playbackUri))
+            ? segObj.playbackUri
+            : ('rtsp://' + cam.ip + '/Streaming/tracks/' + ch + '01/?starttime=' +
+               formatCompactUtc(new Date(segObj.startTime)) + '&endtime=' +
+               formatCompactUtc(new Date(segObj.endTime)));
+        var safeUri = String(uri).replace(/&amp;/g, '&').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        return (
+            '<?xml version="1.0" encoding="utf-8"?>' +
+            '<downloadRequest version="1.0" xmlns="http://www.isapi.org/ver20/XMLSchema">' +
+            '<playbackURI>' + safeUri + '</playbackURI>' +
+            '</downloadRequest>'
+        );
+    }
+
+    function createHikvisionPsToFmp4Remuxer(callbacks) {
+        callbacks = callbacks || {};
+        var psBuf = new Uint8Array(0);
+        var nalBuf = new Uint8Array(0);
+        var lastPts = -1;
+        var basePts = -1;
+        var lastEmittedPts = -1;
+        var detectedCodec = 'unknown'; // 'h264' | 'hevc'
+        var spsNal = null;
+        var ppsNal = null;
+        var initEmitted = false;
+        var gotKeyframe = false;
+        var seqNum = 1;
+        var curFrameNals = [];
+        var curFrameIsKey = false;
+        var curFramePts = -1;
+        var pendingSamples = [];
+        var totalFrames = 0;
+
+        function concatU8(a, b) {
+            if (!a || a.length === 0) return b ? new Uint8Array(b) : new Uint8Array(0);
+            if (!b || b.length === 0) return a;
+            var out = new Uint8Array(a.length + b.length);
+            out.set(a, 0);
+            out.set(b, a.length);
+            return out;
+        }
+
+        function concatList(arr) {
+            var total = 0;
+            var i;
+            for (i = 0; i < arr.length; i++) total += arr[i].length;
+            var out = new Uint8Array(total);
+            var off = 0;
+            for (i = 0; i < arr.length; i++) {
+                out.set(arr[i], off);
+                off += arr[i].length;
+            }
+            return out;
+        }
+
+        function u32be(v) {
+            return new Uint8Array([(v >>> 24) & 255, (v >>> 16) & 255, (v >>> 8) & 255, v & 255]);
+        }
+
+        function u16be(v) {
+            return new Uint8Array([(v >>> 8) & 255, v & 255]);
+        }
+
+        function strBytes(s) {
+            var out = new Uint8Array(s.length);
+            for (var i = 0; i < s.length; i++) out[i] = s.charCodeAt(i) & 255;
+            return out;
+        }
+
+        function mp4Box(type4, parts) {
+            var total = 8;
+            var i;
+            for (i = 0; i < parts.length; i++) total += parts[i].length;
+            var out = new Uint8Array(total);
+            out[0] = (total >>> 24) & 255;
+            out[1] = (total >>> 16) & 255;
+            out[2] = (total >>> 8) & 255;
+            out[3] = total & 255;
+            out[4] = type4.charCodeAt(0) & 255;
+            out[5] = type4.charCodeAt(1) & 255;
+            out[6] = type4.charCodeAt(2) & 255;
+            out[7] = type4.charCodeAt(3) & 255;
+            var off = 8;
+            for (i = 0; i < parts.length; i++) {
+                out.set(parts[i], off);
+                off += parts[i].length;
+            }
+            return out;
+        }
+
+        function mp4FullBox(type4, version, flags, parts) {
+            var hdr = new Uint8Array([version & 255, (flags >>> 16) & 255, (flags >>> 8) & 255, flags & 255]);
+            return mp4Box(type4, [hdr].concat(parts));
+        }
+
+        function hex2(n) {
+            var s = (n & 255).toString(16).toUpperCase();
+            return s.length < 2 ? ('0' + s) : s;
+        }
+
+        function parseH264SpsSize(sps) {
+            try {
+                // Remove Annex-B emulation prevention bytes (00 00 03 -> 00 00)
+                var rbsp = [];
+                for (var i = 1; i < sps.length; i++) {
+                    if (i >= 3 && sps[i] === 3 && sps[i - 1] === 0 && sps[i - 2] === 0) continue;
+                    rbsp.push(sps[i]);
+                }
+                var bitPos = 0;
+                function readBits(n) {
+                    var v = 0;
+                    for (var k = 0; k < n; k++) {
+                        var byteIdx = bitPos >> 3;
+                        if (byteIdx >= rbsp.length) return 0;
+                        var shift = 7 - (bitPos & 7);
+                        v = (v << 1) | ((rbsp[byteIdx] >> shift) & 1);
+                        bitPos += 1;
+                    }
+                    return v;
+                }
+                function readUE() {
+                    var zeros = 0;
+                    while (zeros < 32 && readBits(1) === 0) zeros += 1;
+                    if (zeros === 0) return 0;
+                    return ((1 << zeros) - 1) + readBits(zeros);
+                }
+                function readSE() {
+                    var v = readUE();
+                    return (v & 1) ? ((v + 1) >> 1) : -(v >> 1);
+                }
+                var profileIdc = readBits(8);
+                readBits(8); // constraint flags
+                readBits(8); // level_idc
+                readUE();    // seq_parameter_set_id
+                if (profileIdc === 100 || profileIdc === 110 || profileIdc === 122 || profileIdc === 244 ||
+                    profileIdc === 44 || profileIdc === 83 || profileIdc === 86 || profileIdc === 118 ||
+                    profileIdc === 128 || profileIdc === 138 || profileIdc === 139 || profileIdc === 134) {
+                    var chromaFmt = readUE();
+                    if (chromaFmt === 3) readBits(1);
+                    readUE();
+                    readUE();
+                    readBits(1);
+                    if (readBits(1)) {
+                        var lim = chromaFmt !== 3 ? 8 : 12;
+                        for (var si = 0; si < lim; si++) {
+                            if (readBits(1)) {
+                                var sz = si < 6 ? 16 : 64;
+                                var lastScale = 8, nextScale = 8;
+                                for (var sj = 0; sj < sz; sj++) {
+                                    if (nextScale !== 0) {
+                                        var d = readSE();
+                                        nextScale = (lastScale + d + 256) % 256;
+                                    }
+                                    lastScale = nextScale === 0 ? lastScale : nextScale;
+                                }
+                            }
+                        }
+                    }
+                }
+                readUE(); // log2_max_frame_num_minus4
+                var pocType = readUE();
+                if (pocType === 0) {
+                    readUE();
+                } else if (pocType === 1) {
+                    readBits(1);
+                    readSE();
+                    readSE();
+                    var numRef = readUE();
+                    for (var ri = 0; ri < numRef; ri++) readSE();
+                }
+                readUE(); // max_num_ref_frames
+                readBits(1); // gaps_in_frame_num_value_allowed_flag
+                var picW = readUE();
+                var picH = readUE();
+                var frameMbsOnly = readBits(1);
+                if (!frameMbsOnly) readBits(1);
+                readBits(1); // direct_8x8_inference_flag
+                var cropL = 0, cropR = 0, cropT = 0, cropB = 0;
+                if (readBits(1)) {
+                    cropL = readUE();
+                    cropR = readUE();
+                    cropT = readUE();
+                    cropB = readUE();
+                }
+                var w = ((picW + 1) * 16) - (cropL + cropR) * 2;
+                var h = ((2 - frameMbsOnly) * (picH + 1) * 16) - (cropT + cropB) * 2;
+                if (w >= 160 && w <= 7680 && h >= 120 && h <= 4320) {
+                    return { width: w, height: h };
+                }
+            } catch (e) {}
+            return { width: 1920, height: 1080 };
+        }
+
+        function buildFmp4InitSegment(sps, pps, width, height) {
+            var ftyp = mp4Box('ftyp', [
+                strBytes('isom'), u32be(512),
+                strBytes('isom'), strBytes('iso2'), strBytes('avc1'), strBytes('mp41')
+            ]);
+
+            var matrix = concatList([
+                u32be(0x00010000), u32be(0), u32be(0),
+                u32be(0), u32be(0x00010000), u32be(0),
+                u32be(0), u32be(0), u32be(0x40000000)
+            ]);
+
+            var mvhd = mp4FullBox('mvhd', 0, 0, [
+                u32be(0), u32be(0), u32be(90000), u32be(0),
+                u32be(0x00010000), u16be(0x0100), new Uint8Array(10),
+                matrix, new Uint8Array(24), u32be(2)
+            ]);
+
+            var tkhd = mp4FullBox('tkhd', 0, 3, [
+                u32be(0), u32be(0), u32be(1), u32be(0), u32be(0),
+                new Uint8Array(8), u16be(0), u16be(0), u16be(0), u16be(0),
+                matrix, u32be((width & 0xFFFF) << 16), u32be((height & 0xFFFF) << 16)
+            ]);
+
+            var mdhd = mp4FullBox('mdhd', 0, 0, [
+                u32be(0), u32be(0), u32be(90000), u32be(0), u16be(0x55C4), u16be(0)
+            ]);
+
+            var hdlr = mp4FullBox('hdlr', 0, 0, [
+                u32be(0), strBytes('vide'), new Uint8Array(12), strBytes('VideoHandler\0')
+            ]);
+
+            var vmhd = mp4FullBox('vmhd', 0, 1, [new Uint8Array(8)]);
+            var urlBox = mp4FullBox('url ', 0, 1, []);
+            var dref = mp4FullBox('dref', 0, 0, [u32be(1), urlBox]);
+            var dinf = mp4Box('dinf', [dref]);
+
+            var avcC = mp4Box('avcC', [
+                new Uint8Array([
+                    1,
+                    sps.length > 1 ? sps[1] : 0x4D,
+                    sps.length > 2 ? sps[2] : 0x00,
+                    sps.length > 3 ? sps[3] : 0x1F,
+                    0xFF, 0xE1
+                ]),
+                u16be(sps.length), sps,
+                new Uint8Array([1]),
+                u16be(pps.length), pps
+            ]);
+
+            var avc1 = mp4Box('avc1', [
+                new Uint8Array(6), u16be(1), new Uint8Array(16),
+                u16be(width), u16be(height),
+                u32be(0x00480000), u32be(0x00480000), u32be(0), u16be(1),
+                new Uint8Array(32), u16be(0x0018), u16be(0xFFFF),
+                avcC
+            ]);
+
+            var stsd = mp4FullBox('stsd', 0, 0, [u32be(1), avc1]);
+            var stts = mp4FullBox('stts', 0, 0, [u32be(0)]);
+            var stsc = mp4FullBox('stsc', 0, 0, [u32be(0)]);
+            var stsz = mp4FullBox('stsz', 0, 0, [u32be(0), u32be(0)]);
+            var stco = mp4FullBox('stco', 0, 0, [u32be(0)]);
+            var stbl = mp4Box('stbl', [stsd, stts, stsc, stsz, stco]);
+            var minf = mp4Box('minf', [vmhd, dinf, stbl]);
+            var mdia = mp4Box('mdia', [mdhd, hdlr, minf]);
+            var trak = mp4Box('trak', [tkhd, mdia]);
+
+            var trex = mp4FullBox('trex', 0, 0, [
+                u32be(1), u32be(1), u32be(3600), u32be(0), u32be(0x00010000)
+            ]);
+            var mvex = mp4Box('mvex', [trex]);
+            var moov = mp4Box('moov', [mvhd, trak, mvex]);
+            return concatList([ftyp, moov]);
+        }
+
+        function buildFmp4MediaSegment(samples) {
+            if (!samples || samples.length === 0) return null;
+            var baseDecode = samples[0].dts;
+            var sampleParts = [];
+            var trunRows = [];
+            for (var i = 0; i < samples.length; i++) {
+                var s = samples[i];
+                var dur = (i + 1 < samples.length)
+                    ? (samples[i + 1].dts - s.dts)
+                    : (s.duration || 3600);
+                if (dur < 900 || dur > 30000) dur = 3600;
+                var flags = s.isKey ? 0x02000000 : 0x01010000;
+                trunRows.push(u32be(dur), u32be(s.data.length), u32be(flags));
+                sampleParts.push(s.data);
+            }
+
+            var mfhd = mp4FullBox('mfhd', 0, 0, [u32be(seqNum)]);
+            seqNum += 1;
+            var tfhd = mp4FullBox('tfhd', 0, 0x020000, [u32be(1)]);
+            var dtsHi = Math.floor(baseDecode / 4294967296);
+            var dtsLo = baseDecode >>> 0;
+            var tfdt = mp4FullBox('tfdt', 1, 0, [u32be(dtsHi), u32be(dtsLo)]);
+
+            var trunPlaceholder = mp4FullBox('trun', 0, 0x000701, [u32be(samples.length), u32be(0)].concat(trunRows));
+            var traf = mp4Box('traf', [tfhd, tfdt, trunPlaceholder]);
+            var moof = mp4Box('moof', [mfhd, traf]);
+
+            // Patch trun data_offset (= moof.length + 8) at exact offset inside moof:
+            // moofHdr(8) + mfhd(16) + trafHdr(8) + tfhd(16) + tfdt(20) + trunHdr(8) + trunVerFlags(4) + trunCount(4) = 84
+            var dataOffset = moof.length + 8;
+            var offPos = 8 + mfhd.length + 8 + tfhd.length + tfdt.length + 16;
+            moof[offPos] = (dataOffset >>> 24) & 255;
+            moof[offPos + 1] = (dataOffset >>> 16) & 255;
+            moof[offPos + 2] = (dataOffset >>> 8) & 255;
+            moof[offPos + 3] = dataOffset & 255;
+
+            var mdat = mp4Box('mdat', sampleParts);
+            return concatList([moof, mdat]);
+        }
+
+        function emitPendingFragment() {
+            if (!initEmitted || pendingSamples.length === 0) return;
+            var frag = buildFmp4MediaSegment(pendingSamples);
+            pendingSamples = [];
+            if (frag && callbacks.onFragment) callbacks.onFragment(frag, totalFrames);
+        }
+
+        function flushAccessUnit() {
+            if (curFrameNals.length === 0) return;
+            var nals = curFrameNals;
+            var isKey = curFrameIsKey;
+            var pts = curFramePts;
+            curFrameNals = [];
+            curFrameIsKey = false;
+            curFramePts = -1;
+
+            if (isKey) gotKeyframe = true;
+            if (!gotKeyframe) return;
+
+            if (!initEmitted && spsNal && ppsNal) {
+                var dims = parseH264SpsSize(spsNal);
+                var codec = 'avc1.' +
+                    hex2(spsNal.length > 1 ? spsNal[1] : 0x4D) +
+                    hex2(spsNal.length > 2 ? spsNal[2] : 0x00) +
+                    hex2(spsNal.length > 3 ? spsNal[3] : 0x1F);
+                var initSeg = buildFmp4InitSegment(spsNal, ppsNal, dims.width, dims.height);
+                initEmitted = true;
+                if (callbacks.onInit) callbacks.onInit(initSeg, codec, dims.width, dims.height);
+            }
+            if (!initEmitted) return;
+
+            var relPts;
+            if (pts >= 0) {
+                if (basePts < 0) basePts = pts;
+                relPts = pts - basePts;
+                if (relPts < 0) relPts = lastEmittedPts >= 0 ? (lastEmittedPts + 3600) : 0;
+                if (lastEmittedPts >= 0 && relPts <= lastEmittedPts) {
+                    relPts = lastEmittedPts + 3600;
+                }
+            } else {
+                relPts = lastEmittedPts >= 0 ? (lastEmittedPts + 3600) : 0;
+            }
+            lastEmittedPts = relPts;
+
+            // Convert NAL list to length-prefixed AVCC sample payload
+            var avccParts = [];
+            for (var i = 0; i < nals.length; i++) {
+                avccParts.push(u32be(nals[i].length), nals[i]);
+            }
+            var sampleData = concatList(avccParts);
+            totalFrames += 1;
+
+            // Flush previous batch right before each new keyframe OR every 12 frames for fast startup!
+            if (isKey && pendingSamples.length > 0) {
+                emitPendingFragment();
+            }
+            pendingSamples.push({ dts: relPts, duration: 3600, isKey: isKey, data: sampleData });
+            if (pendingSamples.length >= 12) {
+                emitPendingFragment();
+            }
+        }
+
+        function handleNalUnit(nal) {
+            if (!nal || nal.length < 2) return;
+            if (detectedCodec === 'hevc') return;
+
+            // Heuristic HEVC detection when PSM is absent
+            if (detectedCodec === 'unknown' && !spsNal) {
+                var h265Type = (nal[0] >> 1) & 0x3F;
+                var h264Type = nal[0] & 0x1F;
+                if ((h265Type === 32 || h265Type === 33 || h265Type === 34) && (nal[1] & 0x07) === 1 && h264Type !== 7 && h264Type !== 8) {
+                    detectedCodec = 'hevc';
+                    if (callbacks.onUnsupportedCodec) callbacks.onUnsupportedCodec('H.265 / HEVC');
+                    return;
+                }
+            }
+
+            var nt = nal[0] & 0x1F;
+            if (nt === 7) {
+                detectedCodec = 'h264';
+                spsNal = new Uint8Array(nal);
+                return;
+            }
+            if (nt === 8) {
+                ppsNal = new Uint8Array(nal);
+                return;
+            }
+            if (nt === 9) {
+                if (curFrameNals.length > 0) flushAccessUnit();
+                return;
+            }
+            if (nt === 5 || nt === 1) {
+                // In H.264 slice header, first_mb_in_slice == 0 encodes as leading 1 bit (0x80) in nal[1]
+                var isNewPic = (nal[1] & 0x80) !== 0;
+                if (curFrameNals.length > 0 && isNewPic) {
+                    flushAccessUnit();
+                }
+                if (curFrameNals.length === 0) {
+                    curFramePts = lastPts;
+                }
+                if (nt === 5) curFrameIsKey = true;
+                curFrameNals.push(new Uint8Array(nal));
+            }
+        }
+
+        function feedAnnexB(bytes, pts) {
+            if (pts >= 0) lastPts = pts;
+            nalBuf = concatU8(nalBuf, bytes);
+            var len = nalBuf.length;
+            var startPositions = [];
+            var startLens = [];
+            var i = 0;
+            while (i + 3 < len) {
+                if (nalBuf[i] === 0 && nalBuf[i + 1] === 0) {
+                    if (nalBuf[i + 2] === 1) {
+                        startPositions.push(i);
+                        startLens.push(3);
+                        i += 3;
+                        continue;
+                    }
+                    if (nalBuf[i + 2] === 0 && i + 3 < len && nalBuf[i + 3] === 1) {
+                        startPositions.push(i);
+                        startLens.push(4);
+                        i += 4;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            if (startPositions.length < 2) {
+                // Keep buffer bounded if garbage data arrives
+                if (nalBuf.length > 2 * 1024 * 1024) nalBuf = nalBuf.subarray(nalBuf.length - 65536);
+                return;
+            }
+            for (var s = 0; s + 1 < startPositions.length; s++) {
+                var nalStart = startPositions[s] + startLens[s];
+                var nalEnd = startPositions[s + 1];
+                if (nalEnd > nalStart) {
+                    handleNalUnit(nalBuf.subarray(nalStart, nalEnd));
+                }
+            }
+            nalBuf = new Uint8Array(nalBuf.subarray(startPositions[startPositions.length - 1]));
+        }
+
+        function parsePsmCodec(buf, pos, len) {
+            try {
+                // PSM layout: 4 startcode + 2 len + 2 flags + 2 psiLen + psi + 2 esmLen + entries...
+                if (len < 10) return;
+                var psiLen = (buf[pos + 8] << 8) | buf[pos + 9];
+                var esmPos = pos + 10 + psiLen;
+                if (esmPos + 2 > pos + 6 + len) return;
+                var esmLen = (buf[esmPos] << 8) | buf[esmPos + 1];
+                var p = esmPos + 2;
+                var endP = Math.min(pos + 6 + len - 4, p + esmLen);
+                while (p + 4 <= endP) {
+                    var sType = buf[p];
+                    var esId = buf[p + 1];
+                    var esInfoLen = (buf[p + 2] << 8) | buf[p + 3];
+                    if (esId >= 0xE0 && esId <= 0xEF) {
+                        if (sType === 0x1B) detectedCodec = 'h264';
+                        else if (sType === 0x24) {
+                            detectedCodec = 'hevc';
+                            if (callbacks.onUnsupportedCodec) callbacks.onUnsupportedCodec('H.265 / HEVC');
+                        }
+                    }
+                    p += 4 + esInfoLen;
+                }
+            } catch (e) {}
+        }
+
+        function pushChunk(chunkU8) {
+            if (!chunkU8 || chunkU8.length === 0) return;
+            psBuf = concatU8(psBuf, chunkU8);
+            var pos = 0;
+            var len = psBuf.length;
+
+            while (pos + 4 <= len) {
+                // Scan for 00 00 01 start code
+                if (psBuf[pos] !== 0 || psBuf[pos + 1] !== 0 || psBuf[pos + 2] !== 1) {
+                    pos += 1;
+                    continue;
+                }
+                var sid = psBuf[pos + 3];
+
+                if (sid === 0xBA) {
+                    // MPEG-2 PS Pack Header
+                    if (pos + 14 > len) break;
+                    var stuff = psBuf[pos + 13] & 0x07;
+                    if (pos + 14 + stuff > len) break;
+                    pos += 14 + stuff;
+                    continue;
+                }
+
+                if (sid === 0xBB || sid === 0xBC || sid === 0xBD || sid === 0xBE || sid === 0xBF || (sid >= 0xC0 && sid <= 0xDF)) {
+                    if (pos + 6 > len) break;
+                    var skipLen = (psBuf[pos + 4] << 8) | psBuf[pos + 5];
+                    if (pos + 6 + skipLen > len) break;
+                    if (sid === 0xBC) parsePsmCodec(psBuf, pos, skipLen);
+                    pos += 6 + skipLen;
+                    continue;
+                }
+
+                if (sid >= 0xE0 && sid <= 0xEF) {
+                    // Video PES packet
+                    if (pos + 9 > len) break;
+                    var pesLen = (psBuf[pos + 4] << 8) | psBuf[pos + 5];
+                    var flags2 = psBuf[pos + 7];
+                    var hdrLen = psBuf[pos + 8];
+                    var payStart = pos + 9 + hdrLen;
+                    var pktEnd;
+
+                    if (pesLen > 0) {
+                        pktEnd = pos + 6 + pesLen;
+                        if (pktEnd > len) break;
+                    } else {
+                        // Unbounded PES: scan for next PS/PES start code
+                        pktEnd = -1;
+                        for (var sc = payStart; sc + 4 <= len; sc++) {
+                            if (psBuf[sc] === 0 && psBuf[sc + 1] === 0 && psBuf[sc + 2] === 1) {
+                                var nxt = psBuf[sc + 3];
+                                if (nxt === 0xBA || nxt === 0xBB || nxt === 0xBC || nxt === 0xBD || nxt === 0xBE || nxt === 0xBF || (nxt >= 0xC0 && nxt <= 0xEF)) {
+                                    pktEnd = sc;
+                                    break;
+                                }
+                            }
+                        }
+                        if (pktEnd < 0) break;
+                    }
+
+                    var pts = -1;
+                    if ((flags2 & 0x80) && hdrLen >= 5 && pos + 14 <= len) {
+                        var b0 = psBuf[pos + 9];
+                        var b1 = psBuf[pos + 10];
+                        var b2 = psBuf[pos + 11];
+                        var b3 = psBuf[pos + 12];
+                        var b4 = psBuf[pos + 13];
+                        pts = ((b0 & 0x0E) * 536870912) + ((b1 & 0xFF) << 22) + ((b2 & 0xFE) << 14) + ((b3 & 0xFF) << 7) + ((b4 & 0xFE) >> 1);
+                    }
+
+                    if (payStart < pktEnd) {
+                        feedAnnexB(psBuf.subarray(payStart, pktEnd), pts);
+                    }
+                    pos = pktEnd;
+                    continue;
+                }
+
+                // Unknown start code byte: skip past 00 00 01
+                pos += 3;
+            }
+
+            if (pos > 0) {
+                psBuf = new Uint8Array(psBuf.subarray(pos));
+            }
+            if (psBuf.length > 4 * 1024 * 1024) {
+                psBuf = new Uint8Array(psBuf.subarray(psBuf.length - 65536));
+            }
+        }
+
+        function finish() {
+            if (nalBuf.length > 4) {
+                var off = (nalBuf[0] === 0 && nalBuf[1] === 0 && nalBuf[2] === 0 && nalBuf[3] === 1) ? 4 : 3;
+                if (nalBuf.length > off) handleNalUnit(nalBuf.subarray(off));
+            }
+            flushAccessUnit();
+            emitPendingFragment();
+        }
+
+        return {
+            pushChunk: pushChunk,
+            finish: finish,
+            getStats: function () { return { frames: totalFrames, codec: detectedCodec, initEmitted: initEmitted }; }
+        };
+    }
+
+    function startDirectHikvisionArchiveMse(cam, segObj, videoEl, speedGetter, callbacks) {
+        callbacks = callbacks || {};
+        var stopped = false;
+        var abortCtrl = typeof AbortController === 'function' ? new AbortController() : null;
+        var mediaSource = null;
+        var msUrl = '';
+        var sourceBuffer = null;
+        var appendQueue = [];
+        var appending = false;
+        var streamDone = false;
+        var bytesLoaded = 0;
+        var containerMode = 'detect'; // 'detect' | 'ps' | 'mp4'
+        var rawMp4Chunks = [];
+        var codecLabel = '';
+        var resLabel = '';
+        var playStarted = false;
+        var evictCounter = 0;
+
+        function setStatus(txt) {
+            if (!stopped && callbacks.onStatus) callbacks.onStatus(txt);
+        }
+        function failWith(msg) {
+            if (stopped) return;
+            if (callbacks.onError) callbacks.onError(msg);
+        }
+
+        function stop() {
+            if (stopped) return;
+            stopped = true;
+            appendQueue = [];
+            if (abortCtrl) { try { abortCtrl.abort(); } catch (e) {} abortCtrl = null; }
+            if (mediaSource && mediaSource.readyState === 'open') {
+                try { mediaSource.endOfStream(); } catch (e2) {}
+            }
+            if (msUrl) {
+                try { URL.revokeObjectURL(msUrl); } catch (e3) {}
+                msUrl = '';
+            }
+        }
+
+        function pumpAppendQueue() {
+            if (stopped || appending || !sourceBuffer || sourceBuffer.updating) return;
+            if (appendQueue.length === 0) {
+                if (streamDone && mediaSource && mediaSource.readyState === 'open') {
+                    try { mediaSource.endOfStream(); } catch (e) {}
+                }
+                return;
+            }
+            // Evict old played buffer > 25s behind currentTime to keep Smart TV RAM low
+            evictCounter += 1;
+            if (evictCounter % 15 === 0 && videoEl && videoEl.currentTime > 30 && sourceBuffer.buffered && sourceBuffer.buffered.length > 0) {
+                var bStart = sourceBuffer.buffered.start(0);
+                var trimTo = videoEl.currentTime - 25;
+                if (trimTo > bStart + 5) {
+                    appending = true;
+                    try {
+                        sourceBuffer.remove(bStart, trimTo);
+                        return;
+                    } catch (er) {
+                        appending = false;
+                    }
+                }
+            }
+            var nextBuf = appendQueue.shift();
+            appending = true;
+            try {
+                sourceBuffer.appendBuffer(nextBuf);
+            } catch (e) {
+                appending = false;
+                if (e && e.name === 'QuotaExceededError' && videoEl && sourceBuffer.buffered && sourceBuffer.buffered.length > 0) {
+                    appendQueue.unshift(nextBuf);
+                    var qs = sourceBuffer.buffered.start(0);
+                    var qe = Math.max(qs + 5, (videoEl.currentTime || 0) - 5);
+                    if (qe > qs + 1) {
+                        appending = true;
+                        try { sourceBuffer.remove(qs, qe); } catch (e2) { appending = false; }
+                    }
+                }
+            }
+        }
+
+        function queueMediaBuf(u8) {
+            if (stopped || !u8 || u8.length === 0) return;
+            appendQueue.push(u8);
+            pumpAppendQueue();
+        }
+
+        var remuxer = createHikvisionPsToFmp4Remuxer({
+            onInit: function (initSeg, codecStr, w, h) {
+                if (stopped || !mediaSource || mediaSource.readyState !== 'open') return;
+                codecLabel = 'H.264';
+                resLabel = w + '×' + h;
+                var candidates = [
+                    'video/mp4; codecs="' + codecStr + '"',
+                    'video/mp4; codecs="avc1.4D401F"',
+                    'video/mp4; codecs="avc1.640028"',
+                    'video/mp4; codecs="avc1.42E01E"'
+                ];
+                var chosenMime = '';
+                for (var ci = 0; ci < candidates.length; ci++) {
+                    if (window.MediaSource.isTypeSupported(candidates[ci])) {
+                        chosenMime = candidates[ci];
+                        break;
+                    }
+                }
+                if (!chosenMime) {
+                    failWith('Браузер ТВ не поддерживает MSE-профиль ' + codecStr);
+                    return;
+                }
+                try {
+                    sourceBuffer = mediaSource.addSourceBuffer(chosenMime);
+                    sourceBuffer.mode = 'segments';
+                    sourceBuffer.addEventListener('updateend', function () {
+                        appending = false;
+                        if (!playStarted && videoEl && videoEl.buffered && videoEl.buffered.length > 0) {
+                            playStarted = true;
+                            try { videoEl.playbackRate = speedGetter ? speedGetter() : 1; } catch (e0) {}
+                            try {
+                                var p = videoEl.play();
+                                if (p && typeof p.catch === 'function') p.catch(function () {});
+                            } catch (e1) {}
+                        }
+                        pumpAppendQueue();
+                    });
+                    sourceBuffer.addEventListener('error', function () {
+                        appending = false;
+                    });
+                    queueMediaBuf(initSeg);
+                    setStatus('HTTP · ' + codecLabel + ' ' + resLabel + ' · Буферизация...');
+                } catch (err) {
+                    failWith('Ошибка инициализации видео MSE: ' + String(err));
+                }
+            },
+            onFragment: function (fragU8) {
+                queueMediaBuf(fragU8);
+            },
+            onUnsupportedCodec: function (name) {
+                failWith('Запись закодирована в ' + name + '. Переключите кодирование канала на H.264 в настройках DVR или используйте ПК-шлюз Vektor NVR.');
+                stop();
+            }
+        });
+
+        function openDigestDownloadFetch(method, pathWithQuery, xmlBody, allowFallbackGet) {
+            var httpPort = cam.httpPort || (cam.useHttps ? 443 : 80);
+            var user = cam.username || 'admin';
+            var pass = cam.password || '';
+            var baseUrl = getCamHttpScheme(cam) + '://' + cam.ip + ':' + httpPort;
+            var cacheKey = cam.ip + ':' + httpPort + ':' + user;
+
+            function doFetchWithAuth(authHdr, attempt) {
+                if (stopped) return;
+                var hdrs = {};
+                if (method === 'POST') hdrs['Content-Type'] = 'application/xml; charset=utf-8';
+                if (authHdr) hdrs.Authorization = authHdr;
+                var fetchOpts = {
+                    method: method,
+                    headers: hdrs,
+                    signal: abortCtrl ? abortCtrl.signal : undefined
+                };
+                if (method === 'POST' && xmlBody) fetchOpts.body = xmlBody;
+
+                window.fetch(baseUrl + pathWithQuery, fetchOpts).then(function (resp) {
+                    if (stopped) return;
+                    if (resp.status === 401 && attempt < 2) {
+                        var wwwAuth = resp.headers ? (resp.headers.get('www-authenticate') || '') : '';
+                        var parsed = parseDigestHeader(wwwAuth);
+                        if (parsed) {
+                            parsed.nc = 0;
+                            runtimeState.digestChallenges[cacheKey] = parsed;
+                            doFetchWithAuth(buildDigestAuthHeader(method, pathWithQuery, user, pass, parsed), attempt + 1);
+                            return;
+                        }
+                        var bHdr = buildBasicAuthHeader(user, pass);
+                        if (bHdr && attempt === 0) {
+                            doFetchWithAuth(bHdr, attempt + 1);
+                            return;
+                        }
+                        failWith('Регистратор ' + cam.ip + ':' + httpPort + ' отклонил логин/пароль (HTTP 401).');
+                        return;
+                    }
+                    if ((resp.status === 400 || resp.status === 405) && allowFallbackGet && method === 'POST') {
+                        var ch = cam.channelNumber || 1;
+                        var uri = (segObj && segObj.playbackUri && /^rtsp:\/\//i.test(segObj.playbackUri))
+                            ? segObj.playbackUri
+                            : ('rtsp://' + cam.ip + '/Streaming/tracks/' + ch + '01/?starttime=' +
+                               formatCompactUtc(new Date(segObj.startTime)) + '&endtime=' + formatCompactUtc(new Date(segObj.endTime)));
+                        openDigestDownloadFetch('GET', '/ISAPI/ContentMgmt/download?playbackURI=' + encodeURIComponent(uri), null, false);
+                        return;
+                    }
+                    if (!resp.ok) {
+                        failWith('Регистратор вернул HTTP ' + resp.status + ' при загрузке архива.');
+                        return;
+                    }
+                    if (!resp.body || typeof resp.body.getReader !== 'function') {
+                        // Fallback for browsers without ReadableStream: load bounded ArrayBuffer
+                        setStatus('Загрузка отрезка с DVR...');
+                        return resp.arrayBuffer().then(function (ab) {
+                            if (stopped) return;
+                            var allU8 = new Uint8Array(ab);
+                            bytesLoaded = allU8.length;
+                            if (allU8.length >= 12 && allU8[4] === 0x66 && allU8[5] === 0x74 && allU8[6] === 0x79 && allU8[7] === 0x70) {
+                                var bUrl = URL.createObjectURL(new Blob([allU8], { type: 'video/mp4' }));
+                                msUrl = bUrl;
+                                videoEl.src = bUrl;
+                                try { videoEl.play(); } catch (ep) {}
+                            } else {
+                                remuxer.pushChunk(allU8);
+                                remuxer.finish();
+                                streamDone = true;
+                                pumpAppendQueue();
+                            }
+                        });
+                    }
+
+                    var reader = resp.body.getReader();
+                    function readLoop() {
+                        if (stopped) {
+                            try { reader.cancel(); } catch (ec) {}
+                            return;
+                        }
+                        // Backpressure: pause network read if > 18s buffered ahead or appendQueue large
+                        if (appendQueue.length >= 12 || (videoEl && videoEl.buffered && videoEl.buffered.length > 0 &&
+                            (videoEl.buffered.end(videoEl.buffered.length - 1) - (videoEl.currentTime || 0)) > 18)) {
+                            setTimeout(readLoop, 350);
+                            return;
+                        }
+                        reader.read().then(function (step) {
+                            if (stopped) {
+                                try { reader.cancel(); } catch (ec2) {}
+                                return;
+                            }
+                            if (step.done) {
+                                if (containerMode === 'mp4' && rawMp4Chunks.length > 0) {
+                                    var mp4Url = URL.createObjectURL(new Blob(rawMp4Chunks, { type: 'video/mp4' }));
+                                    msUrl = mp4Url;
+                                    videoEl.src = mp4Url;
+                                    try { videoEl.play(); } catch (ep2) {}
+                                } else {
+                                    remuxer.finish();
+                                    streamDone = true;
+                                    pumpAppendQueue();
+                                    if (!remuxer.getStats().initEmitted) {
+                                        failWith('В ответе регистратора не найдено видео H.264 (' + formatBytes(bytesLoaded) + '). Возможно, запись пуста или используется H.265.');
+                                    }
+                                }
+                                return;
+                            }
+                            var chunk = step.value;
+                            if (chunk && chunk.length > 0) {
+                                bytesLoaded += chunk.length;
+                                if (containerMode === 'detect') {
+                                    if (chunk.length >= 8 && chunk[4] === 0x66 && chunk[5] === 0x74 && chunk[6] === 0x79 && chunk[7] === 0x70) {
+                                        containerMode = 'mp4';
+                                        setStatus('Прямой MP4 · загрузка...');
+                                    } else {
+                                        containerMode = 'ps';
+                                        setStatus('Прямой HTTP · разбор потока DVR...');
+                                    }
+                                }
+                                if (containerMode === 'mp4') {
+                                    rawMp4Chunks.push(chunk);
+                                    if (bytesLoaded > 60 * 1024 * 1024) {
+                                        try { reader.cancel(); } catch (ec3) {}
+                                        var mp4Url2 = URL.createObjectURL(new Blob(rawMp4Chunks, { type: 'video/mp4' }));
+                                        msUrl = mp4Url2;
+                                        videoEl.src = mp4Url2;
+                                        try { videoEl.play(); } catch (ep3) {}
+                                        return;
+                                    }
+                                } else {
+                                    remuxer.pushChunk(chunk);
+                                }
+                                if (callbacks.onProgress) callbacks.onProgress(bytesLoaded, codecLabel, resLabel);
+                            }
+                            readLoop();
+                        }).catch(function (err) {
+                            if (!stopped) failWith('Поток архива прерван: ' + String(err && err.message ? err.message : err));
+                        });
+                    }
+                    readLoop();
+                }).catch(function (err) {
+                    if (!stopped) {
+                        failWith('Браузер ТВ не смог открыть HTTP-поток архива ' + cam.ip + ':' + httpPort + ' (' + String(err && err.message ? err.message : err) + ').');
+                    }
+                });
+            }
+
+            var cached = runtimeState.digestChallenges[cacheKey];
+            if (cached) {
+                doFetchWithAuth(buildDigestAuthHeader(method, pathWithQuery, user, pass, cached), 1);
+            } else {
+                doFetchWithAuth('', 0);
+            }
+        }
+
+        setStatus('Подключение к архиву ' + cam.ip + ':' + (cam.httpPort || 80) + '...');
+        mediaSource = new window.MediaSource();
+        msUrl = URL.createObjectURL(mediaSource);
+        videoEl.src = msUrl;
+        mediaSource.addEventListener('sourceopen', function () {
+            if (stopped) return;
+            var xmlBody = buildHikvisionDownloadXml(cam, segObj);
+            openDigestDownloadFetch('POST', '/ISAPI/ContentMgmt/download', xmlBody, true);
+        });
+
+        return {
+            stop: stop,
+            getBytesLoaded: function () { return bytesLoaded; },
+            getMeta: function () { return { codec: codecLabel, res: resLabel }; }
+        };
+    }
+
+    // -------------------------------------------------------------------------
     // Component 3B: Fullscreen Archive Player with Zoomable Bottom Timeline & Speed (vektor_cctv_archive_player)
+    // Supports BOTH PC Bridge HLS AND Direct TV HTTP MSE (no PC needed on LG WebOS!)
     // -------------------------------------------------------------------------
 
     function VektorArchivePlayerComponent() {
@@ -8820,7 +9979,9 @@
         var ctx = runtimeState.activeArchivePlayback || null;
         var destroyed = false;
         var hlsInst = null;
+        var mseHandle = null;
         var videoEl = null;
+        var diagOverlay = null;
         var tickTimer = null;
         var SPEED_STEPS = [1, 2, 4, 8];
         var speedIdx = 0;
@@ -8828,12 +9989,14 @@
         var viewStartMin = 0;
         var cursorMin = 0;
         var userScrubbing = false;
+        var playMode = (ctx && ctx.mode) ? ctx.mode : 'bridge_hls';
         var currentSeg = ctx ? ctx.segment : null;
         var allSegments = (ctx && ctx.allSegments) ? ctx.allSegments : [];
         var segIndex = ctx ? (ctx.segIndex || 0) : 0;
         var dateYmd = (ctx && ctx.dateYmd) ? ctx.dateYmd : formatLocalDateYmd(new Date());
         var cam = ctx ? ctx.cam : null;
         var activeHlsUrl = ctx ? ctx.hlsUrl : '';
+        var mseStatusPrefix = '';
 
         var scrubberEl = null;
         var barNode = null;
@@ -8860,6 +10023,17 @@
             viewStartMin = Math.max(0, Math.min(1440 - span, viewStartMin));
         }
 
+        function hideDiag() {
+            if (diagOverlay) diagOverlay.hide();
+        }
+
+        function showDiag(title, desc) {
+            if (!diagOverlay) return;
+            diagOverlay.find('.vk-live-diag-title').text(title);
+            diagOverlay.find('.vk-live-diag-desc').text(desc);
+            diagOverlay.show();
+        }
+
         function repaintTimeline() {
             if (!barNode) return;
             var dayStartMs = getDayStartMs(dateYmd);
@@ -8881,12 +10055,26 @@
             var curS = Math.floor(videoEl.currentTime || 0);
             var durS = isFinite(videoEl.duration) ? Math.floor(videoEl.duration) : 0;
             var stLabel = videoEl.paused ? 'ПАУЗА' : ('▶ ' + spd + '×');
-            statusNode.textContent = stLabel + ' · ' + formatDuration(curS) + (durS > 0 ? (' / ' + formatDuration(durS)) : '');
+            var extra = '';
+            if (playMode === 'direct_mse' && mseHandle) {
+                var meta = mseHandle.getMeta();
+                var mb = mseHandle.getBytesLoaded();
+                extra = (meta.res ? (meta.res + ' · ') : '') + (mb > 0 ? (formatBytes(mb) + ' · ') : '');
+            }
+            if (curS > 0 || durS > 0) {
+                statusNode.textContent = (playMode === 'direct_mse' ? 'HTTP · ' : 'HLS · ') + extra + stLabel + ' · ' + formatDuration(curS) + (durS > 0 ? (' / ' + formatDuration(durS)) : '');
+            } else if (mseStatusPrefix) {
+                statusNode.textContent = mseStatusPrefix;
+            }
             if (playPauseLabel) playPauseLabel.textContent = videoEl.paused ? '▶ Продолжить' : '⏸ Пауза';
             if (speedBtnLabel) speedBtnLabel.textContent = 'Скорость: ' + spd + '×';
         }
 
-        function destroyHls() {
+        function destroyActiveStream() {
+            if (mseHandle) {
+                try { mseHandle.stop(); } catch (em) {}
+                mseHandle = null;
+            }
             if (hlsInst) {
                 try { hlsInst.destroy(); } catch (e) {}
                 hlsInst = null;
@@ -8899,10 +10087,11 @@
 
         function attachHlsStream(url, titleText) {
             if (destroyed || !videoEl) return;
-            destroyHls();
+            destroyActiveStream();
+            hideDiag();
             activeHlsUrl = url;
             if (titleNode && titleText) titleNode.textContent = titleText;
-            if (statusNode) statusNode.textContent = 'Буферизация...';
+            if (statusNode) statusNode.textContent = 'HLS · Буферизация...';
             var spd = SPEED_STEPS[speedIdx] || 1;
             if (window.Hls && typeof window.Hls.isSupported === 'function' && window.Hls.isSupported()) {
                 hlsInst = new window.Hls({
@@ -8922,7 +10111,7 @@
                 });
                 hlsInst.on(window.Hls.Events.ERROR, function (_ev, data) {
                     if (data && data.fatal && statusNode) {
-                        statusNode.textContent = 'Ошибка HLS — нажмите «Внеш. плеер»';
+                        statusNode.textContent = 'Ошибка HLS — нажмите «Плеер Lampa»';
                     }
                 });
             } else {
@@ -8935,8 +10124,50 @@
             }
         }
 
-        function loadSegmentOnBridge(segObj) {
+        function loadSegmentDirectMse(segObj) {
+            if (!cam || !segObj || destroyed || !videoEl) return;
+            destroyActiveStream();
+            hideDiag();
+            currentSeg = segObj;
+            cursorMin = getCurSegStartMin();
+            userScrubbing = false;
+            syncViewportToCursor();
+            repaintTimeline();
+
+            var titleStr = cam.name + ' · Архив ' + formatIsoToLocalHms(segObj.startTime) + '–' + formatIsoToLocalHms(segObj.endTime);
+            if (titleNode) titleNode.textContent = titleStr;
+            mseStatusPrefix = 'HTTP · Подключение к ' + cam.ip + '...';
+            if (statusNode) statusNode.textContent = mseStatusPrefix;
+
+            mseHandle = startDirectHikvisionArchiveMse(cam, segObj, videoEl, function () {
+                return SPEED_STEPS[speedIdx] || 1;
+            }, {
+                onStatus: function (st) {
+                    mseStatusPrefix = st;
+                    if (statusNode) statusNode.textContent = st;
+                },
+                onProgress: function (bytes, codec, res) {
+                    if (videoEl && videoEl.currentTime > 0) hideDiag();
+                    if (codec && res && (!videoEl || videoEl.currentTime <= 0)) {
+                        mseStatusPrefix = 'HTTP · ' + codec + ' ' + res + ' · ' + formatBytes(bytes);
+                        if (statusNode) statusNode.textContent = mseStatusPrefix;
+                    }
+                },
+                onError: function (errMsg) {
+                    if (destroyed) return;
+                    mseStatusPrefix = 'Ошибка прямого архива';
+                    if (statusNode) statusNode.textContent = mseStatusPrefix;
+                    showDiag('Не удалось воспроизвести архив напрямую', errMsg);
+                }
+            });
+        }
+
+        function loadSegment(segObj) {
             if (!cam || !segObj || destroyed) return;
+            if (playMode === 'direct_mse') {
+                loadSegmentDirectMse(segObj);
+                return;
+            }
             currentSeg = segObj;
             cursorMin = getCurSegStartMin();
             userScrubbing = false;
@@ -8989,11 +10220,13 @@
 
         function jumpToCursorTime() {
             var dayStartMs = getDayStartMs(dateYmd);
-            if (currentSeg && videoEl && isFinite(videoEl.duration) && videoEl.duration > 5) {
+            if (currentSeg && videoEl && videoEl.buffered && videoEl.buffered.length > 0) {
                 var r = getSegmentMinuteRange(currentSeg, dayStartMs);
                 if (cursorMin >= r.start && cursorMin <= r.end) {
                     var offsetSec = Math.max(0, (cursorMin - r.start) * 60);
-                    if (offsetSec < videoEl.duration - 2) {
+                    var bStart = videoEl.buffered.start(0);
+                    var bEnd = videoEl.buffered.end(videoEl.buffered.length - 1);
+                    if (offsetSec >= bStart && offsetSec < bEnd - 1) {
                         videoEl.currentTime = offsetSec;
                         userScrubbing = false;
                         repaintTimeline();
@@ -9003,27 +10236,39 @@
                 }
             }
             var targetSeg = buildSegmentAtMinute(dateYmd, cursorMin, allSegments);
-            loadSegmentOnBridge(targetSeg);
+            loadSegment(targetSeg);
         }
 
         function seekSeconds(deltaSec) {
             if (!videoEl) return;
             var cur = videoEl.currentTime || 0;
             var next = cur + deltaSec;
-            if (next < 0) {
-                if (segIndex > 0 && allSegments[segIndex - 1]) {
-                    segIndex -= 1;
-                    loadSegmentOnBridge(allSegments[segIndex]);
+            if (playMode === 'direct_mse' && videoEl.buffered && videoEl.buffered.length > 0) {
+                var bStart = videoEl.buffered.start(0);
+                var bEnd = videoEl.buffered.end(videoEl.buffered.length - 1);
+                if (next < bStart || next > bEnd - 1) {
+                    cursorMin = clampArchiveMinute(getCurSegStartMin() + (next / 60));
+                    syncViewportToCursor();
+                    repaintTimeline();
+                    loadSegment(buildSegmentAtMinute(dateYmd, cursorMin, allSegments));
                     return;
                 }
-                next = 0;
-            } else if (isFinite(videoEl.duration) && next > videoEl.duration - 1) {
-                if (segIndex + 1 < allSegments.length) {
-                    segIndex += 1;
-                    loadSegmentOnBridge(allSegments[segIndex]);
-                    return;
+            } else {
+                if (next < 0) {
+                    if (segIndex > 0 && allSegments[segIndex - 1]) {
+                        segIndex -= 1;
+                        loadSegment(allSegments[segIndex]);
+                        return;
+                    }
+                    next = 0;
+                } else if (isFinite(videoEl.duration) && next > videoEl.duration - 1) {
+                    if (segIndex + 1 < allSegments.length) {
+                        segIndex += 1;
+                        loadSegment(allSegments[segIndex]);
+                        return;
+                    }
+                    next = Math.max(0, videoEl.duration - 1);
                 }
-                next = Math.max(0, videoEl.duration - 1);
             }
             try { videoEl.currentTime = next; } catch (e) {}
             cursorMin = clampArchiveMinute(getCurSegStartMin() + (next / 60));
@@ -9066,7 +10311,7 @@
         }
 
         this.create = function () {
-            if (!ctx || !activeHlsUrl) {
+            if (!ctx || (!activeHlsUrl && playMode !== 'direct_mse') || !cam || !currentSeg) {
                 html.html('<div class="vk-tv-empty"><h2>Запись не выбрана</h2></div>');
                 return this.render();
             }
@@ -9083,8 +10328,17 @@
             statusNode = topBar.find('.vk-arch-status')[0];
             html.append(topBar);
 
-            var stage = $('<div class="vk-arch-stage"><video class="vk-arch-video" autoplay playsinline></video></div>');
+            var stage = $(
+                '<div class="vk-arch-stage">' +
+                    '<video class="vk-arch-video" autoplay playsinline></video>' +
+                    '<div class="vk-live-diag" style="display:none;position:absolute;background:rgba(8,12,20,0.92);border:1px solid #263449;border-radius:0.65em;">' +
+                        '<div class="vk-live-diag-title"></div>' +
+                        '<div class="vk-live-diag-desc" style="color:#CBD5E1;font-size:0.92em;line-height:1.45;"></div>' +
+                    '</div>' +
+                '</div>'
+            );
             videoEl = stage.find('video')[0];
+            diagOverlay = stage.find('.vk-live-diag');
             html.append(stage);
 
             var hud = $(
@@ -9180,7 +10434,7 @@
                 btnPrev.on('hover:enter', function () {
                     if (segIndex > 0) {
                         segIndex -= 1;
-                        loadSegmentOnBridge(allSegments[segIndex]);
+                        loadSegment(allSegments[segIndex]);
                     } else {
                         notify('Это первый отрезок');
                     }
@@ -9191,7 +10445,7 @@
                 btnNext.on('hover:enter', function () {
                     if (segIndex + 1 < allSegments.length) {
                         segIndex += 1;
-                        loadSegmentOnBridge(allSegments[segIndex]);
+                        loadSegment(allSegments[segIndex]);
                     } else {
                         notify('Это последний отрезок');
                     }
@@ -9199,20 +10453,38 @@
                 barBtns.append(btnNext);
             }
 
-            var btnNative = $('<div class="vk-tv-btn selector"><span>Плеер Lampa</span></div>');
-            btnNative.on('hover:enter', function () {
-                if (!activeHlsUrl) return;
-                Lampa.Player.play({
-                    title: titleNode ? titleNode.textContent : 'Архив Hikvision',
-                    url: activeHlsUrl
+            if (playMode === 'direct_mse') {
+                var btnRetry = $('<div class="vk-tv-btn selector"><span>Повторить</span></div>');
+                btnRetry.on('hover:enter', function () { loadSegmentDirectMse(currentSeg); });
+                barBtns.append(btnRetry);
+
+                var btnRtsp = $('<div class="vk-tv-btn selector"><span>Внеш. RTSP</span></div>');
+                btnRtsp.on('hover:enter', function () {
+                    var rtspUrl = buildDirectPlaybackRtsp(cam, new Date(currentSeg.startTime), new Date(currentSeg.endTime), currentSeg.playbackUri);
+                    openExternalRtspOnTv({ title: titleNode ? titleNode.textContent : 'Архив', url: rtspUrl }, []);
                 });
-            });
-            barBtns.append(btnNative);
+                barBtns.append(btnRtsp);
+            } else {
+                var btnNative = $('<div class="vk-tv-btn selector"><span>Плеер Lampa</span></div>');
+                btnNative.on('hover:enter', function () {
+                    if (!activeHlsUrl) return;
+                    Lampa.Player.play({
+                        title: titleNode ? titleNode.textContent : 'Архив Hikvision',
+                        url: activeHlsUrl
+                    });
+                });
+                barBtns.append(btnNative);
+            }
 
             html.append(hud);
             repaintTimeline();
 
-            attachHlsStream(activeHlsUrl, ctx.title || 'Архив Hikvision');
+            if (playMode === 'direct_mse') {
+                loadSegmentDirectMse(currentSeg);
+            } else {
+                attachHlsStream(activeHlsUrl, ctx.title || 'Архив Hikvision');
+            }
+
             tickTimer = setInterval(function () {
                 if (destroyed || !videoEl) return;
                 updateStatusText();
@@ -9238,7 +10510,7 @@
         this.destroy = function () {
             destroyed = true;
             if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
-            destroyHls();
+            destroyActiveStream();
             setFullscreenChromeHidden(false);
             html.remove();
         };

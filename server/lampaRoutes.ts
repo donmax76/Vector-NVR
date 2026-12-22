@@ -1597,6 +1597,28 @@ export function registerLampaRoutes(
         });
       };
 
+      const isVisibleCam = (c: Record<string, unknown> | null | undefined): boolean => {
+        if (!c || typeof c !== 'object') return false;
+        if (c.isShow === 0 || c.isShow === false || c.isShown === 0 || c.isShown === false) return false;
+        if (c.isZeroChannel === 1 || c.channelType === 2) return false;
+        const ch = Number(c.channelNo || c.cameraNo || 0);
+        if (!Number.isFinite(ch) || ch <= 0) return false;
+        return true;
+      };
+
+      const isActiveCam = (c: Record<string, unknown> | null | undefined): boolean => {
+        if (!isVisibleCam(c) || !c) return false;
+        if (c.enable === 0 || c.enable === false) return false;
+        if (c.status === 0 || c.status === '0' || c.cameraStatus === 0 || c.cameraStatus === '0') return false;
+        if (c.onlineStatus === 0 || c.onlineStatus === '0') return false;
+        const dci = c.deviceChannelInfo as Record<string, unknown> | undefined;
+        if (dci && typeof dci === 'object') {
+          if (dci.signalStatus === 0 || dci.signalStatus === '0') return false;
+          if (dci.online === 0 || dci.online === false || dci.enable === 0 || dci.enable === false) return false;
+        }
+        return true;
+      };
+
       for (const dev of devices) {
         if (!dev.deviceSerial) continue;
         const camInfoJson = await fetchJsonGet(
@@ -1605,8 +1627,10 @@ export function registerLampaRoutes(
         const infoList = Array.isArray(camInfoJson.cameraInfos)
           ? (camInfoJson.cameraInfos as Array<Record<string, unknown>>)
           : [];
-        for (const c of infoList) {
-          if (!c || c.isShow === 0 || c.isShown === 0) continue;
+        const activeList = infoList.filter(isActiveCam);
+        const chosenList = activeList.length > 0 ? activeList : infoList.filter(isVisibleCam);
+        chosenList.sort((a, b) => (Number(a.channelNo || a.cameraNo || 1) || 1) - (Number(b.channelNo || b.cameraNo || 1) || 1));
+        for (const c of chosenList) {
           const chNo = Number(c.channelNo || c.cameraNo || 1) || 1;
           pushCam(
             String(c.deviceSerial || dev.deviceSerial).trim().toUpperCase(),
@@ -1617,7 +1641,7 @@ export function registerLampaRoutes(
         }
       }
 
-      // Merge any cameras returned directly on pagelist
+      // Merge any cameras returned directly on pagelist (only when cameras/info didn't already populate that device)
       const fallbackRawCams = (
         Array.isArray(resPage.cameraInfos)
           ? resPage.cameraInfos
@@ -1625,9 +1649,11 @@ export function registerLampaRoutes(
           ? devPage.cameraInfos
           : []
       ) as Array<Record<string, unknown>>;
-      for (const c of fallbackRawCams) {
-        if (!c || c.isShow === 0 || c.isShown === 0) continue;
+      const activeFallback = fallbackRawCams.filter(isActiveCam);
+      const chosenFallback = activeFallback.length > 0 ? activeFallback : fallbackRawCams.filter(isVisibleCam);
+      for (const c of chosenFallback) {
         const ser = String(c.deviceSerial || '').trim().toUpperCase();
+        if (cameras.some((existing) => existing.deviceSerial === ser)) continue;
         const chNo = Number(c.channelNo || c.cameraNo || 1) || 1;
         pushCam(
           ser,
